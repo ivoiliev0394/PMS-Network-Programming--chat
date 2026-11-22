@@ -1,0 +1,19 @@
+# Build output
+**/target/
+out/
+*.class
+
+# Demo credentials / private key (never commit)
+.local/
+
+# Run output
+results/*.csv
+
+# IDE-specific
+.idea/
+*.iml
+.vscode/
+
+# OS
+.DS_Store
+Thumbs.db
