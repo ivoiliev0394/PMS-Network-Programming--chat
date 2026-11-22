@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="UTF-8"?>
+
+<?import javafx.scene.control.Button?>
+<?import javafx.scene.control.ComboBox?>
+<?import javafx.scene.control.Label?>
+<?import javafx.scene.control.ListView?>
+<?import javafx.scene.control.TextField?>
+<?import javafx.scene.layout.BorderPane?>
+<?import javafx.scene.layout.HBox?>
+<?import javafx.scene.layout.VBox?>
+
+<BorderPane xmlns="http://javafx.com/javafx/21" xmlns:fx="http://javafx.com/fxml/1"
+            fx:controller="labnet.fx.MainController" styleClass="app-root">
+    <left>
+        <VBox spacing="18" prefWidth="235" styleClass="sidebar">
+            <Label text="PMS CHAT" styleClass="brand-title"/>
+            <Label text="Accounts" styleClass="sidebar-heading"/>
+            <ListView fx:id="accountList" VBox.vgrow="ALWAYS" styleClass="account-list"/>
+            <Label text="Step 2.1 - UI layout" styleClass="sidebar-footnote"/>
+        </VBox>
+    </left>
+    <center>
+        <BorderPane styleClass="conversation-panel">
+            <top>
+                <VBox spacing="7" styleClass="conversation-header">
+                    <Label text="Chat preview" styleClass="chat-title"/>
+                    <Label fx:id="activeAccountLabel" text="Active: ana" styleClass="muted-label"/>
+                    <Label fx:id="previewStateLabel" text="PREVIEW ONLY" styleClass="warning-label"/>
+                </VBox>
+            </top>
+            <center>
+                <ListView fx:id="messagesList" styleClass="messages-list"/>
+            </center>
+            <bottom>
+                <VBox spacing="10" styleClass="composer">
+                    <HBox spacing="10" alignment="CENTER_LEFT">
+                        <Label text="To:" styleClass="field-label"/>
+                        <ComboBox fx:id="recipientChoice" prefWidth="180"/>
+                    </HBox>
+                    <HBox spacing="10" alignment="CENTER_LEFT">
+                        <TextField fx:id="messageInput" HBox.hgrow="ALWAYS"
+                                   promptText="Type a message (local UI preview)" onAction="#sendPreview"/>
+                        <Button text="Preview send" onAction="#sendPreview" styleClass="primary-button"/>
+                    </HBox>
+                </VBox>
+            </bottom>
+        </BorderPane>
+    </center>
+</BorderPane>

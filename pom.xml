@@ -12,6 +12,7 @@
     <module>chat-common</module>
     <module>chat-server</module>
     <module>chat-client-console</module>
+    <module>chat-client-javafx</module>
     <module>chat-tests</module>
   </modules>
   <properties>

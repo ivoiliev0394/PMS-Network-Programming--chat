@@ -1,0 +1,140 @@
+/* PMS Chat - JavaFX green theme for Step 2.1
+ * Designed to match the existing main.fxml style classes exactly.
+ * UI preview only: networking is not enabled in this step.
+ */
+
+/* Entire window */
+.app-root {
+    -fx-font-family: "Segoe UI", "Arial", sans-serif;
+    -fx-font-size: 13px;
+    -fx-background-color: #f4f9f5;
+}
+
+/* Left accounts sidebar */
+.sidebar {
+    -fx-background-color: #183b30;
+    -fx-padding: 26 16 20 16;
+}
+.brand-title {
+    -fx-text-fill: #ffffff;
+    -fx-font-weight: bold;
+    -fx-font-size: 22px;
+}
+.sidebar-heading {
+    -fx-text-fill: #b7ddc8;
+    -fx-font-size: 13px;
+    -fx-font-weight: bold;
+}
+.sidebar-footnote {
+    -fx-text-fill: #a1c9b3;
+    -fx-font-size: 11px;
+}
+
+/* Account list: white text only on the dark sidebar */
+.account-list {
+    -fx-background-color: #244b3e;
+    -fx-background-insets: 0;
+    -fx-border-color: transparent;
+    -fx-background-radius: 9;
+}
+.account-list .list-cell {
+    -fx-background-color: #244b3e;
+    -fx-text-fill: #f0fcf4;
+    -fx-padding: 13 12;
+    -fx-font-size: 14px;
+}
+.account-list .list-cell:filled:hover {
+    -fx-background-color: #315f4d;
+}
+.account-list .list-cell:filled:selected,
+.account-list .list-cell:filled:selected:hover {
+    -fx-background-color: #42996a;
+    -fx-text-fill: #ffffff;
+}
+
+/* Right-hand conversation */
+.conversation-panel {
+    -fx-background-color: #f6faf7;
+}
+.conversation-header {
+    -fx-background-color: #d2e7d9;
+    -fx-padding: 23 28 20 28;
+    -fx-border-color: transparent transparent #97bea5 transparent;
+    -fx-border-width: 0 0 2 0;
+}
+.chat-title {
+    -fx-text-fill: #173b2c;
+    -fx-font-weight: bold;
+    -fx-font-size: 22px;
+}
+.muted-label {
+    -fx-text-fill: #536f5f;
+    -fx-font-size: 13px;
+}
+.warning-label {
+    -fx-text-fill: #946309;
+    -fx-font-weight: bold;
+    -fx-font-size: 11px;
+}
+
+/* Message history: dark text on a light background */
+.messages-list {
+    -fx-background-color: #f6faf7;
+    -fx-background-insets: 0;
+    -fx-border-color: transparent;
+    -fx-padding: 14;
+}
+.messages-list .list-cell {
+    -fx-background-color: #f6faf7;
+    -fx-text-fill: #213f30;
+    -fx-font-size: 14px;
+    -fx-padding: 10 6;
+}
+.messages-list .list-cell:filled:hover {
+    -fx-background-color: #eaf4ed;
+}
+.messages-list .list-cell:filled:selected,
+.messages-list .list-cell:filled:selected:hover {
+    -fx-background-color: #dcefe2;
+    -fx-text-fill: #173b2c;
+}
+
+/* Message composer */
+.composer {
+    -fx-background-color: #cfe3d7;
+    -fx-padding: 16 23 23 23;
+    -fx-border-color: #92bda3 transparent transparent transparent;
+    -fx-border-width: 2 0 0 0;
+}
+.field-label {
+    -fx-text-fill: #284a38;
+    -fx-font-weight: bold;
+}
+.text-field,
+.combo-box {
+    -fx-background-color: #ffffff;
+    -fx-background-radius: 7;
+    -fx-border-color: #c5dfcc;
+    -fx-border-radius: 7;
+    -fx-padding: 8;
+}
+.text-field:focused,
+.combo-box:focused {
+    -fx-border-color: #52a878;
+}
+
+/* Primary action */
+.primary-button {
+    -fx-background-color: #2f9c63;
+    -fx-text-fill: #ffffff;
+    -fx-font-weight: bold;
+    -fx-background-radius: 7;
+    -fx-padding: 12 20;
+    -fx-cursor: hand;
+}
+.primary-button:hover {
+    -fx-background-color: #278452;
+}
+.primary-button:pressed {
+    -fx-background-color: #206c43;
+}
