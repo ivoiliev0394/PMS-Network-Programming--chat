@@ -1,0 +1,344 @@
+package labnet.client;
+
+import labnet.Frame;
+import labnet.blocking.ChatConnection;
+
+import javax.net.ssl.SSLContext;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
+import java.util.List;
+import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicInteger;
+
+import static labnet.Frame.*;
+
+/**
+ * One account over one TLS connection, for a caller that must never block (a JavaFX UI).
+ *
+ * <p>The service is UI-agnostic: every listener call and every returned future completes on the
+ * {@code callbacks} executor ({@code Platform::runLater} in JavaFX, a plain thread in tests).
+ * It applies the course rules on the client side:
+ * <ul>
+ *   <li>bounded outbox (Labs 2 and 5): a full outbox is a local rejection, never a hidden backlog;</li>
+ *   <li>at most four requests in flight (Lab 5): the fifth waits, the server never sees a fifth;</li>
+ *   <li>only the expected reply type is accepted (Lab 1); anything else closes the connection;</li>
+ *   <li>a reply timeout after the write is an unknown outcome (Labs 3 and 5): nothing is resent;</li>
+ *   <li>QUIT only after all outstanding replies (Lab 5), then close.</li>
+ * </ul>
+ */
+public final class ChatService implements AutoCloseable {
+    public enum State { DISCONNECTED, CONNECTING, ONLINE, FAILED }
+
+    /** Called on the callbacks executor. Implementations must not block. */
+    public interface Listener {
+        default void stateChanged(State state, Throwable cause) {}
+        default void message(ChatConnection.Message message) {}
+    }
+
+    /** The server answered with ERROR and this code (for example NO_SUCH_USER). */
+    public static final class ServerError extends Exception {
+        private final String code;
+        public ServerError(String code) { super(code); this.code = code; }
+        public String code() { return code; }
+    }
+
+    /** No reply in time although the request was written: the server may or may not have run it. */
+    public static final class UnknownOutcome extends Exception {
+        public UnknownOutcome() { super("UNKNOWN_OUTCOME"); }
+    }
+
+    /** Refused on this side; nothing was written to the server. */
+    public static final class LocalReject extends Exception {
+        public LocalReject(String reason) { super(reason); }
+    }
+
+    /** The connection ended although this side did not ask for it. */
+    public static final class ConnectionLost extends IOException {
+        public ConnectionLost() { super("CONNECTION_LOST"); }
+    }
+
+    public static final int MAX_IN_FLIGHT = 4, OUTBOX = 32, MAX_TEXT = 4096;
+    public static final long REPLY_TIMEOUT_MS = 10_000, QUIT_WAIT_MS = 3_000;
+    private static final int QUEUED = 0, SENT = 1, ABANDONED = 2;
+
+    private final String host, name;
+    private final int port;
+    private final Callable<SSLContext> tls;
+    private final Callable<byte[]> token;
+    private final Executor callbacks;
+    private final Listener listener;
+    private final ThreadPoolExecutor outbox;
+    private final Semaphore inFlight = new Semaphore(MAX_IN_FLIGHT);
+    private ChatConnection connection;          // guarded by this
+    private State state = State.DISCONNECTED;   // guarded by this
+    private boolean leaving, closed;            // guarded by this
+
+    /**
+     * @param tls   supplies the client SSLContext; called on the outbox thread (it may read files)
+     * @param token supplies the AUTH token; called on the outbox thread and never logged
+     */
+    public ChatService(String host, int port, String name, Callable<SSLContext> tls,
+                       Callable<byte[]> token, Executor callbacks, Listener listener) {
+        if (!Frame.validName(name)) throw new IllegalArgumentException("Invalid name");
+        this.host = host;
+        this.port = port;
+        this.name = name;
+        this.tls = tls;
+        this.token = token;
+        this.callbacks = callbacks;
+        this.listener = listener;
+        // One sender keeps the user's order; the bounded queue plus AbortPolicy is the outbox limit.
+        outbox = new ThreadPoolExecutor(1, 1, 0, TimeUnit.SECONDS, new ArrayBlockingQueue<>(OUTBOX),
+                Thread.ofVirtual().name("chat-outbox-" + name).factory(), new ThreadPoolExecutor.AbortPolicy());
+    }
+
+    public String name() { return name; }
+    public synchronized State state() { return state; }
+
+    /** TLS handshake, AUTH and LOGIN on the outbox thread. Never blocks the caller. */
+    public CompletableFuture<Void> connect() {
+        synchronized (this) {
+            if (closed) return deliver(CompletableFuture.failedFuture(new LocalReject("Услугата е затворена")));
+            if (state == State.CONNECTING || state == State.ONLINE)
+                return deliver(CompletableFuture.failedFuture(new LocalReject("Вече има връзка")));
+            leaving = false;
+            setState(State.CONNECTING, null);
+        }
+        var done = new CompletableFuture<Void>();
+        try {
+            outbox.execute(() -> open(done));
+        } catch (RejectedExecutionException full) {
+            synchronized (this) { setState(State.FAILED, new LocalReject("Твърде много чакащи заявки")); }
+            done.completeExceptionally(new LocalReject("Твърде много чакащи заявки"));
+        }
+        return deliver(done);
+    }
+
+    private void open(CompletableFuture<Void> done) {
+        ChatConnection opened = null;
+        try {
+            opened = new ChatConnection(host, port, tls.call(), this::onEvent);
+            expect(opened.request(AUTH, new Named(name, token.call()).pack()), OK);
+            expect(opened.request(LOGIN, bytes(name)), OK);
+        } catch (Exception failure) {
+            if (opened != null) opened.close();
+            Throwable cause = unwrap(failure);
+            synchronized (this) {
+                setState(leaving || closed ? State.DISCONNECTED : State.FAILED, leaving || closed ? null : cause);
+            }
+            done.completeExceptionally(cause);
+            return;
+        }
+        synchronized (this) {
+            if (leaving || closed) {
+                opened.close();
+                setState(State.DISCONNECTED, null);
+                done.completeExceptionally(new LocalReject("Свързването беше прекратено"));
+                return;
+            }
+            connection = opened;
+            setState(State.ONLINE, null);
+        }
+        ChatConnection current = opened;
+        opened.ended().thenRun(() -> onEnded(current));
+        done.complete(null);
+    }
+
+    /** BROADCAST; completes with the server receipt, for example {@code delivered=3;failed=0}. */
+    public CompletableFuture<String> broadcast(String text) {
+        try {
+            byte[] body = messageBytes(text);
+            return deliver(send(BROADCAST, body, DATA).thenApply(frame -> utf8(frame.body())));
+        } catch (LocalReject invalid) {
+            return deliver(CompletableFuture.failedFuture(invalid));
+        }
+    }
+
+    /** SEND to one logged-in user; completes when the server has written it to the recipient. */
+    public CompletableFuture<Void> sendPrivate(String recipient, String text) {
+        try {
+            if (recipient == null || !Frame.validName(recipient)) throw new LocalReject("Невалидно име на получател");
+            byte[] body = new Named(recipient, messageBytes(text)).pack();
+            return deliver(send(SEND, body, OK).thenApply(frame -> (Void) null));
+        } catch (LocalReject invalid) {
+            return deliver(CompletableFuture.failedFuture(invalid));
+        }
+    }
+
+    /** USERS: a snapshot of the logged-in names. */
+    public CompletableFuture<List<String>> users() {
+        return deliver(send(USERS, EMPTY, DATA).thenApply(frame ->
+                Arrays.stream(utf8(frame.body()).split("\n")).filter(user -> !user.isBlank()).toList()));
+    }
+
+    /** Waits (bounded) for outstanding replies, sends QUIT, then closes. Never blocks the caller. */
+    public CompletableFuture<Void> disconnect() {
+        ChatConnection target;
+        synchronized (this) {
+            leaving = true;
+            target = connection;
+            if (target == null) {
+                if (state != State.CONNECTING) setState(State.DISCONNECTED, null);
+                return deliver(CompletableFuture.completedFuture(null));
+            }
+        }
+        var done = new CompletableFuture<Void>();
+        Thread.ofVirtual().name("chat-quit-" + name).start(() -> {
+            try {
+                // Lab 5: QUIT only when nothing is in flight; holding every permit also stops new writes.
+                if (inFlight.tryAcquire(MAX_IN_FLIGHT, QUIT_WAIT_MS, TimeUnit.MILLISECONDS)) {
+                    try { target.submit(QUIT, EMPTY).get(QUIT_WAIT_MS, TimeUnit.MILLISECONDS); }
+                    finally { inFlight.release(MAX_IN_FLIGHT); }
+                }
+            } catch (Exception ignored) {
+                // Best effort: the socket is closed below in every case.
+            } finally {
+                target.close();
+                onEnded(target);
+                done.complete(null);
+            }
+        });
+        return deliver(done);
+    }
+
+    /** Immediate shutdown for application exit: closes the socket without waiting for replies. */
+    @Override
+    public void close() {
+        ChatConnection target;
+        synchronized (this) {
+            if (closed) return;
+            closed = true;
+            leaving = true;
+            target = connection;
+        }
+        if (target != null) {
+            target.close();
+            onEnded(target);
+        }
+        outbox.shutdownNow();
+    }
+
+    private CompletableFuture<Frame> send(int type, byte[] body, int expected) {
+        ChatConnection target;
+        synchronized (this) {
+            if (state != State.ONLINE || connection == null || leaving)
+                return CompletableFuture.failedFuture(new LocalReject("Няма връзка със сървъра"));
+            target = connection;
+        }
+        var result = new CompletableFuture<Frame>();
+        var stage = new AtomicInteger(QUEUED);
+        try {
+            outbox.execute(() -> write(target, type, body, expected, stage, result));
+        } catch (RejectedExecutionException full) {
+            return CompletableFuture.failedFuture(new LocalReject("Твърде много чакащи съобщения"));
+        }
+        // Not written yet: definitely not executed. Written but unanswered: outcome unknown (Lab 3).
+        CompletableFuture.delayedExecutor(REPLY_TIMEOUT_MS, TimeUnit.MILLISECONDS).execute(() -> {
+            if (stage.compareAndSet(QUEUED, ABANDONED))
+                result.completeExceptionally(new LocalReject("Не беше изпратено навреме"));
+            else result.completeExceptionally(new UnknownOutcome());
+        });
+        return result;
+    }
+
+    private void write(ChatConnection target, int type, byte[] body, int expected,
+                       AtomicInteger stage, CompletableFuture<Frame> result) {
+        if (result.isDone()) return;
+        try {
+            inFlight.acquire();
+        } catch (InterruptedException stop) {
+            Thread.currentThread().interrupt();
+            if (stage.compareAndSet(QUEUED, ABANDONED)) result.completeExceptionally(new LocalReject("Изпращането е спряно"));
+            return;
+        }
+        if (!isCurrent(target)) {
+            inFlight.release();
+            if (stage.compareAndSet(QUEUED, ABANDONED)) result.completeExceptionally(new LocalReject("Връзката е затворена"));
+            return;
+        }
+        if (!stage.compareAndSet(QUEUED, SENT)) { inFlight.release(); return; }
+        CompletableFuture<Frame> reply;
+        try {
+            reply = target.submit(type, body);
+        } catch (IOException | RuntimeException failure) {
+            inFlight.release();
+            result.completeExceptionally(failure);
+            return;
+        }
+        reply.whenComplete((frame, error) -> {
+            inFlight.release();
+            if (error != null) result.completeExceptionally(unwrap(error));
+            else if (frame.type() == expected) result.complete(frame);
+            else if (frame.type() == ERROR) result.completeExceptionally(new ServerError(utf8(frame.body())));
+            else {
+                target.close();   // Lab 1: a wrong reply type means the stream can no longer be trusted
+                result.completeExceptionally(new IOException("Unexpected reply type " + frame.type()));
+            }
+        });
+    }
+
+    private synchronized boolean isCurrent(ChatConnection target) {
+        return connection == target && state == State.ONLINE && !leaving;
+    }
+
+    private void onEvent(ChatConnection.Message message) {
+        post(() -> listener.message(message));   // never throws into the receiver thread
+    }
+
+    private void onEnded(ChatConnection ended) {
+        synchronized (this) {
+            if (connection != ended) return;
+            connection = null;
+            if (leaving || closed) setState(State.DISCONNECTED, null);
+            else setState(State.FAILED, new ConnectionLost());
+        }
+    }
+
+    private void setState(State next, Throwable cause) {   // caller holds the lock
+        state = next;
+        post(() -> listener.stateChanged(next, cause));
+    }
+
+    private <T> CompletableFuture<T> deliver(CompletableFuture<T> source) {
+        var target = new CompletableFuture<T>();
+        source.whenComplete((value, error) -> post(() -> {
+            if (error == null) target.complete(value);
+            else target.completeExceptionally(unwrap(error));
+        }));
+        return target;
+    }
+
+    private void post(Runnable action) {
+        try {
+            callbacks.execute(() -> {
+                try { action.run(); }
+                catch (RuntimeException bug) { System.err.println("ChatService callback failed: " + bug); }
+            });
+        } catch (RuntimeException rejected) {
+            // The UI executor is gone (application exit); nothing left to notify.
+        }
+    }
+
+    private static void expect(Frame reply, int type) throws ServerError, IOException {
+        if (reply.type() == type) return;
+        if (reply.type() == ERROR) throw new ServerError(utf8(reply.body()));
+        throw new IOException("Unexpected reply type " + reply.type());
+    }
+
+    private static byte[] messageBytes(String text) throws LocalReject {
+        if (text == null || text.isBlank()) throw new LocalReject("Празно съобщение");
+        byte[] bytes = Frame.bytes(text);
+        if (bytes.length > MAX_TEXT) throw new LocalReject("Съобщението е над 4096 байта");
+        return bytes;
+    }
+
+    private static String utf8(byte[] data) { return new String(data, StandardCharsets.UTF_8); }
+
+    private static Throwable unwrap(Throwable error) {
+        Throwable current = error;
+        while ((current instanceof CompletionException || current instanceof ExecutionException)
+                && current.getCause() != null) current = current.getCause();
+        return current;
+    }
+}

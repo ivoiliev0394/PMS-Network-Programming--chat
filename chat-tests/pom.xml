@@ -37,6 +37,14 @@
               <arguments><argument>all</argument></arguments>
             </configuration>
           </execution>
+          <execution>
+            <id>client-service-checks</id>
+            <phase>test</phase>
+            <goals><goal>java</goal></goals>
+            <configuration>
+              <mainClass>labnet.demo.ClientServiceDemo</mainClass>
+            </configuration>
+          </execution>
         </executions>
       </plugin>
     </plugins>

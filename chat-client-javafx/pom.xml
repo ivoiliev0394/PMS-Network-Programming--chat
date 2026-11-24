@@ -18,6 +18,12 @@
   </properties>
 
   <dependencies>
+    <!-- Frame, DemoKeys, Options, ChatConnection and the UI-agnostic ChatService. -->
+    <dependency>
+      <groupId>bg.pms.chat</groupId>
+      <artifactId>chat-common</artifactId>
+      <version>${project.version}</version>
+    </dependency>
     <dependency>
       <groupId>org.openjfx</groupId>
       <artifactId>javafx-controls</artifactId>
@@ -39,6 +45,8 @@
         <configuration>
           <!-- Non-Application launcher avoids special JavaFX main-class handling. -->
           <mainClass>labnet.fx.Main</mainClass>
+          <!-- Run from the project root, like ChatServer, so DemoKeys finds .local/tls. -->
+          <workingDirectory>${project.basedir}/..</workingDirectory>
         </configuration>
       </plugin>
     </plugins>

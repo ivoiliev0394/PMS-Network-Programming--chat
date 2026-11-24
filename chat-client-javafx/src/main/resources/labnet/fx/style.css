@@ -1,6 +1,5 @@
-/* PMS Chat - JavaFX green theme for Step 2.1
- * Designed to match the existing main.fxml style classes exactly.
- * UI preview only: networking is not enabled in this step.
+/* PMS Chat - JavaFX green theme (Step 2.1 layout, Step 3 connection states).
+ * Designed to match the main.fxml style classes exactly.
  */
 
 /* Entire window */
@@ -137,4 +136,88 @@
 }
 .primary-button:pressed {
     -fx-background-color: #206c43;
+}
+.primary-button:disabled,
+.secondary-button:disabled {
+    -fx-opacity: 0.45;
+}
+
+/* Secondary action (disconnect, refresh) */
+.secondary-button {
+    -fx-background-color: #ffffff;
+    -fx-text-fill: #24543c;
+    -fx-font-weight: bold;
+    -fx-background-radius: 7;
+    -fx-border-color: #9cc8ad;
+    -fx-border-radius: 7;
+    -fx-padding: 11 18;
+    -fx-cursor: hand;
+}
+.secondary-button:hover {
+    -fx-background-color: #eaf5ee;
+}
+
+/* Step 3: account rows on the dark sidebar */
+.account-list .list-cell .account-name {
+    -fx-text-fill: #f0fcf4;
+    -fx-font-size: 14px;
+}
+.state-dot {
+    -fx-font-size: 13px;
+    -fx-text-fill: #8aa697;
+}
+.state-dot.state-online {
+    -fx-text-fill: #7be3a4;
+}
+.state-dot.state-connecting {
+    -fx-text-fill: #f2cc5b;
+}
+.state-dot.state-failed {
+    -fx-text-fill: #ff8a7f;
+}
+.unread-badge {
+    -fx-background-color: #f0b24a;
+    -fx-background-radius: 9;
+    -fx-padding: 1 7;
+    -fx-text-fill: #2a1c00;
+    -fx-font-size: 11px;
+    -fx-font-weight: bold;
+}
+
+/* Step 3: connection state in the conversation header */
+.state-badge {
+    -fx-background-radius: 10;
+    -fx-padding: 3 10;
+    -fx-font-size: 12px;
+    -fx-font-weight: bold;
+    -fx-background-color: #9fb7a8;
+    -fx-text-fill: #173b2c;
+}
+.state-badge.state-online {
+    -fx-background-color: #2f9c63;
+    -fx-text-fill: #ffffff;
+}
+.state-badge.state-connecting {
+    -fx-background-color: #f2cc5b;
+    -fx-text-fill: #3d2c00;
+}
+.state-badge.state-failed {
+    -fx-background-color: #c0473f;
+    -fx-text-fill: #ffffff;
+}
+
+/* Step 3: message kinds */
+.messages-list .list-cell.msg-own {
+    -fx-text-fill: #1d5c3c;
+    -fx-font-weight: bold;
+}
+.messages-list .list-cell.msg-private-out {
+    -fx-text-fill: #5b3f8c;
+}
+.messages-list .list-cell.msg-system {
+    -fx-text-fill: #6b7d72;
+    -fx-font-style: italic;
+}
+.messages-list .list-cell.msg-error {
+    -fx-text-fill: #b3362e;
 }

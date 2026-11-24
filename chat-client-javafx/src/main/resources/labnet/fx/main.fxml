@@ -7,6 +7,7 @@
 <?import javafx.scene.control.TextField?>
 <?import javafx.scene.layout.BorderPane?>
 <?import javafx.scene.layout.HBox?>
+<?import javafx.scene.layout.Region?>
 <?import javafx.scene.layout.VBox?>
 
 <BorderPane xmlns="http://javafx.com/javafx/21" xmlns:fx="http://javafx.com/fxml/1"
@@ -14,18 +15,24 @@
     <left>
         <VBox spacing="18" prefWidth="235" styleClass="sidebar">
             <Label text="PMS CHAT" styleClass="brand-title"/>
-            <Label text="Accounts" styleClass="sidebar-heading"/>
+            <Label text="Акаунти" styleClass="sidebar-heading"/>
             <ListView fx:id="accountList" VBox.vgrow="ALWAYS" styleClass="account-list"/>
-            <Label text="Step 2.1 - UI layout" styleClass="sidebar-footnote"/>
+            <Label fx:id="endpointLabel" text="Сървър:" styleClass="sidebar-footnote"/>
+            <Label text="Стъпка 3 — асинхронна връзка" styleClass="sidebar-footnote"/>
         </VBox>
     </left>
     <center>
         <BorderPane styleClass="conversation-panel">
             <top>
                 <VBox spacing="7" styleClass="conversation-header">
-                    <Label text="Chat preview" styleClass="chat-title"/>
-                    <Label fx:id="activeAccountLabel" text="Active: ana" styleClass="muted-label"/>
-                    <Label fx:id="previewStateLabel" text="PREVIEW ONLY" styleClass="warning-label"/>
+                    <HBox spacing="12" alignment="CENTER_LEFT">
+                        <Label fx:id="activeAccountLabel" text="—" styleClass="chat-title"/>
+                        <Label fx:id="connectionStateLabel" text="Не е свързан" styleClass="state-badge"/>
+                        <Region HBox.hgrow="ALWAYS"/>
+                        <Button fx:id="connectButton" text="Свържи" onAction="#connect" styleClass="primary-button"/>
+                        <Button fx:id="disconnectButton" text="Изключи" onAction="#disconnect" styleClass="secondary-button"/>
+                    </HBox>
+                    <Label fx:id="statusLabel" styleClass="muted-label" wrapText="true"/>
                 </VBox>
             </top>
             <center>
@@ -34,13 +41,16 @@
             <bottom>
                 <VBox spacing="10" styleClass="composer">
                     <HBox spacing="10" alignment="CENTER_LEFT">
-                        <Label text="To:" styleClass="field-label"/>
+                        <Label text="До:" styleClass="field-label"/>
                         <ComboBox fx:id="recipientChoice" prefWidth="180"/>
+                        <Button fx:id="refreshButton" text="Обнови" onAction="#refreshUsers" styleClass="secondary-button"/>
+                        <Region HBox.hgrow="ALWAYS"/>
+                        <Label fx:id="pendingLabel" styleClass="warning-label"/>
                     </HBox>
                     <HBox spacing="10" alignment="CENTER_LEFT">
                         <TextField fx:id="messageInput" HBox.hgrow="ALWAYS"
-                                   promptText="Type a message (local UI preview)" onAction="#sendPreview"/>
-                        <Button text="Preview send" onAction="#sendPreview" styleClass="primary-button"/>
+                                   promptText="Напишете съобщение…" onAction="#send"/>
+                        <Button fx:id="sendButton" text="Изпрати" onAction="#send" styleClass="primary-button"/>
                     </HBox>
                 </VBox>
             </bottom>
