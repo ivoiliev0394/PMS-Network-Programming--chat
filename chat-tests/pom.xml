@@ -45,6 +45,23 @@
               <mainClass>labnet.demo.ClientServiceDemo</mainClass>
             </configuration>
           </execution>
+          <execution>
+            <id>store-pipeline-checks</id>
+            <phase>test</phase>
+            <goals><goal>java</goal></goals>
+            <configuration>
+              <mainClass>labnet.demo.StorePipelineDemo</mainClass>
+            </configuration>
+          </execution>
+          <execution>
+            <!-- Runs only with PMS_TEST_DB_URL / _USER / _PASSWORD; otherwise prints SKIP -->
+            <id>persistence-checks</id>
+            <phase>test</phase>
+            <goals><goal>java</goal></goals>
+            <configuration>
+              <mainClass>labnet.demo.PersistenceDemo</mainClass>
+            </configuration>
+          </execution>
         </executions>
       </plugin>
     </plugins>

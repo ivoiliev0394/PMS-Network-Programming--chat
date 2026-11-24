@@ -18,7 +18,7 @@
             <Label text="Акаунти" styleClass="sidebar-heading"/>
             <ListView fx:id="accountList" VBox.vgrow="ALWAYS" styleClass="account-list"/>
             <Label fx:id="endpointLabel" text="Сървър:" styleClass="sidebar-footnote"/>
-            <Label text="Стъпка 3 — асинхронна връзка" styleClass="sidebar-footnote"/>
+            <Label text="Стъпка 4 — история в базата" styleClass="sidebar-footnote"/>
         </VBox>
     </left>
     <center>
@@ -44,6 +44,7 @@
                         <Label text="До:" styleClass="field-label"/>
                         <ComboBox fx:id="recipientChoice" prefWidth="180"/>
                         <Button fx:id="refreshButton" text="Обнови" onAction="#refreshUsers" styleClass="secondary-button"/>
+                        <Label fx:id="unreadLabel" styleClass="warning-label"/>
                         <Region HBox.hgrow="ALWAYS"/>
                         <Label fx:id="pendingLabel" styleClass="warning-label"/>
                     </HBox>

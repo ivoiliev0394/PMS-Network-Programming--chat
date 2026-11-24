@@ -7,7 +7,8 @@ import java.nio.charset.*;
 public record Frame(int type, long id, byte[] body) {
     public static final int PING = 1, ECHO = 2, QUIT = 3, LOGIN = 0x10, BROADCAST = 0x12,
             SEND = 0x11, USERS = 0x13, STATS = 0x14, AUTH = 0x15, WORK = 0x20,
-            OK = 0x80, DATA = 0x81, EVENT = 0x82, ERROR = 0xff;
+            OK = 0x80, DATA = 0x81, EVENT = 0x82, ERROR = 0xff,
+            JSON = 0x30, EVENT_JSON = 0x83;   // protocol v2 (Step 4): UTF-8 JSON bodies, see docs/PROTOCOL.md
     public static final int HEADER = 6, MAX_PAYLOAD = 65536;
     public static final byte[] EMPTY = {};
 
@@ -41,6 +42,9 @@ public record Frame(int type, long id, byte[] body) {
         in.readFully(body);
         return new Frame(type, id, body);
     }
+
+    /** Events carry id 0 and are never sent by a client. */
+    public static boolean isEvent(int type) { return type == EVENT || type == EVENT_JSON; }
 
     public static boolean validName(String name) { return name.matches("[A-Za-z0-9_-]{1,24}"); }
 

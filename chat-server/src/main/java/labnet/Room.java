@@ -1,11 +1,22 @@
 package labnet;
 
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import labnet.protocol.ChatMessage;
+import labnet.protocol.HistoryPage;
+import labnet.protocol.JsonCodec;
+import labnet.store.MemoryChatStore;
+import labnet.store.StoreGateway;
+
 import java.io.*;
+import java.nio.charset.CharacterCodingException;
 import java.security.MessageDigest;
+import java.time.Instant;
 import java.util.*;
 import java.nio.ByteBuffer;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.LongAdder;
+import java.util.function.Function;
 
 import static labnet.Frame.*;
 
@@ -13,35 +24,62 @@ public final class Room implements AutoCloseable {
     public abstract static class Peer implements AutoCloseable {
         public volatile String name;
         public String model;
+        public volatile String remote;
         private String principal;
         private int authFailures;
         private boolean retired;
+        private UUID session;            // guarded by the Room monitor
+        private volatile boolean json;   // after HELLO: MESSAGE events as EVENT_JSON instead of binary EVENT
         public abstract CompletableFuture<Boolean> send(Frame frame);
         public abstract void close();
     }
+
+    /** Protocol v2 limits: a JSON reply stays well below the 65 528-byte body of a frame. */
+    public static final int MAX_JSON_REPLY = 60_000, MAX_HISTORY = 100, DEFAULT_HISTORY = 50;
+    private static final Set<String> HELLO_FIELDS = Set.of("type", "protocol"),
+            HISTORY_FIELDS = Set.of("type", "beforeMessageId", "limit");
 
     private final Map<String, Peer> members = new TreeMap<>();
     private final Map<String, byte[]> tokens;
     private final Set<Peer> connected = new HashSet<>();
     private final LongAdder requests = new LongAdder(), errors = new LongAdder(), rejected = new LongAdder();
     private final ThreadPoolExecutor workers = new ThreadPoolExecutor(4, 4, 0, TimeUnit.SECONDS, new ArrayBlockingQueue<>(64));
+    private final StoreGateway store;
+    private volatile boolean stopping;
 
     public Room(Map<String, byte[]> tokens) {
-        this.tokens = new ConcurrentHashMap<>(tokens);
+        this(tokens, new StoreGateway(new MemoryChatStore()));
     }
+    public Room(Map<String, byte[]> tokens, StoreGateway store) {
+        this.tokens = new ConcurrentHashMap<>(tokens);
+        this.store = store;
+        JsonCodec.encode(JsonCodec.object("READY"));   // load Jackson now, not inside the first message (~0.3 s)
+    }
+    public StoreGateway store() { return store; }
     public void provision(String name, byte[] token) { tokens.put(name, token); }
     public synchronized void enter(Peer peer) { connected.add(peer); }
     public void rejected() { rejected.increment(); }
     public synchronized String stats() {
         return "active=" + connected.size() + ";loggedIn=" + members.size() + ";requests=" + requests.sum()
-                + ";errors=" + errors.sum() + ";rejected=" + rejected.sum() + ";workQueued=" + workers.getQueue().size();
+                + ";errors=" + errors.sum() + ";rejected=" + rejected.sum() + ";workQueued=" + workers.getQueue().size()
+                + ";" + store.stats();
     }
-    public void close() { workers.shutdownNow(); }
+    /** The server is shutting down: sessions closed from now on end with reason SERVER_STOP. */
+    public void stopping() { stopping = true; }
+    public void close() { workers.shutdownNow(); store.close(); }
 
-    public synchronized void leave(Peer peer) {
-        connected.remove(peer);
-        peer.retired = true;
-        if (peer.name != null) members.remove(peer.name, peer);
+    public void leave(Peer peer) { leave(peer, stopping ? "SERVER_STOP" : "DISCONNECTED"); }
+    private void leave(Peer peer, String reason) {
+        UUID session;
+        synchronized (this) {
+            connected.remove(peer);
+            peer.retired = true;
+            if (peer.name != null) members.remove(peer.name, peer);
+            session = peer.session;
+            peer.session = null;
+        }
+        // The writer runs tasks in order, so this close always follows the session's open.
+        if (session != null) store.write(s -> { s.closeSession(session, reason); return null; });
     }
     private synchronized String login(Peer peer, String name) {
         if (peer.retired) return "SESSION_CLOSED";
@@ -56,6 +94,12 @@ public final class Room implements AutoCloseable {
     private synchronized String users() { return String.join("\n", members.keySet()); }
     private synchronized List<Peer> snapshot() { return List.copyOf(members.values()); }
     private synchronized Peer lookup(String name) { return members.get(name); }
+    /** False if the peer already left: then nobody else will close the session. */
+    private synchronized boolean opened(Peer peer, UUID session) {
+        if (peer.retired) return false;
+        peer.session = session;
+        return true;
+    }
 
     public static boolean validMessage(byte[] message) {
         if (message.length == 0 || message.length > 4096) return false;
@@ -63,15 +107,42 @@ public final class Room implements AutoCloseable {
         catch (IOException invalid) { return false; }
     }
 
+    /** Console messages: stored as SYSTEM messages and delivered with author "server". */
     public CompletableFuture<String> publish(String author, byte[] message) {
         if (!validMessage(message)) return CompletableFuture.completedFuture("BAD_PAYLOAD");
-        Frame event = new Frame(EVENT, 0, new Named(author, message).pack());
-        List<CompletableFuture<Boolean>> writes = new ArrayList<>();
-        for (Peer member : snapshot()) writes.add(member.send(event));
+        return broadcast(author, message).exceptionally(Room::codeOf);
+    }
+
+    // Lab 3: store first, then deliver. The single writer stores and queues the events, so every
+    // recipient sees the messages in id order. The writer never waits for a socket.
+    private CompletableFuture<String> broadcast(String author, byte[] message) {
+        String text = utf8(message);
+        String sender = "server".equals(author) ? null : author;
+        return store.write(s -> {
+            ChatMessage saved = s.saveGroupMessage(sender, text);
+            var writes = new ArrayList<CompletableFuture<Boolean>>();
+            Frame binary = binaryEvent(saved), json = messageEvent(saved);
+            for (Peer member : snapshot()) writes.add(member.send(member.json ? json : binary));
+            return writes;
+        }).thenCompose(Room::receipt);
+    }
+
+    private static CompletableFuture<String> receipt(List<CompletableFuture<Boolean>> writes) {
         return CompletableFuture.allOf(writes.toArray(CompletableFuture[]::new)).thenApply(done -> {
-            long delivered = writes.stream().filter(write -> write.join()).count();
+            long delivered = writes.stream().filter(CompletableFuture::join).count();
             return "delivered=" + delivered + ";failed=" + (writes.size() - delivered);
         });
+    }
+
+    private static Frame binaryEvent(ChatMessage message) {
+        String author = message.sender() == null ? "server" : message.sender();
+        return new Frame(EVENT, 0, new Named(author, bytes(message.content())).pack());
+    }
+
+    private static Frame messageEvent(ChatMessage message) {
+        ObjectNode event = JsonCodec.object("MESSAGE");
+        event.set("message", JsonCodec.tree(message));
+        return new Frame(EVENT_JSON, 0, JsonCodec.encode(event));
     }
 
     // Each transport dispatches requests serially per peer. NIO completes writes on its selector thread.
@@ -82,7 +153,7 @@ public final class Room implements AutoCloseable {
         byte[] body = request.body();
         try {
             if (type == QUIT && body.length == 0) {
-                leave(peer);
+                leave(peer, "QUIT");
                 return peer.send(new Frame(OK, id, EMPTY)).whenComplete((ok, ex) -> peer.close());
             }
             if (type == PING && body.length == 0) return peer.send(new Frame(OK, id, EMPTY));
@@ -94,7 +165,7 @@ public final class Room implements AutoCloseable {
                 String problem = login(peer, text(body));
                 return problem == null ? peer.send(new Frame(OK, id, EMPTY)) : error(peer, id, problem);
             }
-            if (type != USERS && type != BROADCAST && type != SEND && type != STATS && type != WORK)
+            if (type != USERS && type != BROADCAST && type != SEND && type != STATS && type != WORK && type != JSON)
                 return error(peer, id, "BAD_TYPE");
             if (peer.name == null) return error(peer, id, "NOT_LOGGED_IN");
             if (type == USERS)
@@ -102,19 +173,95 @@ public final class Room implements AutoCloseable {
             if (type == STATS)
                 return body.length == 0 ? peer.send(new Frame(DATA, id, bytes(stats() + ";model=" + peer.model))) : error(peer, id, "BAD_PAYLOAD");
             if (type == WORK) return work(peer, id, body);
+            if (type == JSON) return json(peer, id, body);
             if (type == SEND) {
                 Named to = Named.unpack(body);
                 if (!validMessage(to.value())) return error(peer, id, "BAD_PAYLOAD");
                 Peer target = lookup(to.name());
                 if (target == null) return error(peer, id, "NO_SUCH_USER");
-                return target.send(new Frame(EVENT, 0, new Named(peer.name, to.value()).pack())).thenCompose(ok ->
-                        ok ? peer.send(new Frame(OK, id, EMPTY)) : error(peer, id, "SLOW_RECIPIENT"));
+                return replyAfter(peer, id, sendPrivate(peer, target, to.name(), utf8(to.value())),
+                        ok -> ok ? peer.send(new Frame(OK, id, EMPTY)) : error(peer, id, "SLOW_RECIPIENT"));
             }
             if (!validMessage(body)) return error(peer, id, "BAD_PAYLOAD");
-            return publish(peer.name, body).thenCompose(counts -> peer.send(new Frame(DATA, id, bytes(counts))));
+            return replyAfter(peer, id, broadcast(peer.name, body), counts -> peer.send(new Frame(DATA, id, bytes(counts))));
         } catch (IOException invalid) {
             return error(peer, id, "BAD_PAYLOAD");
         }
+    }
+
+    /** Stores the message, then queues the event; protocol-2 senders also get it, with id and chat. */
+    private CompletableFuture<Boolean> sendPrivate(Peer from, Peer target, String recipient, String text) {
+        String sender = from.name;
+        return store.write(s -> {
+            ChatMessage saved = s.savePrivateMessage(sender, recipient, text);
+            if (from.json && from != target) from.send(messageEvent(saved));
+            return target.send(target.json ? messageEvent(saved) : binaryEvent(saved));
+        }).thenCompose(Function.identity());
+    }
+
+    /** Exactly one reply: the success reply, or ERROR BUSY / EXPIRED / FAILED from the store. */
+    private <T> CompletableFuture<Boolean> replyAfter(Peer peer, long id, CompletableFuture<T> task,
+                                                      Function<T, CompletableFuture<Boolean>> reply) {
+        return task.handle((value, failure) -> failure == null ? reply.apply(value) : error(peer, id, codeOf(failure)))
+                .thenCompose(Function.identity());
+    }
+
+    private static String codeOf(Throwable failure) {
+        Throwable cause = failure;
+        while (cause instanceof CompletionException && cause.getCause() != null) cause = cause.getCause();
+        return cause instanceof StoreGateway.StoreException stored ? stored.code() : "FAILED";
+    }
+
+    private static String utf8(byte[] valid) {
+        try { return text(valid); }
+        catch (CharacterCodingException impossible) { throw new IllegalArgumentException(impossible); }   // validMessage checked it
+    }
+
+    // Protocol v2 (docs/PROTOCOL.md): a JSON object with a type; replies are DATA with a JSON object.
+    private CompletableFuture<Boolean> json(Peer peer, long id, byte[] body) {
+        JsonNode request;
+        try { request = JsonCodec.parse(body); }
+        catch (IOException invalid) { return error(peer, id, "BAD_PAYLOAD"); }
+        switch (request.get("type").asText()) {
+            case "HELLO" -> {
+                JsonNode protocol = request.get("protocol");
+                if (!JsonCodec.onlyFields(request, HELLO_FIELDS) || protocol == null || !protocol.isInt() || protocol.intValue() != 2)
+                    return error(peer, id, "BAD_PAYLOAD");
+                peer.json = true;
+                ObjectNode reply = JsonCodec.object("HELLO_OK").put("protocol", 2).put("user", peer.name)
+                        .put("generalChatId", store.generalChatId()).put("serverTime", Instant.now().toString());
+                return peer.send(new Frame(DATA, id, JsonCodec.encode(reply)));
+            }
+            case "HISTORY" -> {
+                JsonNode before = request.get("beforeMessageId"), limit = request.get("limit");
+                if (!JsonCodec.onlyFields(request, HISTORY_FIELDS)
+                        || (before != null && !(before.isIntegralNumber() && before.canConvertToLong() && before.longValue() > 0))
+                        || (limit != null && !(limit.isInt() && limit.intValue() >= 1 && limit.intValue() <= MAX_HISTORY)))
+                    return error(peer, id, "BAD_PAYLOAD");
+                String user = peer.name;
+                long beforeId = before == null ? Long.MAX_VALUE : before.longValue();
+                int size = limit == null ? DEFAULT_HISTORY : limit.intValue();
+                return replyAfter(peer, id, store.read(s -> s.history(user, beforeId, size)),
+                        page -> peer.send(new Frame(DATA, id, historyReply(page))));
+            }
+            default -> { return error(peer, id, "BAD_TYPE"); }
+        }
+    }
+
+    /** Keeps the newest messages that fit in MAX_JSON_REPLY; whatever is cut is reported as hasMore. */
+    static byte[] historyReply(HistoryPage page) {
+        List<ChatMessage> messages = page.messages();
+        int budget = MAX_JSON_REPLY, keep = 0;
+        for (int i = messages.size() - 1; i >= 0; i--) {
+            int size = JsonCodec.encode(messages.get(i)).length + 1;
+            if (size > budget) break;
+            budget -= size;
+            keep++;
+        }
+        ObjectNode reply = JsonCodec.object("HISTORY_PAGE");
+        reply.set("messages", JsonCodec.tree(messages.subList(messages.size() - keep, messages.size())));
+        reply.put("hasMore", page.hasMore() || keep < messages.size());
+        return JsonCodec.encode(reply);
     }
 
     private CompletableFuture<Boolean> authenticate(Peer peer, long id, byte[] body) throws IOException {
@@ -130,6 +277,12 @@ public final class Room implements AutoCloseable {
             return result;
         }
         peer.principal = credential.name();
+        // The session row is written in the background: AUTH keeps its protocol-1 behaviour and timing.
+        // Open is queued before any close of the same session, and the writer keeps that order.
+        UUID session = UUID.randomUUID();
+        String user = peer.principal, remote = peer.remote, transport = peer.model;
+        store.write(s -> { s.openSession(session, user, remote, transport); return null; });
+        if (!opened(peer, session)) store.write(s -> { s.closeSession(session, "DISCONNECTED"); return null; });
         return peer.send(new Frame(OK, id, EMPTY));
     }
     private CompletableFuture<Boolean> work(Peer peer, long id, byte[] body) {

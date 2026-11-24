@@ -1,11 +1,18 @@
 package labnet.client;
 
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import labnet.Frame;
 import labnet.blocking.ChatConnection;
+import labnet.protocol.ChatMessage;
+import labnet.protocol.HistoryPage;
+import labnet.protocol.JsonCodec;
 
 import javax.net.ssl.SSLContext;
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.*;
@@ -26,6 +33,11 @@ import static labnet.Frame.*;
  *   <li>a reply timeout after the write is an unknown outcome (Labs 3 and 5): nothing is resent;</li>
  *   <li>QUIT only after all outstanding replies (Lab 5), then close.</li>
  * </ul>
+ *
+ * <p>After LOGIN it sends HELLO (protocol v2). A v2 server then sends stored messages as MESSAGE events
+ * with ids, and {@link #history} pages back through the history; binary events are ignored, because the
+ * history covers them. A protocol-1 server answers HELLO with ERROR, and the service keeps working with
+ * binary events as in Step 3.
  */
 public final class ChatService implements AutoCloseable {
     public enum State { DISCONNECTED, CONNECTING, ONLINE, FAILED }
@@ -33,7 +45,10 @@ public final class ChatService implements AutoCloseable {
     /** Called on the callbacks executor. Implementations must not block. */
     public interface Listener {
         default void stateChanged(State state, Throwable cause) {}
+        /** Protocol 1 only: a binary EVENT (author and text). */
         default void message(ChatConnection.Message message) {}
+        /** Protocol 2: a stored message with its id, chat, sender and recipient. */
+        default void chatMessage(ChatMessage message) {}
     }
 
     /** The server answered with ERROR and this code (for example NO_SUCH_USER). */
@@ -58,7 +73,7 @@ public final class ChatService implements AutoCloseable {
         public ConnectionLost() { super("CONNECTION_LOST"); }
     }
 
-    public static final int MAX_IN_FLIGHT = 4, OUTBOX = 32, MAX_TEXT = 4096;
+    public static final int MAX_IN_FLIGHT = 4, OUTBOX = 32, MAX_TEXT = 4096, MAX_HISTORY = 100, MAX_EARLY_EVENTS = 1000;
     public static final long REPLY_TIMEOUT_MS = 10_000, QUIT_WAIT_MS = 3_000;
     private static final int QUEUED = 0, SENT = 1, ABANDONED = 2;
 
@@ -73,6 +88,40 @@ public final class ChatService implements AutoCloseable {
     private ChatConnection connection;          // guarded by this
     private State state = State.DISCONNECTED;   // guarded by this
     private boolean leaving, closed;            // guarded by this
+    private volatile int protocol;              // of the current connection: 1 or 2, 0 when offline
+    private volatile long generalChatId;
+
+    /**
+     * Routes the events of one connection. Until the HELLO reply decides the protocol, binary events are
+     * kept; with protocol 2 they are dropped (HISTORY and MESSAGE events cover them), with 1 delivered.
+     */
+    private final class Link {
+        private int version;   // guarded by this; 0 until decided
+        private final List<ChatConnection.Message> early = new ArrayList<>();
+
+        synchronized void binary(ChatConnection.Message message) {
+            if (version == 1) post(() -> listener.message(message));
+            else if (version == 0 && early.size() < MAX_EARLY_EVENTS) early.add(message);
+        }
+
+        synchronized void decide(int protocolVersion) {
+            version = protocolVersion;
+            if (protocolVersion == 1) for (var message : early) post(() -> listener.message(message));
+            early.clear();
+        }
+
+        /** Runs on the receiver thread; a malformed event closes the connection (Lab 1). */
+        void json(String body) {
+            try {
+                JsonNode event = JsonCodec.parse(Frame.bytes(body));
+                if (!"MESSAGE".equals(event.get("type").asText())) return;   // newer event types: ignore
+                ChatMessage message = JsonCodec.read(event.get("message"), ChatMessage.class);
+                post(() -> listener.chatMessage(message));
+            } catch (IOException | RuntimeException malformed) {
+                throw new UncheckedIOException(new IOException("Malformed MESSAGE event", malformed));
+            }
+        }
+    }
 
     /**
      * @param tls   supplies the client SSLContext; called on the outbox thread (it may read files)
@@ -95,6 +144,9 @@ public final class ChatService implements AutoCloseable {
 
     public String name() { return name; }
     public synchronized State state() { return state; }
+    /** 2 when the server accepted HELLO, 1 for a protocol-1 server, 0 when not connected. */
+    public int protocol() { return protocol; }
+    public long generalChatId() { return generalChatId; }
 
     /** TLS handshake, AUTH and LOGIN on the outbox thread. Never blocks the caller. */
     public CompletableFuture<Void> connect() {
@@ -117,10 +169,14 @@ public final class ChatService implements AutoCloseable {
 
     private void open(CompletableFuture<Void> done) {
         ChatConnection opened = null;
+        int version;
         try {
-            opened = new ChatConnection(host, port, tls.call(), this::onEvent);
+            var link = new Link();
+            opened = new ChatConnection(host, port, tls.call(), link::binary, link::json);
             expect(opened.request(AUTH, new Named(name, token.call()).pack()), OK);
             expect(opened.request(LOGIN, bytes(name)), OK);
+            version = hello(opened);
+            link.decide(version);
         } catch (Exception failure) {
             if (opened != null) opened.close();
             Throwable cause = unwrap(failure);
@@ -138,11 +194,49 @@ public final class ChatService implements AutoCloseable {
                 return;
             }
             connection = opened;
+            protocol = version;
             setState(State.ONLINE, null);
         }
         ChatConnection current = opened;
         opened.ended().thenRun(() -> onEnded(current));
         done.complete(null);
+    }
+
+    /** HELLO {"protocol":2}: 2 on HELLO_OK, 1 when the server answers with ERROR (no JSON support). */
+    private int hello(ChatConnection target) throws Exception {
+        ObjectNode request = JsonCodec.object("HELLO").put("protocol", 2);
+        Frame reply = target.request(JSON, JsonCodec.encode(request));
+        if (reply.type() == ERROR) return 1;
+        expect(reply, DATA);
+        JsonNode ok = JsonCodec.parse(reply.body());
+        if (!"HELLO_OK".equals(ok.get("type").asText()) || ok.path("protocol").asInt() != 2)
+            throw new IOException("Unexpected HELLO reply");
+        generalChatId = ok.path("generalChatId").asLong();
+        return 2;
+    }
+
+    /**
+     * HISTORY (protocol 2): up to {@code limit} stored messages older than {@code beforeMessageId}
+     * ({@code null} = the newest), oldest first, only from this user's chats.
+     */
+    public CompletableFuture<HistoryPage> history(Long beforeMessageId, int limit) {
+        if (protocol != 2) return deliver(CompletableFuture.failedFuture(new LocalReject("Сървърът не поддържа история")));
+        if (limit < 1 || limit > MAX_HISTORY) throw new IllegalArgumentException("limit 1.." + MAX_HISTORY);
+        ObjectNode request = JsonCodec.object("HISTORY").put("limit", limit);
+        if (beforeMessageId != null) request.put("beforeMessageId", beforeMessageId);
+        return deliver(send(JSON, JsonCodec.encode(request), DATA).thenApply(ChatService::historyPage));
+    }
+
+    private static HistoryPage historyPage(Frame frame) {
+        try {
+            JsonNode page = JsonCodec.parse(frame.body());
+            if (!"HISTORY_PAGE".equals(page.get("type").asText()) || !page.path("messages").isArray())
+                throw new IOException("Unexpected HISTORY reply");
+            return new HistoryPage(List.of(JsonCodec.read(page.get("messages"), ChatMessage[].class)),
+                    page.path("hasMore").asBoolean());
+        } catch (IOException malformed) {
+            throw new CompletionException(malformed);
+        }
     }
 
     /** BROADCAST; completes with the server receipt, for example {@code delivered=3;failed=0}. */
@@ -282,14 +376,11 @@ public final class ChatService implements AutoCloseable {
         return connection == target && state == State.ONLINE && !leaving;
     }
 
-    private void onEvent(ChatConnection.Message message) {
-        post(() -> listener.message(message));   // never throws into the receiver thread
-    }
-
     private void onEnded(ChatConnection ended) {
         synchronized (this) {
             if (connection != ended) return;
             connection = null;
+            protocol = 0;
             if (leaving || closed) setState(State.DISCONNECTED, null);
             else setState(State.FAILED, new ConnectionLost());
         }

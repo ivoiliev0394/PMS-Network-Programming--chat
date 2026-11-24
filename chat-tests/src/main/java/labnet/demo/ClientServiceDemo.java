@@ -5,6 +5,8 @@ import labnet.ConsoleIO;
 import labnet.blocking.ChatConnection;
 import labnet.client.ChatService;
 import labnet.client.ChatService.State;
+import labnet.protocol.ChatMessage;
+import labnet.protocol.HistoryPage;
 import labnet.tls.DemoKeys;
 
 import javax.net.ssl.SSLContext;
@@ -18,6 +20,7 @@ import java.util.concurrent.*;
  * Step 3 checks for the UI-agnostic ChatService against a real ChatServer. One platform thread
  * plays the JavaFX Application Thread: every callback must arrive on it, and it must stay free
  * while the server is slow (the client-side version of the Lab 5 starter experiment).
+ * The server speaks protocol v2, so messages arrive as MESSAGE events; client07 reads the history.
  */
 public final class ClientServiceDemo {
     private static final String UI_THREAD = "fake-fx";
@@ -31,6 +34,8 @@ public final class ClientServiceDemo {
     private static final class Probe implements ChatService.Listener {
         final String name;
         final BlockingQueue<ChatConnection.Message> inbox = new LinkedBlockingQueue<>();
+        final BlockingQueue<ChatMessage> echoes = new LinkedBlockingQueue<>();   // own private messages
+        final List<ChatMessage> stored = new CopyOnWriteArrayList<>();
         final BlockingQueue<State> states = new LinkedBlockingQueue<>();
         final Set<String> threads = ConcurrentHashMap.newKeySet();
 
@@ -44,6 +49,13 @@ public final class ClientServiceDemo {
         @Override public void message(ChatConnection.Message message) {
             threads.add(Thread.currentThread().getName());
             inbox.add(message);
+        }
+
+        @Override public void chatMessage(ChatMessage message) {
+            threads.add(Thread.currentThread().getName());
+            stored.add(message);
+            if (ChatMessage.PRIVATE.equals(message.chatType()) && name.equals(message.sender())) echoes.add(message);
+            else inbox.add(new ChatConnection.Message(message.sender() == null ? "server" : message.sender(), message.content()));
         }
 
         void expect(String author, String text) throws InterruptedException {
@@ -88,6 +100,7 @@ public final class ClientServiceDemo {
                 privateMessage(services, probes);
                 unreachableServer(tls, ui);
                 disconnectAll(server, services, probes);
+                historyAfterReconnect(services, probes);
                 for (var probe : probes.values())
                     check(probe.threads.equals(Set.of(UI_THREAD)), probe.name + " callbacks ran on " + probe.threads);
             } finally {
@@ -167,10 +180,45 @@ public final class ClientServiceDemo {
         services.get("ana").users().get(3, TimeUnit.SECONDS);
         check(probes.get("boris").inbox.isEmpty(), "boris received " + probes.get("boris").inbox);
         check(probes.get("ana").inbox.isEmpty(), "ana received " + probes.get("ana").inbox);
+        var echo = probes.get("ana").echoes.poll(3, TimeUnit.SECONDS);
+        check(echo != null && echo.content().equals("secret") && "iva".equals(echo.recipient()), "ana's echo " + echo);
         var missing = failureOf(services.get("ana").sendPrivate("nobody", "hi"));
         check(missing instanceof ChatService.ServerError error && error.code().equals("NO_SUCH_USER"), "missing: " + missing);
         ConsoleIO.line("only iva got it; unknown user -> NO_SUCH_USER");
         System.out.println("PASS client04");
+    }
+
+    private static void historyAfterReconnect(Map<String, ChatService> services, Map<String, Probe> probes) throws Exception {
+        ConsoleIO.line("\nclient07. Protocol v2: after reconnecting, HISTORY returns what was said, only to members");
+        var ana = services.get("ana");
+        var boris = services.get("boris");
+        ana.connect().get(5, TimeUnit.SECONDS);
+        boris.connect().get(5, TimeUnit.SECONDS);
+        check(ana.protocol() == 2 && ana.generalChatId() > 0, "HELLO_OK: protocol " + ana.protocol());
+        HistoryPage page = ana.history(null, 100).get(5, TimeUnit.SECONDS);
+        var texts = page.messages().stream().map(ChatMessage::content).toList();
+        var expected = new ArrayList<String>();
+        for (int n = 1; n <= 10; n++) expected.add("burst-" + n);
+        expected.add("held");
+        expected.add("secret");
+        check(texts.equals(expected), "ana's history " + texts);
+        check(!page.hasMore(), "hasMore for a short history");
+        var ids = page.messages().stream().mapToLong(ChatMessage::messageId).toArray();
+        for (int i = 1; i < ids.length; i++) check(ids[i] > ids[i - 1], "ids must grow: " + Arrays.toString(ids));
+        var secret = page.messages().getLast();
+        check(secret.chatType().equals(ChatMessage.PRIVATE) && "ana".equals(secret.sender()) && "iva".equals(secret.recipient()),
+                "private message " + secret);
+        // The ids match what the live MESSAGE events carried, so a client can merge both without duplicates.
+        var live = probes.get("ana").stored.stream().mapToLong(ChatMessage::messageId).boxed().toList();
+        check(page.messages().stream().allMatch(message -> live.contains(message.messageId())), "history ids vs live ids");
+        HistoryPage older = ana.history(ids[ids.length - 1], 5).get(5, TimeUnit.SECONDS);
+        check(older.messages().size() == 5 && older.hasMore(), "page before the last message: " + older);
+        var borisTexts = boris.history(null, 100).get(5, TimeUnit.SECONDS).messages().stream().map(ChatMessage::content).toList();
+        check(!borisTexts.contains("secret") && borisTexts.contains("held"), "boris must not see ana -> iva: " + borisTexts);
+        ana.disconnect().get(5, TimeUnit.SECONDS);
+        boris.disconnect().get(5, TimeUnit.SECONDS);
+        ConsoleIO.line("ana: " + texts.size() + " messages, ids growing, private one only for ana and iva; paging with hasMore");
+        System.out.println("PASS client07");
     }
 
     private static void unreachableServer(SSLContext tls, Executor ui) throws Exception {

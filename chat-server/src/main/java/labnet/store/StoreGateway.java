@@ -1,0 +1,145 @@
+package labnet.store;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.*;
+import java.util.concurrent.atomic.LongAdder;
+
+/**
+ * The only way from the network code to the store: the bounded pipeline of Lab 5.
+ * <ul>
+ *   <li>{@code store-writer}: one thread for every write, so messages are stored and delivered in id order;</li>
+ *   <li>{@code store-pool}: four threads for reads (history);</li>
+ *   <li>each has a queue of 64 and refuses more with {@code BUSY} instead of growing;</li>
+ *   <li>a task that waited more than 500 ms is not run and ends with {@code EXPIRED};</li>
+ *   <li>a task that throws ends with {@code FAILED};</li>
+ *   <li>every accepted task completes its future exactly once, also at shutdown.</li>
+ * </ul>
+ * Futures complete on the store threads; callers continue with non-blocking work only.
+ */
+public final class StoreGateway implements AutoCloseable {
+    public static final int QUEUE_CAPACITY = 64, READERS = 4;
+    public static final long MAX_QUEUE_WAIT_MS = 500, SHUTDOWN_WAIT_MS = 3_000, MAX_TEST_DELAY_MS = 10_000;
+
+    @FunctionalInterface
+    public interface Call<T> {
+        T run(ChatStore store) throws Exception;
+    }
+
+    /** The error code the client receives: BUSY, EXPIRED or FAILED. */
+    public static final class StoreException extends RuntimeException {
+        private final String code;
+
+        StoreException(String code, Throwable cause) {
+            super(code, cause, false, false);
+            this.code = code;
+        }
+
+        public String code() { return code; }
+    }
+
+    private final class Task<T> implements Runnable {
+        final Call<T> call;
+        final CompletableFuture<T> result = new CompletableFuture<>();
+        final long queuedAt = System.nanoTime();
+
+        Task(Call<T> call) { this.call = call; }
+
+        @Override
+        public void run() {
+            if (System.nanoTime() - queuedAt > TimeUnit.MILLISECONDS.toNanos(MAX_QUEUE_WAIT_MS)) {
+                expired.increment();
+                result.completeExceptionally(new StoreException("EXPIRED", null));
+                return;
+            }
+            try {
+                long pause = delayMs;
+                if (pause > 0) Thread.sleep(pause);   // /db-delay: a slow database for the checks
+                result.complete(call.run(store));
+            } catch (Throwable failure) {
+                if (failure instanceof InterruptedException) Thread.currentThread().interrupt();
+                failed.increment();
+                System.err.println("store: " + failure);
+                result.completeExceptionally(new StoreException("FAILED", failure));
+            }
+        }
+
+        void abandon() {
+            result.completeExceptionally(new StoreException("EXPIRED", null));
+        }
+    }
+
+    private final ChatStore store;
+    private final ThreadPoolExecutor writer, readers;
+    private final LongAdder rejected = new LongAdder(), expired = new LongAdder(), failed = new LongAdder();
+    private volatile long delayMs;
+
+    public StoreGateway(ChatStore store) {
+        this(store, QUEUE_CAPACITY);
+    }
+
+    public StoreGateway(ChatStore store, int capacity) {
+        this.store = store;
+        writer = pool("store-writer", 1, capacity);
+        readers = pool("store-pool", READERS, capacity);
+    }
+
+    private static ThreadPoolExecutor pool(String name, int threads, int capacity) {
+        return new ThreadPoolExecutor(threads, threads, 0, TimeUnit.SECONDS, new ArrayBlockingQueue<>(capacity),
+                Thread.ofPlatform().name(name + "-", 1).daemon(true).factory(), new ThreadPoolExecutor.AbortPolicy());
+    }
+
+    public long generalChatId() { return store.generalChatId(); }
+
+    public String describe() { return store.describe(); }
+
+    /** Test hook (/db-delay): every task first sleeps this long, like a slow database. */
+    public void delay(long millis) {
+        if (millis < 0 || millis > MAX_TEST_DELAY_MS) throw new IllegalArgumentException("Delay must be 0.." + MAX_TEST_DELAY_MS);
+        delayMs = millis;
+    }
+
+    public <T> CompletableFuture<T> write(Call<T> call) { return submit(writer, call); }
+
+    public <T> CompletableFuture<T> read(Call<T> call) { return submit(readers, call); }
+
+    private <T> CompletableFuture<T> submit(ThreadPoolExecutor executor, Call<T> call) {
+        var task = new Task<>(call);
+        try {
+            executor.execute(task);
+        } catch (RejectedExecutionException full) {
+            rejected.increment();
+            task.result.completeExceptionally(new StoreException("BUSY", full));
+        }
+        return task.result;
+    }
+
+    /** Counters for /stats; {@code dbQueued} is the current backlog of both queues. */
+    public String stats() {
+        return "dbQueued=" + (writer.getQueue().size() + readers.getQueue().size()) + ";dbRejected=" + rejected.sum()
+                + ";dbExpired=" + expired.sum() + ";dbFailed=" + failed.sum();
+    }
+
+    /** Stops taking tasks, waits up to 3 s for the accepted ones, then reports and fails the rest. */
+    @Override
+    public void close() {
+        writer.shutdown();
+        readers.shutdown();
+        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(SHUTDOWN_WAIT_MS);
+        try {
+            writer.awaitTermination(Math.max(0, deadline - System.nanoTime()), TimeUnit.NANOSECONDS);
+            readers.awaitTermination(Math.max(0, deadline - System.nanoTime()), TimeUnit.NANOSECONDS);
+        } catch (InterruptedException stop) {
+            Thread.currentThread().interrupt();
+        }
+        List<Runnable> left = new ArrayList<>(writer.shutdownNow());
+        left.addAll(readers.shutdownNow());
+        for (Runnable task : left) ((Task<?>) task).abandon();
+        if (!left.isEmpty()) System.err.println("store: " + left.size() + " unfinished tasks at shutdown");
+        try {
+            store.close();
+        } catch (Exception failure) {
+            System.err.println("store: close failed: " + failure);
+        }
+    }
+}

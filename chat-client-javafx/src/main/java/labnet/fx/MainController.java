@@ -3,6 +3,8 @@ package labnet.fx;
 import javafx.beans.InvalidationListener;
 import javafx.collections.FXCollections;
 import javafx.collections.ListChangeListener;
+import javafx.collections.MapChangeListener;
+import javafx.collections.ObservableList;
 import javafx.fxml.FXML;
 import javafx.scene.control.*;
 import javafx.scene.layout.HBox;
@@ -14,6 +16,7 @@ import labnet.fx.model.ChatLine;
 import labnet.fx.service.AccountManager;
 
 import java.util.Locale;
+import java.util.stream.Collectors;
 
 /**
  * Main window. Every handler only starts asynchronous work through AccountContext/ChatService;
@@ -28,6 +31,7 @@ public final class MainController {
     @FXML private Label connectionStateLabel;
     @FXML private Label statusLabel;
     @FXML private Label pendingLabel;
+    @FXML private Label unreadLabel;
     @FXML private Label endpointLabel;
     @FXML private Button connectButton;
     @FXML private Button disconnectButton;
@@ -38,7 +42,9 @@ public final class MainController {
     private final InvalidationListener controlsChanged = observable -> updateControls();
     private final ListChangeListener<String> recipientsChanged = change -> keepRecipient();
     private final ListChangeListener<ChatLine> linesChanged = change -> scrollToEnd();
+    private final MapChangeListener<String, Integer> unreadChanged = change -> updateUnread();
     private AccountContext active;
+    private ObservableList<ChatLine> shown;
 
     public MainController(AccountManager accounts) {
         this.accounts = accounts;
@@ -57,6 +63,13 @@ public final class MainController {
         messagesList.setPlaceholder(new Label("Още няма съобщения"));
         messageInput.textProperty().addListener(controlsChanged);
         accountList.getSelectionModel().selectedItemProperty().addListener((observable, previous, selected) -> show(selected));
+        // "До:" also picks the conversation on screen: "Всички" or the private chat with that user.
+        recipientChoice.valueProperty().addListener((observable, previous, selected) -> {
+            if (active != null && selected != null) {
+                active.select(selected);
+                showConversation();
+            }
+        });
         accountList.getSelectionModel().selectFirst();
     }
 
@@ -67,7 +80,7 @@ public final class MainController {
             active.stateProperty().removeListener(controlsChanged);
             active.pendingProperty().removeListener(controlsChanged);
             active.recipients().removeListener(recipientsChanged);
-            active.lines().removeListener(linesChanged);
+            active.unreadByConversation().removeListener(unreadChanged);
             statusLabel.textProperty().unbind();
         }
         active = next;
@@ -75,16 +88,40 @@ public final class MainController {
             next.setVisible(true);
             activeAccountLabel.setText(next.name());
             statusLabel.textProperty().bind(next.statusProperty());
-            messagesList.setItems(next.lines());
             recipientChoice.setItems(next.recipients());
             next.stateProperty().addListener(controlsChanged);
             next.pendingProperty().addListener(controlsChanged);
             next.recipients().addListener(recipientsChanged);
-            next.lines().addListener(linesChanged);
+            next.unreadByConversation().addListener(unreadChanged);
             keepRecipient();
-            scrollToEnd();
+            showConversation();
         }
         updateControls();
+        updateUnread();
+    }
+
+    /** Shows the conversation the active account has selected and follows its new lines. */
+    private void showConversation() {
+        if (shown != null) shown.removeListener(linesChanged);
+        shown = active == null ? null : active.conversation(active.current());
+        messagesList.setItems(shown);
+        if (shown != null) {
+            shown.addListener(linesChanged);
+            scrollToEnd();
+        }
+        updateUnread();
+    }
+
+    /** Private chats with unread messages, for example "Нови: iva (2)". */
+    private void updateUnread() {
+        if (active == null || active.unreadByConversation().isEmpty()) {
+            unreadLabel.setText("");
+            return;
+        }
+        unreadLabel.setText("Нови: " + active.unreadByConversation().entrySet().stream()
+                .sorted(java.util.Map.Entry.comparingByKey())
+                .map(entry -> entry.getKey() + " (" + entry.getValue() + ")")
+                .collect(Collectors.joining(", ")));
     }
 
     @FXML
@@ -118,7 +155,7 @@ public final class MainController {
         connectButton.setDisable(active == null || online || state == State.CONNECTING);
         disconnectButton.setDisable(active == null || !(online || state == State.CONNECTING));
         refreshButton.setDisable(!online);
-        recipientChoice.setDisable(!online);
+        recipientChoice.setDisable(active == null);   // conversations stay readable offline
         messageInput.setDisable(!online);
         String text = messageInput.getText();
         sendButton.setDisable(!online || text == null || text.isBlank());
@@ -130,12 +167,14 @@ public final class MainController {
 
     private void keepRecipient() {
         var items = recipientChoice.getItems();
-        if (items.isEmpty()) return;
-        if (recipientChoice.getValue() == null || !items.contains(recipientChoice.getValue()))
-            recipientChoice.getSelectionModel().selectFirst();
+        if (items.isEmpty() || active == null) return;
+        String wanted = active.current();
+        if (!items.contains(wanted)) wanted = items.getFirst();
+        if (!wanted.equals(recipientChoice.getValue())) recipientChoice.setValue(wanted);
     }
 
     private void scrollToEnd() {
+        if (messagesList.getItems() == null) return;
         int size = messagesList.getItems().size();
         if (size > 0) messagesList.scrollTo(size - 1);
     }
