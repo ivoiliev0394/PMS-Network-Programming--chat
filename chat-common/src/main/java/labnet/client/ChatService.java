@@ -84,6 +84,7 @@ public final class ChatService implements AutoCloseable {
     private final Executor callbacks;
     private final Listener listener;
     private final ThreadPoolExecutor outbox;
+    private final ScheduledThreadPoolExecutor timers;
     private final Semaphore inFlight = new Semaphore(MAX_IN_FLIGHT);
     private ChatConnection connection;          // guarded by this
     private State state = State.DISCONNECTED;   // guarded by this
@@ -140,6 +141,10 @@ public final class ChatService implements AutoCloseable {
         // One sender keeps the user's order; the bounded queue plus AbortPolicy is the outbox limit.
         outbox = new ThreadPoolExecutor(1, 1, 0, TimeUnit.SECONDS, new ArrayBlockingQueue<>(OUTBOX),
                 Thread.ofVirtual().name("chat-outbox-" + name).factory(), new ThreadPoolExecutor.AbortPolicy());
+        // Reply timeouts get a timer of their own that close() stops. The JDK's shared delay thread
+        // (CompletableFuture.delayedExecutor) would outlive the service.
+        timers = new ScheduledThreadPoolExecutor(1, Thread.ofVirtual().name("chat-timer-" + name).factory());
+        timers.setRemoveOnCancelPolicy(true);
     }
 
     public String name() { return name; }
@@ -311,6 +316,8 @@ public final class ChatService implements AutoCloseable {
             onEnded(target);
         }
         outbox.shutdownNow();
+        // Timeouts already scheduled still fire: they end the requests the outbox dropped. Then the timer stops.
+        timers.shutdown();
     }
 
     private CompletableFuture<Frame> send(int type, byte[] body, int expected) {
@@ -322,17 +329,24 @@ public final class ChatService implements AutoCloseable {
         }
         var result = new CompletableFuture<Frame>();
         var stage = new AtomicInteger(QUEUED);
+        // Not written yet: definitely not executed. Written but unanswered: outcome unknown (Lab 3).
+        ScheduledFuture<?> timeout;
+        try {
+            timeout = timers.schedule(() -> {
+                if (stage.compareAndSet(QUEUED, ABANDONED))
+                    result.completeExceptionally(new LocalReject("Не беше изпратено навреме"));
+                else result.completeExceptionally(new UnknownOutcome());
+            }, REPLY_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+        } catch (RejectedExecutionException closedService) {
+            return CompletableFuture.failedFuture(new LocalReject("Услугата е затворена"));
+        }
         try {
             outbox.execute(() -> write(target, type, body, expected, stage, result));
         } catch (RejectedExecutionException full) {
+            timeout.cancel(false);
             return CompletableFuture.failedFuture(new LocalReject("Твърде много чакащи съобщения"));
         }
-        // Not written yet: definitely not executed. Written but unanswered: outcome unknown (Lab 3).
-        CompletableFuture.delayedExecutor(REPLY_TIMEOUT_MS, TimeUnit.MILLISECONDS).execute(() -> {
-            if (stage.compareAndSet(QUEUED, ABANDONED))
-                result.completeExceptionally(new LocalReject("Не беше изпратено навреме"));
-            else result.completeExceptionally(new UnknownOutcome());
-        });
+        result.whenComplete((frame, error) -> timeout.cancel(false));
         return result;
     }
 
