@@ -10,6 +10,12 @@ import java.util.*;
 
 public final class DemoKeys {
     public static final List<String> NAMES = List.of("ana", "boris", "iva");
+    /**
+     * Benchmark users bench1..BENCH_CLIENTS. NEP 8.1 asks for at least 20 clients. In one benchmark round every
+     * client's message puts one event into each connection's send queue, which holds 64 frames (Session), so 32
+     * keeps a 2x margin.
+     */
+    public static final int BENCH_CLIENTS = 32;
     private final Path directory = Path.of(".local", "tls");
 
     private static String secret() {

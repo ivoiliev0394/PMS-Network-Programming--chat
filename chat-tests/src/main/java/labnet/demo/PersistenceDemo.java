@@ -11,6 +11,7 @@ import labnet.store.PostgresChatStore;
 import labnet.tls.DemoKeys;
 
 import javax.net.ssl.SSLContext;
+import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.util.*;
@@ -51,7 +52,7 @@ public final class PersistenceDemo {
     public static void main(String[] args) throws Exception {
         var config = DbConfig.fromEnvironment(DbConfig.TESTS);
         if (config.isEmpty()) {
-            System.out.println("SKIP db01-db05: set PMS_TEST_DB_URL, PMS_TEST_DB_USER and PMS_TEST_DB_PASSWORD"
+            System.out.println("SKIP db01-db06: set PMS_TEST_DB_URL, PMS_TEST_DB_USER and PMS_TEST_DB_PASSWORD"
                     + " (a separate database that the checks may erase)");
             return;
         }
@@ -63,6 +64,7 @@ public final class PersistenceDemo {
             restartKeepsHistory(database, ui);
             concurrentSenders(database, ui);
             sessionsClosed(database);
+            twentyClients(database);
         } finally {
             ui.shutdownNow();
         }
@@ -226,5 +228,29 @@ public final class PersistenceDemo {
             ConsoleIO.line("leftover open session closed at start with SERVER_RESTART");
         }
         System.out.println("PASS db05");
+    }
+
+    private static void twentyClients(DbConfig config) throws Exception {
+        ConsoleIO.line("\ndb06. 20 clients x 10 messages on PostgreSQL (NEP 8.1): each message stored once, delivered to everyone");
+        String stats;
+        try (var server = new ChatServer(0, 0, PostgresChatStore.open(config))) {
+            // Benchmark itself fails unless all 200 publications are confirmed and all 4000 events arrive once.
+            Benchmark.measure("localhost", server.port(), keys.clientContext(true), keys, 20, 10, 30, Path.of("results/chat.csv"));
+            stats = server.console("/stats");
+        }
+        check(stats.contains(";rejected=0;") && stats.contains("dbRejected=0;dbExpired=0;dbFailed=0"), "server /stats: " + stats);
+        try (var database = new Database(config)) {
+            var perSender = database.inTransaction(connection -> query(connection, """
+                    SELECT u.username, count(*), count(DISTINCT m.content) FROM messages m JOIN users u ON u.id = m.sender_id
+                    WHERE u.username LIKE 'bench%' GROUP BY u.username""", rows -> {
+                var counts = new TreeMap<String, String>();
+                while (rows.next()) counts.put(rows.getString(1), rows.getLong(2) + "/" + rows.getLong(3));
+                return counts;
+            }));
+            check(perSender.size() == 20 && perSender.values().stream().allMatch("10/10"::equals),
+                    "rows per sender (all/distinct) " + perSender);
+            ConsoleIO.line("200 rows: 20 senders x 10 distinct messages; store: dbRejected=0;dbExpired=0;dbFailed=0");
+        }
+        System.out.println("PASS db06");
     }
 }

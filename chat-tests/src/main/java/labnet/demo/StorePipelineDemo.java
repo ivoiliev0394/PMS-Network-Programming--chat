@@ -14,6 +14,7 @@ import labnet.tls.DemoKeys;
 import javax.net.ssl.SSLContext;
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.nio.file.Path;
 import java.sql.SQLException;
 import java.util.*;
 import java.util.concurrent.*;
@@ -22,7 +23,7 @@ import static labnet.Frame.*;
 
 /**
  * Step 4 checks without a database: the store pipeline of Lab 5 between the network and the store,
- * and protocol v2 (HELLO, HISTORY, MESSAGE events) on the memory store.
+ * protocol v2 (HELLO, HISTORY, MESSAGE events) on the memory store, and 20 concurrent clients (NEP 8.1).
  */
 public final class StorePipelineDemo {
     private static final DemoKeys keys = new DemoKeys();
@@ -100,8 +101,9 @@ public final class StorePipelineDemo {
     }
 
     public static void main(String[] args) throws Exception {
+        SSLContext tls;
         try (var server = new ChatServer(0, 0)) {
-            SSLContext tls = keys.clientContext(true);
+            tls = keys.clientContext(true);
             int port = server.port();
             try (var ana = new Client("ana", port, tls).login();
                  var boris = new Client("boris", port, tls).login();
@@ -112,6 +114,7 @@ public final class StorePipelineDemo {
                 protocolTwo(port, tls, ana, boris);
             }
         }
+        twentyClients(tls);
     }
 
     private static void slowStoreKeepsSelectorFree(ChatServer server, Client ana, Client boris, Client iva) throws Exception {
@@ -276,5 +279,19 @@ public final class StorePipelineDemo {
                     + kept + " messages in " + full.body().length + " B, hasMore=true");
         }
         System.out.println("PASS pipe04");
+    }
+
+    /** NEP 8.1: at least 20 clients at once. A fresh server, so its counters start at zero. */
+    private static void twentyClients(SSLContext tls) throws Exception {
+        ConsoleIO.line("\npipe05. 20 clients x 10 messages (NEP 8.1): every event delivered exactly once, nothing rejected");
+        try (var server = new ChatServer(0, 0)) {
+            // Benchmark itself fails unless all 200 publications are confirmed and all 4000 events arrive once.
+            Benchmark.measure("localhost", server.port(), tls, keys, 20, 10, 30, Path.of("results/chat.csv"));
+            String stats = server.console("/stats");
+            check(stats.contains(";rejected=0;") && stats.contains("dbRejected=0;dbExpired=0;dbFailed=0"),
+                    "server /stats: " + stats);
+            ConsoleIO.line("200 publications, 4000 events, each once; no slow-receiver close, store: dbRejected=0;dbExpired=0;dbFailed=0");
+        }
+        System.out.println("PASS pipe05");
     }
 }

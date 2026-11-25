@@ -44,7 +44,7 @@ public final class ChatServer implements AutoCloseable {
     public ChatServer(int port, int udpPort, ChatStore store) throws Exception {
         try {
             keys.prepare();
-            for (int n = 1; n <= 16; n++) keys.provision("bench" + n);
+            for (int n = 1; n <= DemoKeys.BENCH_CLIENTS; n++) keys.provision("bench" + n);
             tls = keys.serverContext();
         } catch (Exception failure) {
             store.close();
