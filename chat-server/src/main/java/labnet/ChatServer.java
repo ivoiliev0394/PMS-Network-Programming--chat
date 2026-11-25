@@ -178,7 +178,18 @@ public final class ChatServer implements AutoCloseable {
 
     public static void main(String[] args) throws Exception {
         var opts = new Options(args);
-        try (var server = new ChatServer(opts.number("port", 9000, 0, 65535), opts.number("udp-port", 9001, 0, 65535), openStore())) {
+        ChatStore store;
+        try {
+            store = openStore();
+        } catch (Exception failure) {
+            // No fallback to memory: the history would then be lost without anyone noticing.
+            String where = DbConfig.fromEnvironment(DbConfig.SERVER).map(DbConfig::safeUrl).orElse("PostgreSQL");
+            ConsoleIO.line("Storage: cannot open " + where + ": " + failure.getMessage());
+            ConsoleIO.line("The server did not start. Check PMS_DB_URL, PMS_DB_USER and PMS_DB_PASSWORD (docs/DATABASE.md).");
+            System.exit(1);
+            return;
+        }
+        try (var server = new ChatServer(opts.number("port", 9000, 0, 65535), opts.number("udp-port", 9001, 0, 65535), store)) {
             ConsoleIO.line("ChatServer ready | TLS localhost:" + server.port() + " | UDP " + server.udpPort() + " | /help");
             ConsoleIO.line("Storage: " + server.storage());
             var in = ConsoleIO.input();

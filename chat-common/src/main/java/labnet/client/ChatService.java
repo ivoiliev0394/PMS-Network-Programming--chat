@@ -58,9 +58,13 @@ public final class ChatService implements AutoCloseable {
         public String code() { return code; }
     }
 
-    /** No reply in time although the request was written: the server may or may not have run it. */
+    /**
+     * The request was written but no reply came: it timed out, or the connection ended first.
+     * The server may or may not have run it.
+     */
     public static final class UnknownOutcome extends Exception {
         public UnknownOutcome() { super("UNKNOWN_OUTCOME"); }
+        public UnknownOutcome(Throwable cause) { super("UNKNOWN_OUTCOME", cause); }
     }
 
     /** Refused on this side; nothing was written to the server. */
@@ -76,6 +80,7 @@ public final class ChatService implements AutoCloseable {
     public static final int MAX_IN_FLIGHT = 4, OUTBOX = 32, MAX_TEXT = 4096, MAX_HISTORY = 100, MAX_EARLY_EVENTS = 1000;
     public static final long REPLY_TIMEOUT_MS = 10_000, QUIT_WAIT_MS = 3_000;
     private static final int QUEUED = 0, SENT = 1, ABANDONED = 2;
+    private static final String NOT_SENT = "Връзката е затворена, заявката не е изпратена";
 
     private final String host, name;
     private final int port;
@@ -362,21 +367,27 @@ public final class ChatService implements AutoCloseable {
         }
         if (!isCurrent(target)) {
             inFlight.release();
-            if (stage.compareAndSet(QUEUED, ABANDONED)) result.completeExceptionally(new LocalReject("Връзката е затворена"));
+            if (stage.compareAndSet(QUEUED, ABANDONED)) result.completeExceptionally(new LocalReject(NOT_SENT));
             return;
         }
         if (!stage.compareAndSet(QUEUED, SENT)) { inFlight.release(); return; }
         CompletableFuture<Frame> reply;
         try {
             reply = target.submit(type, body);
-        } catch (IOException | RuntimeException failure) {
+        } catch (IOException closed) {
+            // The server handles a frame only when all of it arrives, so a failed write was not run.
+            inFlight.release();
+            result.completeExceptionally(new LocalReject(NOT_SENT));
+            return;
+        } catch (RuntimeException failure) {
             inFlight.release();
             result.completeExceptionally(failure);
             return;
         }
         reply.whenComplete((frame, error) -> {
             inFlight.release();
-            if (error != null) result.completeExceptionally(unwrap(error));
+            // Written, but the connection ended before the reply: the server may have run it (Lab 3).
+            if (error != null) result.completeExceptionally(new UnknownOutcome(unwrap(error)));
             else if (frame.type() == expected) result.complete(frame);
             else if (frame.type() == ERROR) result.completeExceptionally(new ServerError(utf8(frame.body())));
             else {

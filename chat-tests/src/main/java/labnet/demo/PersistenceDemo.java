@@ -11,8 +11,18 @@ import labnet.store.PostgresChatStore;
 import labnet.tls.DemoKeys;
 
 import javax.net.ssl.SSLContext;
+import java.io.BufferedReader;
+import java.io.File;
+import java.io.IOException;
+import java.io.InputStreamReader;
+import java.io.OutputStreamWriter;
+import java.io.PrintWriter;
+import java.net.ServerSocket;
+import java.net.URLClassLoader;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.sql.Connection;
+import java.sql.DriverManager;
 import java.sql.SQLException;
 import java.util.*;
 import java.util.concurrent.*;
@@ -52,7 +62,7 @@ public final class PersistenceDemo {
     public static void main(String[] args) throws Exception {
         var config = DbConfig.fromEnvironment(DbConfig.TESTS);
         if (config.isEmpty()) {
-            System.out.println("SKIP db01-db06: set PMS_TEST_DB_URL, PMS_TEST_DB_USER and PMS_TEST_DB_PASSWORD"
+            System.out.println("SKIP db01-db09: set PMS_TEST_DB_URL, PMS_TEST_DB_USER and PMS_TEST_DB_PASSWORD"
                     + " (a separate database that the checks may erase)");
             return;
         }
@@ -65,6 +75,9 @@ public final class PersistenceDemo {
             concurrentSenders(database, ui);
             sessionsClosed(database);
             twentyClients(database);
+            unavailableAtStart(database);
+            connectionsCut(database, ui);
+            sessionsAfterReconnects(database, ui);
         } finally {
             ui.shutdownNow();
         }
@@ -252,5 +265,186 @@ public final class PersistenceDemo {
             ConsoleIO.line("200 rows: 20 senders x 10 distinct messages; store: dbRejected=0;dbExpired=0;dbFailed=0");
         }
         System.out.println("PASS db06");
+    }
+
+    /** The class path of these checks, for a ChatServer started as a separate process. */
+    private static String classPath() throws Exception {
+        if (Thread.currentThread().getContextClassLoader() instanceof URLClassLoader loader) {
+            var entries = new ArrayList<String>();
+            for (var url : loader.getURLs()) entries.add(Path.of(url.toURI()).toString());
+            return String.join(File.pathSeparator, entries);
+        }
+        return System.getProperty("java.class.path");
+    }
+
+    private record Run(int exit, String output) {}
+
+    /** labnet.ChatServer as its own process with these PMS_DB_* values. With quit, it is stopped once it is ready. */
+    private static Run serverProcess(Map<String, String> database, boolean quit) throws Exception {
+        String java = Path.of(System.getProperty("java.home"), "bin", "java").toString();
+        var builder = new ProcessBuilder(java, "-cp", classPath(), "labnet.ChatServer", "--port", "0", "--udp-port", "0")
+                .redirectErrorStream(true);
+        builder.environment().keySet().removeIf(key -> key.startsWith("PMS_"));
+        builder.environment().putAll(database);
+        Process process = builder.start();
+        var output = new StringBuffer();
+        var ready = new CompletableFuture<Void>();
+        Thread reader = Thread.ofVirtual().start(() -> {
+            try (var lines = new BufferedReader(new InputStreamReader(process.getInputStream(), StandardCharsets.UTF_8))) {
+                for (String line; (line = lines.readLine()) != null; ) {
+                    output.append(line).append('\n');
+                    if (line.startsWith("ChatServer ready")) ready.complete(null);
+                }
+            } catch (IOException ignored) {
+                // the process ended
+            }
+        });
+        if (quit) {
+            long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(20);
+            while (!ready.isDone() && process.isAlive() && System.nanoTime() < until) Thread.sleep(20);
+            if (ready.isDone()) {
+                try (var console = new PrintWriter(new OutputStreamWriter(process.getOutputStream(), StandardCharsets.UTF_8), true)) {
+                    console.println("/quit");
+                }
+            }
+        }
+        if (!process.waitFor(30, TimeUnit.SECONDS)) {
+            process.destroyForcibly();
+            throw new AssertionError("the server process did not end:\n" + output);
+        }
+        reader.join(5000);
+        return new Run(process.exitValue(), output.toString());
+    }
+
+    private static void unavailableAtStart(DbConfig config) throws Exception {
+        ConsoleIO.line("\ndb07. PostgreSQL unavailable at start: one clear line, the server does not start (no memory fallback)");
+        String dummy = "not-the-password-" + UUID.randomUUID();   // never the real one
+        int closedPort;
+        try (var socket = new ServerSocket(0)) { closedPort = socket.getLocalPort(); }
+        var runs = new LinkedHashMap<String, Future<Run>>();
+        try (var processes = Executors.newVirtualThreadPerTaskExecutor()) {
+            // The control run proves that the process really starts ChatServer from this class path.
+            var control = processes.submit(() -> serverProcess(Map.of(), true));
+            runs.put("closed port", processes.submit(() -> serverProcess(Map.of("PMS_DB_URL",
+                    "jdbc:postgresql://localhost:" + closedPort + "/pms_chat_test", "PMS_DB_USER", config.user(), "PMS_DB_PASSWORD", dummy), false)));
+            runs.put("wrong password", processes.submit(() -> serverProcess(Map.of("PMS_DB_URL", config.url(),
+                    "PMS_DB_USER", config.user(), "PMS_DB_PASSWORD", dummy), false)));
+            Run started = control.get(60, TimeUnit.SECONDS);
+            check(started.exit() == 0 && started.output().contains("ChatServer ready") && started.output().contains("Storage: memory"),
+                    "control run without PMS_DB_*, exit " + started.exit() + ":\n" + started.output());
+        }
+        for (var entry : runs.entrySet()) {
+            Run run = entry.getValue().get(1, TimeUnit.SECONDS);
+            String reason = run.output().lines().filter(line -> line.startsWith("Storage: cannot open ")).findFirst().orElse(null);
+            check(run.exit() == 1 && reason != null, entry.getKey() + ", exit " + run.exit() + ":\n" + run.output());
+            check(!run.output().contains("ChatServer ready"), entry.getKey() + ": the server started anyway:\n" + run.output());
+            check(!run.output().contains("\tat "), entry.getKey() + ": a stack trace instead of one line:\n" + run.output());
+            check(!run.output().contains(dummy), entry.getKey() + ": the password was printed");
+            ConsoleIO.line(entry.getKey() + ": exit 1, " + run.output().lines().count() + " lines: " + reason);
+        }
+        System.out.println("PASS db07");
+    }
+
+    /** Ends every other connection of this role to the test database: the server's pool loses all of them. */
+    private static int cutServerConnections(DbConfig config) throws SQLException {
+        try (var connection = DriverManager.getConnection(config.url(), config.user(), config.password());
+             var statement = connection.prepareStatement("""
+                     SELECT count(*) FILTER (WHERE pg_terminate_backend(pid)) FROM pg_stat_activity
+                     WHERE usename = current_user AND datname = current_database() AND pid <> pg_backend_pid()""");
+             var rows = statement.executeQuery()) {
+            rows.next();
+            return rows.getInt(1);
+        }
+    }
+
+    private static void connectionsCut(DbConfig config, Executor ui) throws Exception {
+        ConsoleIO.line("\ndb08. A running server loses its database connections: every message is answered, then it recovers");
+        var outcomes = new ArrayList<String>();
+        int cut = 0;
+        try (var server = new ChatServer(0, 0, PostgresChatStore.open(config))) {
+            var ana = service(server, "ana", ui);
+            var boris = service(server, "boris", ui);
+            try {
+                ana.connect().get(5, TimeUnit.SECONDS);
+                boris.connect().get(5, TimeUnit.SECONDS);
+                check("delivered=2;failed=0".equals(ana.broadcast("cut-before").get(5, TimeUnit.SECONDS)), "before the cut");
+                cut = cutServerConnections(config);
+                check(cut > 0, "no server connection to cut");
+                for (int n = 1; n <= 5; n++) {
+                    try {
+                        outcomes.add(ana.broadcast("cut-after-" + n).get(10, TimeUnit.SECONDS));
+                    } catch (ExecutionException failed) {
+                        outcomes.add(failed.getCause() instanceof ChatService.ServerError error ? error.code() : String.valueOf(failed.getCause()));
+                    }
+                }
+                ana.disconnect().get(5, TimeUnit.SECONDS);
+                boris.disconnect().get(5, TimeUnit.SECONDS);
+            } finally {
+                ana.close();
+                boris.close();
+            }
+        }
+        // One request may meet a dead connection; after it the pool drops all of them (Database.lostConnection).
+        check(outcomes.stream().allMatch(o -> o.equals("delivered=2;failed=0") || o.equals("FAILED")), "replies " + outcomes);
+        check(outcomes.stream().filter("FAILED"::equals).count() <= 1 && outcomes.getLast().equals("delivered=2;failed=0"),
+                "more than one failure after the cut: " + outcomes);
+        var delivered = new ArrayList<String>();
+        for (int n = 1; n <= 5; n++) if (outcomes.get(n - 1).startsWith("delivered")) delivered.add("cut-after-" + n);
+        try (var database = new Database(config)) {
+            var stored = database.inTransaction(connection -> query(connection,
+                    "SELECT content FROM messages WHERE content LIKE 'cut-after-%' ORDER BY id", PersistenceDemo::strings));
+            check(stored.equals(delivered), "stored " + stored + ", delivered " + delivered);
+        }
+        ConsoleIO.line(cut + " connections cut; replies " + outcomes + "; stored exactly the delivered ones");
+        System.out.println("PASS db08");
+    }
+
+    private static void sessionsAfterReconnects(DbConfig config, Executor ui) throws Exception {
+        ConsoleIO.line("\ndb09. 20 quick reconnects per account and a refused duplicate login: no session row stays open");
+        long before;
+        try (var database = new Database(config)) {
+            before = database.inTransaction(connection -> query(connection, "SELECT count(*) FROM sessions",
+                    rows -> { rows.next(); return rows.getLong(1); }));
+        }
+        try (var server = new ChatServer(0, 0, PostgresChatStore.open(config)); var database = new Database(config)) {
+            var services = new ArrayList<ChatService>();
+            for (String name : DemoKeys.NAMES) services.add(service(server, name, ui));
+            var duplicate = service(server, "ana", ui);
+            try {
+                ClientServiceDemo.reconnectRounds(services, 20);
+                services.getFirst().connect().get(5, TimeUnit.SECONDS);
+                var refused = ClientServiceDemo.failureOf(duplicate.connect());
+                check(refused instanceof ChatService.ServerError error && error.code().equals("NAME_IN_USE"), "duplicate login: " + refused);
+                services.getFirst().disconnect().get(5, TimeUnit.SECONDS);
+                ClientServiceDemo.awaitStats(server, "active=0;loggedIn=0;");
+                // Checked while the server still runs: at shutdown it would close any leftover itself.
+                long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+                long[] counts;
+                while (true) {
+                    counts = database.inTransaction(connection -> query(connection,
+                            "SELECT count(*), count(*) FILTER (WHERE ended_at IS NULL) FROM sessions",
+                            rows -> { rows.next(); return new long[]{rows.getLong(1), rows.getLong(2)}; }));
+                    if (counts[1] == 0 || System.nanoTime() > until) break;
+                    Thread.sleep(50);
+                }
+                long created = counts[0] - before;
+                check(counts[1] == 0, counts[1] + " session rows still open");
+                check(created >= 32, "only " + created + " new session rows");
+                var reasons = database.inTransaction(connection -> {
+                    try (var statement = connection.prepareStatement("""
+                            SELECT DISTINCT end_reason FROM (SELECT end_reason FROM sessions ORDER BY started_at DESC LIMIT ?) recent
+                            ORDER BY 1""")) {
+                        statement.setLong(1, created);
+                        try (var rows = statement.executeQuery()) { return strings(rows); }
+                    }
+                });
+                check(Set.of("QUIT", "DISCONNECTED").containsAll(reasons), "end reasons " + reasons);
+                ConsoleIO.line(created + " new session rows, 0 open, reasons " + reasons + "; duplicate login -> NAME_IN_USE");
+            } finally {
+                services.forEach(ChatService::close);
+                duplicate.close();
+            }
+        }
+        System.out.println("PASS db09");
     }
 }

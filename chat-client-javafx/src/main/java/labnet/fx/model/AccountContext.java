@@ -19,13 +19,18 @@ import java.util.function.Function;
  * delivers its callbacks and futures there, so nothing in this class blocks or needs locks.
  *
  * <p>Conversations (Step 4): "Всички" is the general group, every other key is a private chat with
- * that user. With protocol v2 the history is loaded after connecting and merged with the live MESSAGE
- * events by message id, so nothing is shown twice. With a protocol-1 server everything goes to "Всички",
- * as in Step 3.
+ * that user. With protocol v2 the history is loaded after connecting, page by page, and merged with the
+ * live MESSAGE events by message id, so nothing is shown twice. With a protocol-1 server everything goes
+ * to "Всички", as in Step 3.
  */
 public final class AccountContext implements ChatService.Listener {
     public static final String EVERYONE = "Всички";
-    private static final int MAX_LINES = 500, HISTORY_PAGE = ChatService.MAX_HISTORY;
+    /**
+     * A HISTORY page holds the newest messages of all the user's chats together, so with one page a busy
+     * group pushed older private chats out of a new window. Older pages are loaded too, up to HISTORY_LIMIT
+     * messages per connection; each conversation keeps its newest MAX_LINES lines.
+     */
+    private static final int MAX_LINES = 500, HISTORY_PAGE = ChatService.MAX_HISTORY, HISTORY_LIMIT = 1000;
 
     private final String name;
     private final ChatService service;
@@ -40,6 +45,7 @@ public final class AccountContext implements ChatService.Listener {
     private final Set<Long> seen = new HashSet<>();
     private boolean visible;
     private String current = EVERYONE;
+    private int historyRun;   // the history loading of the latest connection; an older one stops
 
     public AccountContext(String name, Function<ChatService.Listener, ChatService> serviceFactory) {
         this.name = name;
@@ -64,15 +70,28 @@ public final class AccountContext implements ChatService.Listener {
         });
     }
 
-    /** Protocol v2: the newest stored messages of all this user's chats. */
+    /** Protocol v2: the stored messages of all this user's chats, newest page first. */
     private void loadHistory() {
         if (service.protocol() != 2) {
             add(EVERYONE, ChatLine.system("Сървърът не поддържа история (протокол 1)"));
             return;
         }
-        service.history(null, HISTORY_PAGE).whenComplete((page, error) -> {
-            if (error != null) { add(current, ChatLine.error("Историята не се зареди: " + UiText.describe(error))); return; }
+        loadHistory(null, 0, ++historyRun);
+    }
+
+    /** One page, then the next older one while the server has more, the limit allows and we are online. */
+    private void loadHistory(Long beforeMessageId, int loaded, int run) {
+        service.history(beforeMessageId, HISTORY_PAGE).whenComplete((page, error) -> {
+            boolean wanted = run == historyRun && state.get() == State.ONLINE;
+            if (error != null) {
+                // After a disconnect the failed page is expected; the state line already says what happened.
+                if (wanted) add(current, ChatLine.error("Историята не се зареди: " + UiText.describe(error)));
+                return;
+            }
             for (ChatMessage message : page.messages()) store(message, false);
+            int total = loaded + page.messages().size();
+            if (wanted && page.hasMore() && !page.messages().isEmpty() && total < HISTORY_LIMIT)
+                loadHistory(page.messages().getFirst().messageId(), total, run);
         });
     }
 

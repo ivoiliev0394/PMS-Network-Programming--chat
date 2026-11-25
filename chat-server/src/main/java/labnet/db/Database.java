@@ -70,9 +70,23 @@ public final class Database implements AutoCloseable {
                 return result;
             } catch (Throwable failure) {
                 try { connection.rollback(); } catch (SQLException rollback) { failure.addSuppressed(rollback); }
+                if (lostConnection(failure)) pool.getHikariPoolMXBean().softEvictConnections();
                 throw failure;
             }
         }
+    }
+
+    /**
+     * SQLSTATE class 08 (connection exception) or 57P (the server shut down or restarts): the other pooled
+     * connections are most likely dead as well. Hikari checks an idle connection only after 500 ms, so without
+     * evicting them every dead connection would fail one more request.
+     */
+    private static boolean lostConnection(Throwable failure) {
+        for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
+            if (cause instanceof SQLException sql && sql.getSQLState() != null
+                    && (sql.getSQLState().startsWith("08") || sql.getSQLState().startsWith("57P"))) return true;
+        }
+        return false;
     }
 
     @Override

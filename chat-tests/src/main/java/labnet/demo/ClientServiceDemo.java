@@ -71,7 +71,7 @@ public final class ClientServiceDemo {
         }
     }
 
-    private static <T> Throwable failureOf(CompletableFuture<T> future) throws Exception {
+    static <T> Throwable failureOf(CompletableFuture<T> future) throws Exception {
         try {
             future.get(5, TimeUnit.SECONDS);
         } catch (ExecutionException expected) {
@@ -101,6 +101,9 @@ public final class ClientServiceDemo {
                 unreachableServer(tls, ui);
                 disconnectAll(server, services, probes);
                 historyAfterReconnect(services, probes);
+                serverStopsWithPendingRequests(tls, ui);
+                rapidReconnects(tls, ui);
+                sameAccountTwice(tls, ui);
                 for (var probe : probes.values())
                     check(probe.threads.equals(Set.of(UI_THREAD)), probe.name + " callbacks ran on " + probe.threads);
             } finally {
@@ -253,5 +256,164 @@ public final class ClientServiceDemo {
         }
         ConsoleIO.line("server: " + server.console("/stats"));
         System.out.println("PASS client06");
+    }
+
+    private static int freePort() throws Exception {
+        try (var socket = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) { return socket.getLocalPort(); }
+    }
+
+    /** A ChatServer on this port. Right after a stop the port can stay busy for a moment. */
+    private static ChatServer serverOn(int port) throws Exception {
+        long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+        while (true) {
+            try { return new ChatServer(port, 0); }
+            catch (java.net.BindException busy) {
+                if (System.nanoTime() > until) throw busy;
+                Thread.sleep(100);
+            }
+        }
+    }
+
+    /** Waits until the server's /stats starts with {@code prefix}, for example "active=0;loggedIn=0;". */
+    static void awaitStats(ChatServer server, String prefix) throws Exception {
+        long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(4);
+        while (!server.console("/stats").startsWith(prefix)) {
+            check(System.nanoTime() < until, "expected " + prefix + " got " + server.console("/stats"));
+            Thread.sleep(10);
+        }
+    }
+
+    private static void awaitServiceState(ChatService service, State wanted) throws InterruptedException {
+        long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+        while (service.state() != wanted) {
+            check(System.nanoTime() < until, service.name() + " stays " + service.state() + ", expected " + wanted);
+            Thread.sleep(5);
+        }
+    }
+
+    /**
+     * "Свържи" and "Изключи" pressed quickly, as in the window: odd rounds wait until ONLINE, even rounds
+     * disconnect while the connection is still being set up. Each account runs on its own thread.
+     */
+    static void reconnectRounds(List<ChatService> services, int rounds) throws Exception {
+        try (var drivers = Executors.newVirtualThreadPerTaskExecutor()) {
+            var jobs = new ArrayList<Future<?>>();
+            for (var service : services) jobs.add(drivers.submit(() -> { reconnect(service, rounds); return null; }));
+            for (var job : jobs) job.get(60, TimeUnit.SECONDS);
+        }
+    }
+
+    private static void reconnect(ChatService service, int rounds) throws Exception {
+        for (int round = 1; round <= rounds; round++) {
+            var attempt = service.connect();
+            if (round % 2 == 1) {
+                attempt.get(5, TimeUnit.SECONDS);
+                service.disconnect().get(5, TimeUnit.SECONDS);
+            } else {
+                var quit = service.disconnect();   // still CONNECTING
+                try {
+                    attempt.get(5, TimeUnit.SECONDS);   // it may win the race and come ONLINE first
+                } catch (ExecutionException stopped) {
+                    check(stopped.getCause() instanceof ChatService.LocalReject,
+                            service.name() + " round " + round + ": " + stopped.getCause());
+                }
+                quit.get(5, TimeUnit.SECONDS);
+                if (service.state() == State.ONLINE) service.disconnect().get(5, TimeUnit.SECONDS);
+            }
+            awaitServiceState(service, State.DISCONNECTED);
+        }
+    }
+
+    /**
+     * Lab 3 on the client: every request ends exactly once, also when the server goes away. A written
+     * request gets UnknownOutcome (the server may have run it); one still in the outbox gets LocalReject.
+     */
+    private static void serverStopsWithPendingRequests(SSLContext tls, Executor ui) throws Exception {
+        ConsoleIO.line("\nclient08. The server stops while six messages wait: each ends once, with a clear outcome");
+        int port = freePort();
+        var probe = new Probe("ana");
+        var server = new ChatServer(port, 0);
+        try (var ana = new ChatService("localhost", port, "ana", () -> tls, () -> keys.token("ana"), ui, probe)) {
+            ana.connect().get(5, TimeUnit.SECONDS);
+            server.console("/db-delay 1000");   // the first message holds the store, nothing is answered
+            var pending = new ArrayList<CompletableFuture<String>>();
+            for (int n = 1; n <= 6; n++) pending.add(ana.broadcast("pending-" + n));
+            Thread.sleep(300);
+            check(pending.stream().noneMatch(CompletableFuture::isDone), "a request ended before the server stopped");
+            server.close();
+            server = null;
+            var outcomes = new ArrayList<String>();
+            for (var request : pending) {
+                Throwable outcome = failureOf(request);
+                outcomes.add(outcome.getClass().getSimpleName());
+                ConsoleIO.line("  " + outcome);
+            }
+            probe.awaitState(State.FAILED);
+            check(outcomes.equals(List.of("UnknownOutcome", "UnknownOutcome", "UnknownOutcome", "UnknownOutcome",
+                    "LocalReject", "LocalReject")), "outcomes " + outcomes);
+            ConsoleIO.line("4 written -> UnknownOutcome, 2 still in the outbox -> LocalReject; state FAILED");
+            try (var again = serverOn(port)) {
+                ana.connect().get(5, TimeUnit.SECONDS);
+                check("delivered=1;failed=0".equals(ana.broadcast("after-restart").get(5, TimeUnit.SECONDS)), "send after restart");
+                ana.disconnect().get(5, TimeUnit.SECONDS);
+            }
+            check(probe.threads.equals(Set.of(UI_THREAD)), "callbacks ran on " + probe.threads);
+            ConsoleIO.line("a new server on the same port: connect and send work again");
+        } finally {
+            if (server != null) server.close();
+        }
+        System.out.println("PASS client08");
+    }
+
+    private static void rapidReconnects(SSLContext tls, Executor ui) throws Exception {
+        ConsoleIO.line("\nclient09. 20 quick connect/disconnect rounds per account, half of them before the connection is up");
+        try (var server = new ChatServer(0, 0)) {
+            var services = new ArrayList<ChatService>();
+            for (String name : DemoKeys.NAMES)
+                services.add(new ChatService("localhost", server.port(), name, () -> tls, () -> keys.token(name), ui, new Probe(name)));
+            try {
+                reconnectRounds(services, 20);
+                awaitStats(server, "active=0;loggedIn=0;");
+                // No login is left behind on the server: all three log in again and hear each other.
+                for (var service : services) service.connect().get(5, TimeUnit.SECONDS);
+                check("delivered=3;failed=0".equals(services.getFirst().broadcast("after-rounds").get(5, TimeUnit.SECONDS)),
+                        "send after the rounds");
+                for (var service : services) service.disconnect().get(5, TimeUnit.SECONDS);
+                awaitStats(server, "active=0;loggedIn=0;");
+                ConsoleIO.line("60 rounds, every account ends DISCONNECTED; server: " + server.console("/stats"));
+            } finally {
+                services.forEach(ChatService::close);
+            }
+        }
+        System.out.println("PASS client09");
+    }
+
+    private static void sameAccountTwice(SSLContext tls, Executor ui) throws Exception {
+        ConsoleIO.line("\nclient10. The same account in two windows: the second gets NAME_IN_USE, the first keeps working");
+        try (var server = new ChatServer(0, 0)) {
+            var firstProbe = new Probe("ana");
+            var secondProbe = new Probe("ana");
+            var borisProbe = new Probe("boris");
+            try (var first = new ChatService("localhost", server.port(), "ana", () -> tls, () -> keys.token("ana"), ui, firstProbe);
+                 var second = new ChatService("localhost", server.port(), "ana", () -> tls, () -> keys.token("ana"), ui, secondProbe);
+                 var boris = new ChatService("localhost", server.port(), "boris", () -> tls, () -> keys.token("boris"), ui, borisProbe)) {
+                first.connect().get(5, TimeUnit.SECONDS);
+                boris.connect().get(5, TimeUnit.SECONDS);
+                var refused = failureOf(second.connect());
+                check(refused instanceof ChatService.ServerError error && error.code().equals("NAME_IN_USE"), "second window: " + refused);
+                secondProbe.awaitState(State.FAILED);
+                check("delivered=2;failed=0".equals(first.broadcast("first window works").get(5, TimeUnit.SECONDS)), "first window");
+                borisProbe.expect("ana", "first window works");
+                check(first.users().get(3, TimeUnit.SECONDS).equals(List.of("ana", "boris")), "USERS");
+                awaitStats(server, "active=2;loggedIn=2;");   // the refused connection is gone
+                first.disconnect().get(5, TimeUnit.SECONDS);
+                second.connect().get(5, TimeUnit.SECONDS);   // the name is free again
+                check(second.state() == State.ONLINE, "second window after the first left: " + second.state());
+                second.disconnect().get(5, TimeUnit.SECONDS);
+                boris.disconnect().get(5, TimeUnit.SECONDS);
+            }
+        }
+        ConsoleIO.line("second: NAME_IN_USE -> FAILED; first sends and receives; after the first leaves, the second logs in");
+        System.out.println("PASS client10");
     }
 }
