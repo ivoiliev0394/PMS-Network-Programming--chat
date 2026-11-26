@@ -11,6 +11,7 @@ import labnet.fx.service.AccountManager;
 import labnet.tls.DemoKeys;
 
 import java.io.IOException;
+import java.util.List;
 import java.util.Objects;
 
 /**
@@ -18,13 +19,21 @@ import java.util.Objects;
  * (the javafx:run goal does) so the trust store and demo tokens in .local/tls are found.
  */
 public final class ChatApplication extends Application {
+    private List<String> names = DemoKeys.NAMES;
     private AccountManager accounts;
+
+    /** Runs on the launcher thread before start(), so reading .local/tls never holds the JavaFX thread. */
+    @Override
+    public void init() {
+        try { names = new DemoKeys().accounts(); }
+        catch (IOException unreadable) { /* keep ana, boris and iva */ }
+    }
 
     @Override
     public void start(Stage stage) throws IOException {
         var options = new Options(getParameters().getRaw().toArray(String[]::new));
         accounts = new AccountManager(options.get("host", "localhost"),
-                options.number("port", 9000, 1, 65535), DemoKeys.NAMES, Platform::runLater);
+                options.number("port", 9000, 1, 65535), names, Platform::runLater);
 
         FXMLLoader loader = new FXMLLoader(
                 Objects.requireNonNull(ChatApplication.class.getResource("main.fxml")));

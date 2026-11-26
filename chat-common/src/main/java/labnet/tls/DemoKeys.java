@@ -65,8 +65,11 @@ public final class DemoKeys {
         if (!Files.isRegularFile(token)) throw new IOException("No demo credential for " + name);
         return Files.readAllBytes(token);
     }
+    private static boolean validName(String name) {
+        return name.matches("[a-z][a-z0-9_-]{0,23}") && !name.equals("server");
+    }
     private void checkName(String name) throws IOException {
-        if (!name.matches("[a-z][a-z0-9_-]{0,23}") || name.equals("server")) throw new IOException("Invalid demo name");
+        if (!validName(name)) throw new IOException("Invalid demo name");
     }
     public byte[] provision(String name) throws IOException {
         checkName(name);
@@ -84,6 +87,25 @@ public final class DemoKeys {
             }
         }
         return result;
+    }
+    /**
+     * Accounts for the JavaFX window: ana, boris and iva, then every name added with the server's /user, sorted.
+     * bench1..BENCH_CLIENTS are left out; without .local/tls only the three demo accounts remain.
+     */
+    public List<String> accounts() throws IOException {
+        var added = new TreeSet<String>();
+        if (Files.isDirectory(directory)) {
+            try (var files = Files.newDirectoryStream(directory, "*.token")) {
+                for (Path file : files) {
+                    String filename = file.getFileName().toString();
+                    String name = filename.substring(0, filename.length() - ".token".length());
+                    if (validName(name) && !NAMES.contains(name) && !name.matches("bench\\d+")) added.add(name);
+                }
+            }
+        }
+        var result = new ArrayList<>(NAMES);
+        result.addAll(added);
+        return List.copyOf(result);
     }
     private KeyStore store(String file, char[] password) throws Exception {
         var store = KeyStore.getInstance("PKCS12");
