@@ -59,7 +59,7 @@ public final class ChatService implements AutoCloseable {
     }
 
     /**
-     * The request was written but no reply came: it timed out, or the connection ended first.
+     * A write was attempted but no trustworthy reply came: a write failed, it timed out, or the connection ended first.
      * The server may or may not have run it.
      */
     public static final class UnknownOutcome extends Exception {
@@ -374,8 +374,12 @@ public final class ChatService implements AutoCloseable {
         CompletableFuture<Frame> reply;
         try {
             reply = target.submit(type, body);
+        } catch (ChatConnection.WriteOutcomeUnknown failure) {
+            inFlight.release();
+            result.completeExceptionally(new UnknownOutcome(failure));
+            return;
         } catch (IOException closed) {
-            // The server handles a frame only when all of it arrives, so a failed write was not run.
+            // ChatConnection rejects these cases before attempting a write.
             inFlight.release();
             result.completeExceptionally(new LocalReject(NOT_SENT));
             return;
@@ -392,7 +396,7 @@ public final class ChatService implements AutoCloseable {
             else if (frame.type() == ERROR) result.completeExceptionally(new ServerError(utf8(frame.body())));
             else {
                 target.close();   // Lab 1: a wrong reply type means the stream can no longer be trusted
-                result.completeExceptionally(new IOException("Unexpected reply type " + frame.type()));
+                result.completeExceptionally(new UnknownOutcome(new IOException("Unexpected reply type " + frame.type())));
             }
         });
     }

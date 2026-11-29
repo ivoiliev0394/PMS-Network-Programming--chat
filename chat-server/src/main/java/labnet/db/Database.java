@@ -35,6 +35,8 @@ public final class Database implements AutoCloseable {
         settings.setInitializationFailTimeout(CONNECTION_TIMEOUT_MS);
         settings.addDataSourceProperty("options", "-c statement_timeout=" + STATEMENT_TIMEOUT_MS);
         settings.addDataSourceProperty("ApplicationName", "pms-chat");
+        settings.addDataSourceProperty("connectTimeout", "3");
+        settings.addDataSourceProperty("socketTimeout", "8");
         pool = new HikariDataSource(settings);
     }
 

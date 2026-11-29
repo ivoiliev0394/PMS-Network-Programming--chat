@@ -21,6 +21,7 @@ public final class UiText {
     private static final Map<String, String> CODES = Map.ofEntries(
             entry("AUTH_FAILED", "Грешен демо токен"),
             entry("AUTH_REQUIRED", "Изисква се удостоверяване"),
+            entry("AUTH_PENDING", "Удостоверяването още не е приключило"),
             entry("ALREADY_AUTHENTICATED", "Връзката вече е удостоверена"),
             entry("NOT_LOGGED_IN", "Не сте влезли"),
             entry("ALREADY_LOGGED_IN", "Вече сте влезли"),
