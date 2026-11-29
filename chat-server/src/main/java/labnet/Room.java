@@ -25,9 +25,11 @@ public final class Room implements AutoCloseable {
         public volatile String name;
         public String model;
         public volatile String remote;
-        private String principal;
+        private volatile String principal;
+        private boolean authenticating; // guarded by Room monitor
         private int authFailures;
         private boolean retired;
+        private String retireReason; // guarded by Room monitor
         private UUID session;            // guarded by the Room monitor
         private volatile boolean json;   // after HELLO: MESSAGE events as EVENT_JSON instead of binary EVENT
         public abstract CompletableFuture<Boolean> send(Frame frame);
@@ -73,13 +75,14 @@ public final class Room implements AutoCloseable {
         UUID session;
         synchronized (this) {
             connected.remove(peer);
+            if (!peer.retired) peer.retireReason = reason;
             peer.retired = true;
             if (peer.name != null) members.remove(peer.name, peer);
             session = peer.session;
             peer.session = null;
         }
-        // The writer runs tasks in order, so this close always follows the session's open.
-        if (session != null) store.write(s -> { s.closeSession(session, reason); return null; });
+        // Only a committed open is published here; cleanup is idempotent and retried independently.
+        if (session != null) store.endSession(session, reason);
     }
     private synchronized String login(Peer peer, String name) {
         if (peer.retired) return "SESSION_CLOSED";
@@ -94,12 +97,6 @@ public final class Room implements AutoCloseable {
     private synchronized String users() { return String.join("\n", members.keySet()); }
     private synchronized List<Peer> snapshot() { return List.copyOf(members.values()); }
     private synchronized Peer lookup(String name) { return members.get(name); }
-    /** False if the peer already left: then nobody else will close the session. */
-    private synchronized boolean opened(Peer peer, UUID session) {
-        if (peer.retired) return false;
-        peer.session = session;
-        return true;
-    }
 
     public static boolean validMessage(byte[] message) {
         if (message.length == 0 || message.length > 4096) return false;
@@ -276,14 +273,35 @@ public final class Room implements AutoCloseable {
             if (++peer.authFailures >= 3) result.thenRun(peer::close);
             return result;
         }
-        peer.principal = credential.name();
-        // The session row is written in the background: AUTH keeps its protocol-1 behaviour and timing.
-        // Open is queued before any close of the same session, and the writer keeps that order.
         UUID session = UUID.randomUUID();
-        String user = peer.principal, remote = peer.remote, transport = peer.model;
-        store.write(s -> { s.openSession(session, user, remote, transport); return null; });
-        if (!opened(peer, session)) store.write(s -> { s.closeSession(session, "DISCONNECTED"); return null; });
-        return peer.send(new Frame(OK, id, EMPTY));
+        String user = credential.name(), remote = peer.remote, transport = peer.model;
+        synchronized (this) {
+            if (peer.retired) return error(peer, id, "SESSION_CLOSED");
+            if (peer.principal != null) return error(peer, id, "ALREADY_AUTHENTICATED");
+            if (peer.authenticating) return error(peer, id, "AUTH_PENDING");
+            if (!store.reserveSession()) return error(peer, id, "BUSY");
+            peer.authenticating = true;
+        }
+        // Do not authenticate until the session transaction commits. No JDBC on the selector.
+        return store.write(s -> { s.openSession(session, user, remote, transport); return null; })
+                .handle((ignored, failure) -> {
+                    String reason;
+                    synchronized (this) {
+                        peer.authenticating = false;
+                        reason = peer.retireReason;
+                        if (failure == null && !peer.retired) {
+                            peer.session = session;
+                            peer.principal = user;
+                        }
+                    }
+                    // Even a failed commit can have an unknown outcome; close by UUID, idempotently.
+                    if (failure != null || reason != null) {
+                        store.endSession(session, reason != null ? reason : "AUTH_FAILED");
+                        if (reason != null) return CompletableFuture.completedFuture(false);
+                        return error(peer, id, codeOf(failure));
+                    }
+                    return peer.send(new Frame(OK, id, EMPTY));
+                }).thenCompose(Function.identity());
     }
     private CompletableFuture<Boolean> work(Peer peer, long id, byte[] body) {
         if (body.length < 4 || body.length > 4100) return error(peer, id, "BAD_PAYLOAD");

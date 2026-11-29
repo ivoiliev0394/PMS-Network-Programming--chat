@@ -198,7 +198,7 @@ public final class StorePipelineDemo {
         check(blocker.get(2, TimeUnit.SECONDS).equals("blocker"), "blocker");
         for (int n = 0; n < 4; n++) check(queued.get(n).get(2, TimeUnit.SECONDS) == n, "queued task " + n);
         var failed = gateway.read(store -> { throw new SQLException("simulated database error"); });
-        check(codeOf(failed).equals("FAILED") && gateway.stats().endsWith(";dbFailed=1"), "FAILED: " + gateway.stats());
+        check(codeOf(failed).equals("FAILED") && gateway.stats().contains(";dbFailed=1;"), "FAILED: " + gateway.stats());
 
         // Shutdown: accepted tasks that cannot finish in 3 s still complete exactly once.
         var stuck = new CountDownLatch(1);

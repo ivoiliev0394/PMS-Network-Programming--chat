@@ -96,19 +96,35 @@ public final class AccountContext implements ChatService.Listener {
     }
 
     /** Sends to everyone or to one user; the reply arrives later on the FX thread. */
+
     public void send(String recipient, String text) {
         boolean everyone = recipient == null || EVERYONE.equals(recipient);
-        boolean stored = service.protocol() == 2;   // v2: the MESSAGE event shows the sent message
+        boolean stored = service.protocol() == 2;
         String key = everyone ? EVERYONE : recipient;
         pending.set(pending.get() + 1);
-        CompletableFuture<?> request = everyone ? service.broadcast(text) : service.sendPrivate(recipient, text);
+
+        CompletableFuture<?> request = everyone
+                ? service.broadcast(text)
+                : service.sendPrivate(recipient, text);
+
         request.whenComplete((result, error) -> {
             pending.set(pending.get() - 1);
-            if (error != null) add(key, ChatLine.error(UiText.describe(error) + " — „" + preview(text) + "“"));
-            else if (everyone) status.set(UiText.delivery((String) result));
-            else if (!stored) add(key, ChatLine.privateOut(name, recipient, text));
+
+            if (error != null) {
+                add(key, ChatLine.error(UiText.describe(error)
+                        + " — „" + preview(text) + "“"));
+            } else if (everyone) {
+                status.set(UiText.delivery((String) result));
+            } else {
+                status.set("Private message is sent to " + recipient);
+
+                if (!stored) {
+                    add(key, ChatLine.privateOut(name, recipient, text));
+                }
+            }
         });
     }
+
 
     @Override
     public void stateChanged(State next, Throwable cause) {

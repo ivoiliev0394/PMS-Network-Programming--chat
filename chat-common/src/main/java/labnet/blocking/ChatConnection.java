@@ -80,6 +80,16 @@ public final class ChatConnection implements AutoCloseable {
             }
         } finally { ended.complete(null); }
     }
+    /** A write was attempted; an IOException cannot prove that the peer received nothing. */
+    public static final class WriteOutcomeUnknown extends IOException {
+        public WriteOutcomeUnknown(IOException cause) { super("TCP write outcome unknown", cause); }
+    }
+
+    static void writeFrame(OutputStream output, byte[] bytes) throws WriteOutcomeUnknown {
+        try { output.write(bytes); }
+        catch (IOException failure) { throw new WriteOutcomeUnknown(failure); }
+    }
+
     public synchronized CompletableFuture<Frame> submit(int type, byte[] body) throws IOException {
         if (socket.isClosed()) throw new EOFException("Connection closed");
         if (pending.size() >= 4) throw new IOException("Four requests already pending");
@@ -87,8 +97,8 @@ public final class ChatConnection implements AutoCloseable {
         byte[] bytes = new Frame(type, id, body).encode().array();
         var reply = new CompletableFuture<Frame>();
         pending.put(id, reply);
-        try { output.write(bytes); }
-        catch (IOException failure) { close(); throw failure; }
+        try { writeFrame(output, bytes); }
+        catch (WriteOutcomeUnknown failure) { close(); throw failure; }
         return reply;
     }
     public Frame request(int type, byte[] body) throws Exception {

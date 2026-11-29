@@ -2,6 +2,8 @@ package labnet.store;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.UUID;
+import java.util.Map;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.LongAdder;
 
@@ -73,6 +75,44 @@ public final class StoreGateway implements AutoCloseable {
     private final ThreadPoolExecutor writer, readers;
     private final LongAdder rejected = new LongAdder(), expired = new LongAdder(), failed = new LongAdder();
     private volatile long delayMs;
+    // One reserved slot for each pending/active AUTH, retained until its row is closed.
+    // This bounds the cleanup backlog even through a prolonged database outage.
+    private static final int SESSION_SLOTS = 256;
+    private final Semaphore sessionSlots = new Semaphore(SESSION_SLOTS);
+    private final Map<UUID, String> closing = new ConcurrentHashMap<>();
+    private final ScheduledThreadPoolExecutor cleanup = new ScheduledThreadPoolExecutor(1,
+            Thread.ofPlatform().name("store-session-cleanup").daemon(true).factory());
+    private final LongAdder cleanupFailures = new LongAdder();
+    private volatile boolean cleanupStopped;
+
+    public boolean reserveSession() { return !cleanupStopped && sessionSlots.tryAcquire(); }
+
+    /** Called once per reservation, after the open attempt finished (even on ambiguous failure). */
+    public void endSession(UUID session, String reason) {
+        if (closing.putIfAbsent(session, reason) == null) scheduleCleanup(session, reason, 0);
+    }
+
+    private void scheduleCleanup(UUID session, String reason, long delay) {
+        if (cleanupStopped) {
+            System.err.println("store: session cleanup after shutdown: " + session + " (recovered on next PostgreSQL startup)");
+            return;
+        }
+        try {
+            cleanup.schedule(() -> {
+                try {
+                    store.closeSession(session, reason);
+                    closing.remove(session);
+                    sessionSlots.release();
+                } catch (Exception failure) {
+                    cleanupFailures.increment();
+                    // No unbounded queue and no selector blocking. Retry idempotent UPDATE on recovery.
+                    scheduleCleanup(session, reason, 500);
+                }
+            }, delay, TimeUnit.MILLISECONDS);
+        } catch (RejectedExecutionException stopping) {
+            // The unresolved UUID is logged at shutdown and recovered on the next DB startup.
+        }
+    }
 
     public StoreGateway(ChatStore store) {
         this(store, QUEUE_CAPACITY);
@@ -117,7 +157,8 @@ public final class StoreGateway implements AutoCloseable {
     /** Counters for /stats; {@code dbQueued} is the current backlog of both queues. */
     public String stats() {
         return "dbQueued=" + (writer.getQueue().size() + readers.getQueue().size()) + ";dbRejected=" + rejected.sum()
-                + ";dbExpired=" + expired.sum() + ";dbFailed=" + failed.sum();
+                + ";dbExpired=" + expired.sum() + ";dbFailed=" + failed.sum()
+                + ";sessionClosing=" + closing.size() + ";sessionCloseFailures=" + cleanupFailures.sum();
     }
 
     /** Stops taking tasks, waits up to 3 s for the accepted ones, then reports and fails the rest. */
@@ -136,6 +177,16 @@ public final class StoreGateway implements AutoCloseable {
         left.addAll(readers.shutdownNow());
         for (Runnable task : left) ((Task<?>) task).abandon();
         if (!left.isEmpty()) System.err.println("store: " + left.size() + " unfinished tasks at shutdown");
+        // Let AUTH completions enqueue their cleanup before draining it; bounded shutdown.
+        long cleanupDeadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(SHUTDOWN_WAIT_MS);
+        try {
+            while ((!closing.isEmpty() || !writer.isTerminated()) && System.nanoTime() < cleanupDeadline)
+                Thread.sleep(20);
+        } catch (InterruptedException stop) { Thread.currentThread().interrupt(); }
+        cleanupStopped = true;
+        cleanup.shutdownNow();
+        if (!closing.isEmpty() || sessionSlots.availablePermits() != SESSION_SLOTS) System.err.println("store: unresolved session cleanup at shutdown: " + closing.keySet()
+                + " (recovered on next PostgreSQL startup)");
         try {
             store.close();
         } catch (Exception failure) {

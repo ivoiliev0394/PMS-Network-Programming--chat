@@ -1,6 +1,8 @@
 package labnet.demo;
 
 import labnet.ChatServer;
+import labnet.Frame;
+import labnet.blocking.ChatConnection;
 import labnet.ConsoleIO;
 import labnet.client.ChatService;
 import labnet.db.ChatRepository;
@@ -62,11 +64,20 @@ public final class PersistenceDemo {
     public static void main(String[] args) throws Exception {
         var config = DbConfig.fromEnvironment(DbConfig.TESTS);
         if (config.isEmpty()) {
-            System.out.println("SKIP db01-db09: set PMS_TEST_DB_URL, PMS_TEST_DB_USER and PMS_TEST_DB_PASSWORD"
+            System.out.println("SKIP db01-db10: set PMS_TEST_DB_URL, PMS_TEST_DB_USER and PMS_TEST_DB_PASSWORD"
                     + " (a separate database that the checks may erase)");
             return;
         }
         DbConfig database = config.get();
+        // Flyway clean is destructive. Verify the actual database, not just the text of the URL.
+        if (!"YES".equals(System.getenv("PMS_TEST_DB_RESET")))
+            throw new IllegalStateException("Set PMS_TEST_DB_RESET=YES only for a disposable pms_chat_test database");
+        if (database.url().equals(System.getenv("PMS_DB_URL")))
+            throw new IllegalStateException("The test URL must differ from PMS_DB_URL");
+        try (var connection = DriverManager.getConnection(database.url(), database.user(), database.password())) {
+            String actual = query(connection, "SELECT current_database()", rows -> { rows.next(); return rows.getString(1); });
+            check("pms_chat_test".equals(actual), "Refusing to erase database " + actual + "; expected pms_chat_test");
+        }
         ConsoleIO.line("Test database: " + database.safeUrl());
         var ui = Executors.newSingleThreadExecutor(runnable -> new Thread(runnable, "fake-fx"));
         try {
@@ -78,9 +89,51 @@ public final class PersistenceDemo {
             unavailableAtStart(database);
             connectionsCut(database, ui);
             sessionsAfterReconnects(database, ui);
+            authInsertFailure(database);
         } finally {
             ui.shutdownNow();
         }
+    }
+
+    /** An actual PostgreSQL insert failure must never yield AUTH OK. Only on the disposable test DB. */
+    private static void authInsertFailure(DbConfig config) throws Exception {
+        try (var server = new ChatServer(0, 0, PostgresChatStore.open(config));
+             var database = new Database(config)) {
+            database.inTransaction(connection -> {
+                try (var sql = connection.createStatement()) {
+                    sql.execute("CREATE FUNCTION pms_test_reject_session() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'injected session failure'; END; $$");
+                    sql.execute("CREATE TRIGGER pms_test_reject_session BEFORE INSERT ON sessions FOR EACH ROW EXECUTE FUNCTION pms_test_reject_session()");
+                }
+                return null;
+            });
+            try (var client = new ChatConnection("localhost", server.port(), keys.clientContext(true), event -> {})) {
+                byte[] auth = new Frame.Named("ana", keys.token("ana")).pack();
+                try {
+                    Frame refused = client.request(Frame.AUTH, auth);
+                    check(refused.type() == Frame.ERROR && Frame.text(refused.body()).equals("FAILED"), "AUTH accepted failed INSERT");
+                    Frame login = client.request(Frame.LOGIN, Frame.bytes("ana"));
+                    check(login.type() == Frame.ERROR && Frame.text(login.body()).equals("AUTH_REQUIRED"), "LOGIN after failed AUTH");
+                } finally {
+                    database.inTransaction(connection -> {
+                        try (var sql = connection.createStatement()) {
+                            sql.execute("DROP TRIGGER pms_test_reject_session ON sessions");
+                            sql.execute("DROP FUNCTION pms_test_reject_session()");
+                        }
+                        return null;
+                    });
+                }
+                check(client.request(Frame.AUTH, auth).type() == Frame.OK, "AUTH did not recover");
+                check(client.request(Frame.LOGIN, Frame.bytes("ana")).type() == Frame.OK, "LOGIN did not recover");
+                check(client.request(Frame.QUIT, Frame.EMPTY).type() == Frame.OK, "QUIT failed");
+            }
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            while (database.inTransaction(connection -> query(connection,
+                    "SELECT count(*) FROM sessions WHERE ended_at IS NULL", rows -> { rows.next(); return rows.getLong(1); })) != 0) {
+                check(System.nanoTime() < deadline, "session left open after recovery");
+                Thread.sleep(50);
+            }
+        }
+        System.out.println("PASS db10 PostgreSQL rejects session insert; AUTH fails, then recovers");
     }
 
     private static void migrations(DbConfig config) throws Exception {
