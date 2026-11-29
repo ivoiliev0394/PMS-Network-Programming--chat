@@ -1,65 +1,59 @@
 <?xml version="1.0" encoding="UTF-8"?>
-
-<?import javafx.scene.control.Button?>
-<?import javafx.scene.control.ComboBox?>
-<?import javafx.scene.control.Label?>
-<?import javafx.scene.control.ListView?>
-<?import javafx.scene.control.TextField?>
-<?import javafx.scene.layout.BorderPane?>
-<?import javafx.scene.layout.HBox?>
-<?import javafx.scene.layout.Region?>
-<?import javafx.scene.layout.VBox?>
-
-<BorderPane xmlns="http://javafx.com/javafx/21" xmlns:fx="http://javafx.com/fxml/1"
-            fx:controller="labnet.fx.MainController" styleClass="app-root">
+<?import javafx.scene.control.*?>
+<?import javafx.scene.layout.*?>
+<BorderPane xmlns="http://javafx.com/javafx/21" xmlns:fx="http://javafx.com/fxml/1" fx:controller="labnet.fx.MainController" styleClass="app-root">
     <left>
-        <VBox spacing="14" prefWidth="260" minWidth="250" styleClass="sidebar">
+        <VBox spacing="12" prefWidth="222" minWidth="205" styleClass="sidebar">
             <Label text="PMS CHAT" styleClass="brand-title"/>
             <Label text="Accounts" styleClass="sidebar-heading"/>
-            <VBox spacing="8" fillWidth="true">
-                <Button text="Login" onAction="#addAccount" maxWidth="Infinity" styleClass="primary-button"/>
-                <Button text="Register" onAction="#registerAccount" maxWidth="Infinity" styleClass="secondary-button"/>
-                <Button text="Forget account" onAction="#removeAccount" maxWidth="Infinity" styleClass="secondary-button"/>
-            </VBox>
+            <Button text="Login" onAction="#addAccount" maxWidth="Infinity" styleClass="primary-button"/>
+            <Button text="Register" onAction="#registerAccount" maxWidth="Infinity" styleClass="secondary-button"/>
+            <Button text="Forget account" onAction="#removeAccount" maxWidth="Infinity" styleClass="secondary-button"/>
             <ListView fx:id="accountList" VBox.vgrow="ALWAYS" styleClass="account-list"/>
-            <Label fx:id="endpointLabel" text="Server:" wrapText="true" styleClass="sidebar-footnote"/>
-            <Label text="Accounts and history stored on server" wrapText="true" styleClass="sidebar-footnote"/>
+            <Label fx:id="endpointLabel" text="Server:" styleClass="sidebar-footnote"/>
         </VBox>
     </left>
     <center>
         <BorderPane styleClass="conversation-panel">
             <top>
-                <VBox spacing="7" styleClass="conversation-header">
-                    <HBox spacing="12" alignment="CENTER_LEFT">
+                <VBox spacing="10" styleClass="conversation-header">
+                    <HBox spacing="10" alignment="CENTER_LEFT">
                         <Label fx:id="activeAccountLabel" text="Welcome" styleClass="chat-title"/>
                         <Label fx:id="connectionStateLabel" text="Disconnected" styleClass="state-badge"/>
                         <Region HBox.hgrow="ALWAYS"/>
                         <Button fx:id="connectButton" text="Reconnect" onAction="#connect" styleClass="primary-button"/>
                         <Button fx:id="disconnectButton" text="Logout" onAction="#disconnect" styleClass="secondary-button"/>
                     </HBox>
+                    <FlowPane hgap="8" vgap="6">
+                        <Button fx:id="findButton" text="Find people" onAction="#findPeople" styleClass="primary-button"/>
+                        <Button fx:id="manageButton" text="Contacts" onAction="#manage" styleClass="secondary-button"/>
+                        <Button fx:id="groupsButton" text="Groups" onAction="#groups" styleClass="secondary-button"/>
+                        <Button fx:id="profileButton" text="My profile" onAction="#profile" styleClass="secondary-button"/>
+                        <Button fx:id="refreshButton" text="Refresh" onAction="#refreshUsers" styleClass="secondary-button"/>
+                    </FlowPane>
                     <Label fx:id="statusLabel" styleClass="muted-label" wrapText="true"/>
                 </VBox>
             </top>
-            <center>
-                <ListView fx:id="messagesList" styleClass="messages-list"/>
-            </center>
-            <bottom>
-                <VBox spacing="10" styleClass="composer">
-                    <HBox spacing="10" alignment="CENTER_LEFT">
-                        <Label text="To:" styleClass="field-label"/>
-                        <ComboBox fx:id="recipientChoice" prefWidth="180"/>
-                        <Button fx:id="refreshButton" text="Refresh" onAction="#refreshUsers" styleClass="secondary-button"/>
-                        <Label fx:id="unreadLabel" styleClass="warning-label"/>
-                        <Region HBox.hgrow="ALWAYS"/>
-                        <Label fx:id="pendingLabel" styleClass="warning-label"/>
-                    </HBox>
-                    <HBox spacing="10" alignment="CENTER_LEFT">
-                        <TextField fx:id="messageInput" HBox.hgrow="ALWAYS"
-                                   promptText="Type a message…" onAction="#send"/>
-                        <Button fx:id="sendButton" text="Send" onAction="#send" styleClass="primary-button"/>
-                    </HBox>
+            <left>
+                <VBox spacing="10" prefWidth="205" minWidth="180" styleClass="chat-rail">
+                    <Label text="Conversations" styleClass="rail-title"/>
+                    <ListView fx:id="recipientChoice" VBox.vgrow="ALWAYS" styleClass="chat-list"/>
                 </VBox>
-            </bottom>
+            </left>
+            <center>
+                <VBox spacing="0">
+                    <Label fx:id="conversationTitle" text="Select a conversation" maxWidth="Infinity" styleClass="conversation-name"/>
+                    <ListView fx:id="messagesList" VBox.vgrow="ALWAYS" styleClass="messages-list"/>
+                    <VBox spacing="7" styleClass="composer">
+                        <Label fx:id="unreadLabel" styleClass="warning-label" wrapText="true"/>
+                        <Label fx:id="pendingLabel" styleClass="warning-label"/>
+                        <HBox spacing="8" alignment="CENTER_LEFT">
+                            <TextField fx:id="messageInput" HBox.hgrow="ALWAYS" promptText="Type a message…" onAction="#send"/>
+                            <Button fx:id="sendButton" text="Send" onAction="#send" styleClass="primary-button"/>
+                        </HBox>
+                    </VBox>
+                </VBox>
+            </center>
         </BorderPane>
     </center>
 </BorderPane>

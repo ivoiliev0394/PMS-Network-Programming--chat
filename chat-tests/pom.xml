@@ -84,6 +84,10 @@
             <id>multi-account-checks</id><phase>test</phase><goals><goal>java</goal></goals>
             <configuration><mainClass>labnet.demo.MultiAccountDemo</mainClass></configuration>
           </execution>
+          <execution>
+            <id>upgrade-tls-postgres-checks</id><phase>test</phase><goals><goal>java</goal></goals>
+            <configuration><mainClass>labnet.demo.UpgradeDemo</mainClass></configuration>
+          </execution>
         </executions>
       </plugin>
     </plugins>

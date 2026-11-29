@@ -49,6 +49,10 @@ public final class ChatService implements AutoCloseable {
         default void message(ChatConnection.Message message) {}
         /** Protocol 2: a stored message with its id, chat, sender and recipient. */
         default void chatMessage(ChatMessage message) {}
+        default void chatChanged() {}
+        default void messageDeleted(long messageId) {}
+        default void chatCleared(long chatId,long cutoff) {}
+        default void receiptChanged(long messageId,String state) {}
     }
 
     /** The server answered with ERROR and this code (for example NO_SUCH_USER). */
@@ -121,6 +125,12 @@ public final class ChatService implements AutoCloseable {
         void json(String body) {
             try {
                 JsonNode event = JsonCodec.parse(Frame.bytes(body));
+                if ("CHAT_CLEARED".equals(event.path("type").asText())) { post(() -> listener.chatCleared(event.path("chatId").asLong(),event.path("cutoff").asLong())); return; }
+                if ("MESSAGE_DELETED".equals(event.path("type").asText())) { post(() -> listener.messageDeleted(event.path("messageId").asLong())); return; }
+                if ("CHAT_CHANGED".equals(event.path("type").asText())) { post(listener::chatChanged); return; }
+                if ("RECEIPT".equals(event.path("type").asText())) {
+                    post(() -> listener.receiptChanged(event.path("messageId").asLong(),event.path("state").asText())); return;
+                }
                 if (!"MESSAGE".equals(event.get("type").asText())) return;   // newer event types: ignore
                 ChatMessage message = JsonCodec.read(event.get("message"), ChatMessage.class);
                 post(() -> listener.chatMessage(message));
@@ -293,6 +303,13 @@ public final class ChatService implements AutoCloseable {
         } catch (LocalReject invalid) {
             return deliver(CompletableFuture.failedFuture(invalid));
         }
+    }
+
+    public CompletableFuture<JsonNode> operation(ObjectNode request) {
+        return deliver(send(JSON, JsonCodec.encode(request), DATA).thenApply(frame -> {
+            try { return JsonCodec.parse(frame.body()); }
+            catch (IOException invalid) { throw new UncheckedIOException(invalid); }
+        }));
     }
 
     /** USERS: a snapshot of the logged-in names. */

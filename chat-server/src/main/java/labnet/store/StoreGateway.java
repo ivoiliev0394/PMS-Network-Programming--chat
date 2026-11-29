@@ -60,6 +60,10 @@ public final class StoreGateway implements AutoCloseable {
                 result.complete(call.run(store));
             } catch (Throwable failure) {
                 if (failure instanceof InterruptedException) Thread.currentThread().interrupt();
+                if (failure instanceof labnet.db.ConversationRepository.Rejected rejected) {
+                    result.completeExceptionally(new StoreException(rejected.code, null));
+                    return;
+                }
                 failed.increment();
                 System.err.println("store: " + failure.getClass().getSimpleName() + (failure instanceof java.sql.SQLException sql ? " SQLSTATE=" + sql.getSQLState() : ""));
                 result.completeExceptionally(new StoreException("FAILED", failure));

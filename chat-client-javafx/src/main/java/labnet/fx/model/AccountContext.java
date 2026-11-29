@@ -9,6 +9,9 @@ import labnet.client.ChatService;
 import labnet.client.ChatService.State;
 import labnet.fx.UiText;
 import labnet.protocol.ChatMessage;
+import labnet.protocol.JsonCodec;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 
 import java.util.*;
 import java.util.concurrent.CompletableFuture;
@@ -42,9 +45,23 @@ public final class AccountContext implements ChatService.Listener {
     private final ObservableMap<String, Integer> unreadByConversation = FXCollections.observableHashMap();
     private final ObservableList<String> recipients = FXCollections.observableArrayList(EVERYONE);
     private final Set<String> online = new TreeSet<>(), partners = new TreeSet<>();
-    private final Set<Long> seen = new HashSet<>();
+    private final Set<Long> seen = new HashSet<>(), deleted = new HashSet<>();
     private boolean visible;
     private String current = EVERYONE;
+    private final Map<String,String> chatTitles = new HashMap<>();
+    private final Set<String> sendable = new HashSet<>(), privateChats = new HashSet<>();
+    private final Map<Long,Long> clearedThrough = new HashMap<>();
+    public boolean isPrivateChat(String key){return privateChats.contains(key);}
+    public boolean canSend(String key) { return online() && (!realAccount() || sendable.contains(key)); }
+    private final Map<UUID,ObjectNode> failed = new LinkedHashMap<>();
+    private final Map<String,List<Long>> quoteSelection = new HashMap<>();
+    private final Map<Long,Boolean> acks = new LinkedHashMap<>();
+    private boolean ackRunning;
+    private final Set<Long> receiptEligible=new HashSet<>();
+    private final Map<Long,Boolean> confirmedAcks=new HashMap<>();
+    private int refreshRun;
+    private boolean refreshing, refreshAgain;
+    private String requestedChat;
     private int historyRun;   // the history loading of the latest connection; an older one stops
 
     public AccountContext(String name, Function<ChatService.Listener, ChatService> serviceFactory) {
@@ -63,7 +80,44 @@ public final class AccountContext implements ChatService.Listener {
 
     public void disconnect() { service.disconnect(); }
 
+    public CompletableFuture<JsonNode> operation(ObjectNode request) { return service.operation(request); }
+    public String title(String key) { return chatTitles.getOrDefault(key, key); }
+    public long chatId(String key) { return key != null && key.startsWith("#") ? Long.parseLong(key.substring(1)) : 0; }
+    public void openChat(long id) { requestedChat = "#" + id; refreshUsers(); }
     public void refreshUsers() {
+        if (realAccount()) {
+            if (!online()) return;
+            if (refreshing) { refreshAgain = true; return; }
+            refreshing = true;
+            int run = refreshRun;
+            operation(JsonCodec.object("CHAT_LIST")).whenComplete((result,error) -> {
+                if (run != refreshRun) return;
+                refreshing = false;
+                try {
+                if (error != null) { status.set(UiText.describe(error)); return; }
+                if (!online()) return;
+                var keys = new ArrayList<String>(); chatTitles.clear(); sendable.clear(); privateChats.clear();
+                for (var item:result.path("items")) {
+                    String key="#"+item.path("id").asLong(); keys.add(key);
+                    chatTitles.put(key,item.path("is_system").asBoolean() ? "General" : item.path("title").asText(key));
+                    if("PRIVATE".equals(item.path("type").asText()))privateChats.add(key);
+                    if(item.path("can_send").asBoolean()) sendable.add(key);
+                }
+                // On permission loss, discard the now inaccessible conversation from the UI.
+                for(String key:new ArrayList<>(conversations.keySet())) if(key.startsWith("#")&&!keys.contains(key)) {
+                    for(var line:conversations.get(key)) if(line.stored()) {
+                        seen.remove(line.messageId()); receiptEligible.remove(line.messageId()); acks.remove(line.messageId()); confirmedAcks.remove(line.messageId());
+                    }
+                    conversations.get(key).clear(); conversations.remove(key);
+                }
+                unreadByConversation.keySet().removeIf(key -> key.startsWith("#") && !keys.contains(key));
+                if (requestedChat != null && keys.contains(requestedChat)) { current = requestedChat; requestedChat = null; }
+                if (!keys.contains(current)) current = keys.isEmpty() ? EVERYONE : keys.getFirst();
+                recipients.setAll(keys);
+                } finally { if (refreshAgain) { refreshAgain = false; refreshUsers(); } }
+            });
+            return;
+        }
         service.users().whenComplete((users, error) -> {
             if (error != null) { status.set(UiText.describe(error)); return; }
             online.clear();
@@ -90,6 +144,7 @@ public final class AccountContext implements ChatService.Listener {
                 if (wanted) add(current, ChatLine.error("Could not load history: " + UiText.describe(error)));
                 return;
             }
+            if (!wanted) return;
             for (ChatMessage message : page.messages()) store(message, false);
             int total = loaded + page.messages().size();
             if (wanted && page.hasMore() && !page.messages().isEmpty() && total < HISTORY_LIMIT)
@@ -100,6 +155,14 @@ public final class AccountContext implements ChatService.Listener {
     /** Sends to everyone or to one user; the reply arrives later on the FX thread. */
 
     public void send(String recipient, String text) {
+        if (realAccount()) {
+            if (!canSend(recipient)) { status.set("Select an available conversation. Check the recipient’s messaging permissions."); return; }
+            ObjectNode request=JsonCodec.object("MESSAGE_SEND").put("chatId",chatId(recipient))
+                    .put("clientMessageId",UUID.randomUUID().toString()).put("content",text);
+            var quotes=quoteSelection.remove(recipient);
+            if (quotes!=null) request.set("quotes",JsonCodec.tree(quotes));
+            submitReliable(request); return;
+        }
         boolean everyone = recipient == null || EVERYONE.equals(recipient);
         boolean stored = service.protocol() == 2;
         String key = everyone ? EVERYONE : recipient;
@@ -128,15 +191,100 @@ public final class AccountContext implements ChatService.Listener {
     }
 
 
+    public void quote(List<Long> ids) { quoteSelection.put(current,List.copyOf(ids)); status.set("Selected quotes: "+ids.size()); }
+    public void forward(long id,String destination) {
+        if (chatId(destination)==0) return;
+        submitReliable(JsonCodec.object("MESSAGE_SEND").put("chatId",chatId(destination))
+                .put("clientMessageId",UUID.randomUUID().toString()).put("forwardId",id));
+    }
+    public void viewedHistory(ChatMessage message) { if(realAccount() && message.extras()!=null && message.sender()!=null && !name.equals(message.sender())) { receiptEligible.add(message.messageId()); ack(message.messageId(),true); } }
+    public Map<UUID,ObjectNode> failedMessages() { return Map.copyOf(failed); }
+    public void retry(UUID id) { var request=failed.get(id); if(request!=null) submitReliable(request); }
+    private void submitReliable(ObjectNode request) {
+        UUID id=UUID.fromString(request.path("clientMessageId").asText());
+        if (failed.size()>=100 && !failed.containsKey(id)) { status.set("Outbox is full"); return; }
+        failed.put(id,request); pending.set(pending.get()+1);
+        status.set("Queued / sending…");
+        operation(request).whenComplete((result,error) -> {
+            pending.set(Math.max(0,pending.get()-1));
+            if (error!=null) {
+                Throwable cause = error;
+                while (cause instanceof java.util.concurrent.CompletionException && cause.getCause()!=null) cause=cause.getCause();
+                if (cause instanceof ChatService.ServerError || cause instanceof ChatService.LocalReject) failed.remove(id);
+                status.set(UiText.describe(error));
+                if(cause instanceof ChatService.ServerError) refreshUsers();
+                add("#"+request.path("chatId").asLong(), ChatLine.error(UiText.describe(error)+" — "+preview(request.path("content").asText("Message"))));
+                return;
+            }
+            try {
+                if (!"MESSAGE_ACCEPTED".equals(result.path("type").asText())) throw new java.io.IOException("Unexpected response");
+                store(JsonCodec.read(result.get("message"),ChatMessage.class),true);
+                failed.remove(id); status.set("Accepted and stored by the server");
+            } catch(java.io.IOException invalid) { status.set("Invalid acknowledgement — retry with the same ID"); }
+        });
+    }
+    private void ack(long id,boolean read) {
+        if (!realAccount() || !receiptEligible.contains(id) || Boolean.TRUE.equals(confirmedAcks.get(id)) || (!read && confirmedAcks.containsKey(id))) return;
+        acks.merge(id,read,(oldValue,newValue)->oldValue||newValue);
+        pumpAcks();
+    }
+    private void pumpAcks() {
+        if (ackRunning || !online() || acks.isEmpty()) return;
+        var entry=acks.entrySet().iterator().next(); long id=entry.getKey(); boolean read=entry.getValue();
+        acks.remove(id); ackRunning=true;
+        operation(JsonCodec.object("MESSAGE_ACK").put("messageId",id).put("read",read)).whenComplete((v,error)-> {
+            ackRunning=false;
+            if (error!=null && !(error instanceof ChatService.ServerError se && se.code().equals("FORBIDDEN"))) {
+                acks.merge(id,read,(a,b)->a||b); return;
+            }
+            if(error==null) confirmedAcks.merge(id,read,(a,b)->a||b);
+            pumpAcks();
+        });
+    }
+    private void readVisible() {
+        if (!realAccount() || !visible || !online()) return;
+        for(var line:conversation(current)) if(line.stored() && line.kind()==ChatLine.Kind.INCOMING) ack(line.messageId(),true);
+    }
+    public void deleteMessage(long id,boolean everyone) {
+        operation(JsonCodec.object(everyone?"MESSAGE_DELETE":"MESSAGE_HIDE").put("messageId",id)).whenComplete((r,error)->{if(error!=null)status.set(UiText.describe(error));else{messageDeleted(id);status.set(everyone?"Message deleted for everyone":"Message deleted for you");}});
+    }
+    public void clearPrivateChat(String key){
+        if(!isPrivateChat(key))return;long id=chatId(key);
+        operation(JsonCodec.object("CHAT_CLEAR").put("chatId",id)).whenComplete((r,error)->{if(error!=null)status.set(UiText.describe(error));else{chatCleared(id,r.path("cutoff").asLong());status.set("Conversation deleted for you");}});
+    }
+    @Override public void chatCleared(long id,long cutoff){
+        clearedThrough.merge(id,cutoff,Math::max);String key="#"+id;
+        var lines=conversations.get(key);if(lines!=null){for(var line:new ArrayList<>(lines))if(line.stored()&&line.messageId()<=cutoff)messageDeleted(line.messageId());lines.removeIf(line->!line.stored());}
+        quoteSelection.remove(key);unreadByConversation.remove(key);refreshUsers();
+    }
+    @Override public void messageDeleted(long id) {
+        deleted.add(id);seen.add(id);receiptEligible.remove(id);acks.remove(id);confirmedAcks.remove(id);
+        for(var lines:conversations.values())lines.removeIf(line->line.messageId()==id);
+        quoteSelection.replaceAll((key,ids)->ids.stream().filter(i->i!=id).toList());
+    }
+    @Override public void chatChanged() { if(realAccount() && online()) refreshUsers(); }
+    @Override public void receiptChanged(long id,String state) {
+        for(var lines:conversations.values()) for(int i=0;i<lines.size();i++) {
+            var line=lines.get(i); if(line.messageId()==id && line.kind()==ChatLine.Kind.OWN) {
+                lines.set(i,line.withReceipt(state)); return;
+            }
+        }
+    }
+
     @Override
     public void stateChanged(State next, Throwable cause) {
         state.set(next);
         status.set(UiText.state(next, cause));
         if (next == State.FAILED) add(current, ChatLine.error(UiText.state(next, cause)));
-        if (next == State.ONLINE) add(current, ChatLine.system("Signed in as " + name));
+        if (next == State.ONLINE) {
+            if(realAccount()) { for(var lines:conversations.values())lines.removeIf(ChatLine::stored);seen.clear();deleted.clear();clearedThrough.clear();receiptEligible.clear();acks.clear();confirmedAcks.clear(); }
+            add(current, ChatLine.system("Signed in as " + name)); pumpAcks();
+        }
         if (next != State.ONLINE) {
+            refreshRun++; refreshing = false; refreshAgain = false; requestedChat = null; sendable.clear();
+            historyRun++;
             online.clear();
-            rebuildRecipients();
+            if (!realAccount()) rebuildRecipients();
         }
     }
 
@@ -157,14 +305,25 @@ public final class AccountContext implements ChatService.Listener {
     }
 
     private void store(ChatMessage message, boolean live) {
-        if (!seen.add(message.messageId())) return;   // already shown (history and live event overlap)
+        if(deleted.contains(message.messageId())||message.messageId()<=clearedThrough.getOrDefault(message.chatId(),0L))return;
+        if(realAccount() && message.extras()!=null && message.sender()!=null && !name.equals(message.sender())) receiptEligible.add(message.messageId());
+        if (!seen.add(message.messageId())) {
+            if(realAccount() && message.sender()!=null && !name.equals(message.sender())) ack(message.messageId(),visible && current.equals(conversationOf(message)));
+            return;
+        }   // already shown (history and live event overlap)
         String key = conversationOf(message);
-        if (!key.equals(EVERYONE) && partners.add(key)) rebuildRecipients();
+        if(realAccount()) {
+            if((!recipients.contains(key) || !sendable.contains(key)) && online()) refreshUsers();
+            if(message.sender()!=null && !name.equals(message.sender())) ack(message.messageId(),visible && current.equals(key));
+        } else if (!key.equals(EVERYONE) && partners.add(key)) rebuildRecipients();
         insert(conversation(key), ChatLine.stored(message, name), live);
         if (live && !name.equals(message.sender())) countUnread(key);
+        if (live && message.extras()!=null && message.extras().mentions().contains(name) && !name.equals(message.sender()))
+            status.set("You were mentioned by "+message.sender()+" in "+title(key));
     }
 
     private String conversationOf(ChatMessage message) {
+        if(realAccount()) return "#"+message.chatId();
         if (!ChatMessage.PRIVATE.equals(message.chatType())) return EVERYONE;
         return name.equals(message.sender()) ? message.recipient() : message.sender();
     }
@@ -219,6 +378,7 @@ public final class AccountContext implements ChatService.Listener {
     public void select(String key) {
         current = key == null ? EVERYONE : key;
         if (visible) unreadByConversation.remove(current);
+        readVisible();
     }
 
     public void setVisible(boolean value) {
@@ -226,6 +386,7 @@ public final class AccountContext implements ChatService.Listener {
         if (value) {
             unread.set(0);
             unreadByConversation.remove(current);
+            readVisible();
         }
     }
 

@@ -11,14 +11,23 @@ import java.time.format.DateTimeFormatter;
  * One line in a conversation, as the UI shows it. Stored messages keep their server id (protocol v2);
  * local notices such as "connected" or errors have {@code messageId == 0}.
  */
-public record ChatLine(long messageId, LocalDateTime time, Kind kind, String text) {
+public record ChatLine(long messageId, LocalDateTime time, Kind kind, String text, String sender, String body, String receipt) {
     public enum Kind { INCOMING, OWN, PRIVATE_OUT, SYSTEM, ERROR }
+
+    public ChatLine(long messageId, LocalDateTime time, Kind kind, String text) {
+        this(messageId, time, kind, text, "", text, "");
+    }
+
+    public ChatLine withReceipt(String state) {
+        return new ChatLine(messageId, time, kind, text, sender, body,
+                kind == Kind.OWN ? java.util.Objects.toString(state, "") : "");
+    }
 
     private static final DateTimeFormatter CLOCK = DateTimeFormatter.ofPattern("HH:mm:ss"),
             DAY_AND_CLOCK = DateTimeFormatter.ofPattern("dd.MM.yyyy HH:mm");
 
-    public static ChatLine incoming(String author, String text) { return now(Kind.INCOMING, author + ": " + text); }
-    public static ChatLine own(String author, String text) { return now(Kind.OWN, author + ": " + text); }
+    public static ChatLine incoming(String author, String text) { return new ChatLine(0, LocalDateTime.now(), Kind.INCOMING, author + ": " + text, author, text, ""); }
+    public static ChatLine own(String author, String text) { return new ChatLine(0, LocalDateTime.now(), Kind.OWN, author + ": " + text, author, text, ""); }
     public static ChatLine privateOut(String author, String recipient, String text) {
         return now(Kind.PRIVATE_OUT, author + " → " + recipient + " (private): " + text);
     }
@@ -27,12 +36,22 @@ public record ChatLine(long messageId, LocalDateTime time, Kind kind, String tex
 
     /** A message stored by the server, seen by account {@code me}. */
     public static ChatLine stored(ChatMessage message, String me) {
-        Kind kind;
-        String text;
-        if (message.sender() == null) { kind = Kind.SYSTEM; text = "[server] " + message.content(); }
-        else if (message.sender().equals(me)) { kind = Kind.OWN; text = me + ": " + message.content(); }
-        else { kind = Kind.INCOMING; text = message.sender() + ": " + message.content(); }
-        return new ChatLine(message.messageId(), LocalDateTime.ofInstant(message.sentAt(), ZoneId.systemDefault()), kind, text);
+        Kind kind = message.sender() == null ? Kind.SYSTEM :
+                message.sender().equals(me) ? Kind.OWN : Kind.INCOMING;
+        String sender = java.util.Objects.toString(message.sender(), "");
+        String body = message.content();
+        String receipt = "";
+        if (message.extras() != null) {
+            var extra = message.extras();
+            StringBuilder prefix = new StringBuilder();
+            if (extra.forwarded()) prefix.append("Forwarded\n");
+            for (String quote : extra.quotes()) prefix.append("› ").append(quote).append("\n");
+            body = prefix + body;
+            if (kind == Kind.OWN) receipt = java.util.Objects.toString(extra.state(), "");
+        }
+        String text = sender.isEmpty() ? body : sender + ": " + body;
+        return new ChatLine(message.messageId(), LocalDateTime.ofInstant(message.sentAt(), ZoneId.systemDefault()),
+                kind, text, sender, body, receipt);
     }
 
     private static ChatLine now(Kind kind, String text) { return new ChatLine(0, LocalDateTime.now(), kind, text); }

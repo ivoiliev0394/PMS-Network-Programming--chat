@@ -176,6 +176,8 @@ public final class Room implements AutoCloseable {
             if (type != USERS && type != BROADCAST && type != SEND && type != STATS && type != WORK && type != JSON)
                 return error(peer, id, "BAD_TYPE");
             if (peer.name == null) return error(peer, id, "NOT_LOGGED_IN");
+            if (realAccounts && (type == SEND || type == BROADCAST || type == USERS))
+                return error(peer, id, "USE_REAL_CHAT_PROTOCOL");
             if (type == USERS)
                 return body.length == 0 ? peer.send(new Frame(DATA, id, bytes(users()))) : error(peer, id, "BAD_PAYLOAD");
             if (type == STATS)
@@ -249,10 +251,32 @@ public final class Room implements AutoCloseable {
                 String user = peer.name;
                 long beforeId = before == null ? Long.MAX_VALUE : before.longValue();
                 int size = limit == null ? DEFAULT_HISTORY : limit.intValue();
-                return replyAfter(peer, id, store.read(s -> s.history(user, beforeId, size)),
+                return replyAfter(peer, id, (realAccounts ? store.write(s -> accountStore.realHistory(user, beforeId, size)) : store.read(s -> s.history(user, beforeId, size))),
                         page -> peer.send(new Frame(DATA, id, historyReply(page))));
             }
-            default -> { return error(peer, id, "BAD_TYPE"); }
+            default -> {
+                if (!realAccounts || !peer.json) return error(peer,id,"BAD_TYPE");
+                return replyAfter(peer,id,store.write(s -> {
+                    var result = accountStore.conversation(peer.name, request);
+                    if (result.message() != null) {
+                        Frame event = messageEvent(result.message());
+                        for (String recipient : result.recipients()) {
+                            Peer target = lookup(recipient);
+                            if (target != null && target.json) target.send(event);
+                        }
+                    }
+                    if (result.event()!=null) {
+                        Frame event=new Frame(EVENT_JSON,0,JsonCodec.encode(result.event()));
+                        for(String recipient:result.eventRecipients()) {
+                            Peer target=lookup(recipient); if(target!=null && target.json) target.send(event);
+                        }
+                    }
+                    return result.reply();
+                }), result -> {
+                    byte[] data=JsonCodec.encode(result);
+                    return data.length <= MAX_JSON_REPLY ? peer.send(new Frame(DATA,id,data)) : error(peer,id,"RESULT_TOO_LARGE");
+                });
+            }
         }
     }
 

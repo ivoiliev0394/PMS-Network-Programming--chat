@@ -233,3 +233,64 @@
 .auth-dialog .auth-error { -fx-text-fill: #a52c28; -fx-font-weight: bold; }
 .auth-dialog .password-field, .auth-dialog .text-field { -fx-pref-height: 42px; -fx-padding: 10; }
 .auth-dialog .button-bar { -fx-padding: 8 20 18 20; }
+
+/* Conversation workspace and management dialogs */
+.chat-rail { -fx-background-color: #e5efe9; -fx-padding: 15 10; -fx-border-color: #c0d8c8; -fx-border-width: 0 1 0 0; }
+.rail-title { -fx-font-size: 15px; -fx-font-weight: bold; -fx-text-fill: #173b2c; }
+.chat-list { -fx-background-color: transparent; -fx-background-insets: 0; -fx-padding: 0; }
+.chat-list .list-cell { -fx-background-color: transparent; -fx-padding: 12 9; -fx-text-fill: #173b2c; -fx-font-size: 13px; }
+.chat-list .list-cell:filled:selected { -fx-background-color: #c5e5d1; -fx-background-radius: 7; -fx-font-weight: bold; }
+.conversation-name { -fx-background-color: #f2f8f4; -fx-padding: 13 18; -fx-text-fill: #173b2c; -fx-font-size: 18px; -fx-font-weight: bold; -fx-border-color: #c0d8c8; -fx-border-width: 0 0 1 0; }
+.management-list { -fx-background-color: white; -fx-border-color: #c5ddce; -fx-border-radius: 7; -fx-background-radius: 7; }
+.management-list .list-cell { -fx-padding: 12; -fx-background-color: white; -fx-text-fill: #173b2c; }
+.management-list .list-cell:filled:selected { -fx-background-color: #d5ecde; }
+.management-list .list-cell:empty { -fx-background-color: transparent; }
+
+/* Management forms — green workspace, explicit action groups and privacy choices. */
+.management-dialog { -fx-background-color: #eaf4ed; -fx-accent: #2f9560; -fx-focus-color: #358b5e; -fx-faint-focus-color: #358b5e22; }
+.management-dialog .management-scroll, .management-dialog .management-scroll > .viewport { -fx-background-color: #eaf4ed; -fx-background-insets: 0; -fx-padding: 0; }
+.management-dialog .management-section, .management-dialog .management-form { -fx-background-color: #f8fcf9; -fx-background-radius: 10; -fx-border-color: #c7dece; -fx-border-radius: 10; -fx-padding: 15; }
+.management-dialog .management-section-title { -fx-font-size: 13px; -fx-font-weight: bold; -fx-text-fill: #214d37; }
+.management-dialog .management-button { -fx-font-size: 13px; -fx-font-weight: bold; -fx-padding: 10 14; -fx-min-height: 39; -fx-background-radius: 8; -fx-border-radius: 8; -fx-cursor: hand; }
+.management-dialog .management-primary { -fx-background-color: #2f9560; -fx-text-fill: white; -fx-border-color: transparent; }
+.management-dialog .management-primary:hover { -fx-background-color: #257d4f; }
+.management-dialog .management-primary:pressed { -fx-background-color: #1d6840; }
+.management-dialog .management-secondary { -fx-background-color: #f9fdfa; -fx-text-fill: #24543c; -fx-border-color: #a7cdb4; }
+.management-dialog .management-secondary:hover { -fx-background-color: #e1f0e6; }
+.management-dialog .management-danger { -fx-background-color: #fff8f6; -fx-text-fill: #9d3931; -fx-border-color: #e5c2ba; }
+.management-dialog .management-danger:hover { -fx-background-color: #f9e4df; }
+.management-dialog .management-button:disabled { -fx-opacity: 0.43; -fx-cursor: default; }
+.management-dialog .button-bar { -fx-background-color: #d8ebdf; -fx-padding: 12 20 14 20; }
+.management-dialog .management-list { -fx-background-color: #f8fcf9; -fx-padding: 5; }
+.management-dialog .management-list .list-cell:filled { -fx-background-color: #f8fcf9; -fx-background-radius: 6; }
+.management-dialog .management-list .list-cell:filled:hover { -fx-background-color: #e4f1e8; }
+.management-dialog .management-list .list-cell:filled:selected { -fx-background-color: #c4e4cf; -fx-text-fill: #163d29; -fx-font-weight: bold; }
+.management-dialog .privacy-option { -fx-background-color: #eaf4ed; -fx-background-radius: 8; -fx-border-color: #c4decf; -fx-border-radius: 8; -fx-padding: 12; }
+.management-dialog .privacy-radio { -fx-font-weight: bold; -fx-text-fill: #214d37; }
+.management-dialog .privacy-radio:selected .radio { -fx-border-color: #2f9560; -fx-border-radius: 20; }
+.management-dialog .privacy-radio:selected .dot { -fx-background-color: #2f9560; }
+.management-dialog .text-area { -fx-control-inner-background: #fbfefc; -fx-background-radius: 7; }
+
+/* Compact, read-only profiles and styled calendar. */
+.management-dialog .profile-value { -fx-font-size: 14px; -fx-text-fill: #173b2c; -fx-font-weight: bold; }
+.management-dialog .date-picker { -fx-background-color: #fbfefc; -fx-border-color: #b5d9c3; -fx-border-radius: 7; -fx-background-radius: 7; }
+.management-dialog .date-picker .arrow-button { -fx-background-color: #d9ecdf; }
+
+/* Message bubbles: status is metadata, not message text. */
+.messages-list .list-cell { -fx-padding: 5 9; -fx-font-weight: normal; }
+.messages-list .list-cell:filled:hover { -fx-background-color: #eef5f0; }
+.messages-list .list-cell:filled:selected, .messages-list .list-cell:filled:selected:hover { -fx-background-color: #dbece1; }
+.bubble-row { -fx-fill-height: false; }
+.message-bubble { -fx-padding: 10 13 7 13; -fx-background-radius: 13; -fx-border-radius: 13; -fx-border-width: 1; }
+.bubble-own { -fx-background-color: #ccebd7; -fx-border-color: #b5dcc3; }
+.bubble-incoming { -fx-background-color: #ffffff; -fx-border-color: #d9e7de; }
+.bubble-system { -fx-background-color: #e8f0eb; -fx-border-color: transparent; }
+.bubble-error { -fx-background-color: #fff0ee; -fx-border-color: #e8c1bb; }
+.bubble-content { -fx-text-fill: #193c2e; -fx-font-size: 14px; -fx-font-weight: normal; -fx-font-style: normal; }
+.bubble-error .bubble-content { -fx-text-fill: #9e332b; }
+.bubble-system .bubble-content { -fx-text-fill: #536f5f; -fx-font-size: 12px; }
+.bubble-author { -fx-font-weight: bold; -fx-text-fill: #286b49; -fx-font-size: 12px; }
+.bubble-time { -fx-font-size: 11px; -fx-text-fill: #546e60; -fx-font-weight: normal; }
+.bubble-receipt { -fx-font-family: "Segoe UI Symbol", "Segoe UI", sans-serif; -fx-font-size: 14px; -fx-font-weight: bold; }
+.receipt-neutral { -fx-text-fill: #536f5f; }
+.receipt-read { -fx-text-fill: #167c46; }

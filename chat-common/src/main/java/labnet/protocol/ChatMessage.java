@@ -15,7 +15,13 @@ import java.time.Instant;
  * @param kind      {@link #TEXT} or {@link #SYSTEM}
  */
 public record ChatMessage(long messageId, long chatId, String chatType, String sender, String recipient,
-                          String content, Instant sentAt, String kind) {
+                          String content, Instant sentAt, String kind,
+                          @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL) Extras extras) {
+    public record Extras(java.util.List<String> quotes, boolean forwarded, java.util.List<String> mentions, String state) {}
+    public ChatMessage(long messageId,long chatId,String chatType,String sender,String recipient,String content,Instant sentAt,String kind) {
+        this(messageId,chatId,chatType,sender,recipient,content,sentAt,kind,null);
+    }
+    public ChatMessage withExtras(Extras extras) { return new ChatMessage(messageId,chatId,chatType,sender,recipient,content,sentAt,kind,extras); }
     public static final String GROUP = "GROUP", PRIVATE = "PRIVATE";
     public static final String TEXT = "TEXT", SYSTEM = "SYSTEM";
 }

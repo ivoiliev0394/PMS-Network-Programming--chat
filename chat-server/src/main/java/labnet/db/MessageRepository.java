@@ -47,7 +47,9 @@ public final class MessageRepository {
                 LEFT JOIN users sender ON sender.id = m.sender_id
                 LEFT JOIN users low ON low.id = c.private_low
                 LEFT JOIN users high ON high.id = c.private_high
-                WHERE m.id < ? AND m.deleted_at IS NULL
+                LEFT JOIN chat_settings settings ON settings.chat_id=m.chat_id AND settings.user_id=member.user_id
+                WHERE m.id < ? AND m.deleted_at IS NULL AND m.id>coalesce(settings.cleared_through_id,0)
+                  AND NOT EXISTS (SELECT 1 FROM message_hidden h WHERE h.message_id=m.id AND h.user_id=member.user_id)
                 ORDER BY m.id DESC
                 LIMIT ?""")) {
             query.setLong(1, userId);

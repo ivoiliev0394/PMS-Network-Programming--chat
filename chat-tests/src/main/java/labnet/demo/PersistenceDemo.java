@@ -38,7 +38,7 @@ public final class PersistenceDemo {
     private static final Set<String> TABLES = Set.of("users", "user_profiles", "user_presence", "user_status_messages",
             "sessions", "contacts", "contact_categories", "contact_blocks", "chats", "chat_members", "messages",
             "message_mentions", "message_quotes", "message_forwards", "message_receipts", "attachments",
-            "voice_messages", "chat_settings", "notifications", "notification_settings", "calls", "call_participants");
+            "voice_messages", "chat_settings", "notifications", "notification_settings", "calls", "call_participants", "message_hidden");
 
     private static void check(boolean condition, String label) {
         if (!condition) throw new AssertionError(label);
@@ -137,7 +137,7 @@ public final class PersistenceDemo {
     }
 
     private static void migrations(DbConfig config) throws Exception {
-        ConsoleIO.line("\ndb01. Flyway on an empty schema: V1 + V2 create the 22 tables of NEP §6");
+        ConsoleIO.line("\ndb01. Flyway on an empty schema: V1–V5 create and upgrade the 22 NEP tables and personal message hiding");
         try (var database = new Database(config)) {
             database.recreate();
             var tables = database.inTransaction(connection -> query(connection, """

@@ -47,6 +47,10 @@ public final class PostgresChatStore implements ChatStore {
         }
     }
 
+    private final ConversationRepository conversations = new ConversationRepository();
+    public ConversationRepository.Result conversation(String user, com.fasterxml.jackson.databind.JsonNode request) throws SQLException {
+        return database.inTransaction(c -> conversations.execute(c,user,request));
+    }
     private final AccountRepository accounts = new AccountRepository();
 
     public boolean registerAccount(String username, String hash) throws SQLException {
@@ -104,6 +108,15 @@ public final class PostgresChatStore implements ChatStore {
         });
     }
 
+    public HistoryPage realHistory(String user,long before,int limit) throws SQLException {
+        long id=userId(user);
+        return database.inTransaction(c -> {
+            var page=messages.page(c,id,before,limit);
+            var result=new java.util.ArrayList<ChatMessage>();
+            for(var message:page.messages()) result.add(ConversationRepository.decorate(c,message));
+            return new HistoryPage(result,page.hasMore());
+        });
+    }
     @Override
     public HistoryPage history(String user, long beforeMessageId, int limit) throws SQLException {
         long id = userId(user);

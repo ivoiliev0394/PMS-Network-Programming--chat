@@ -1,0 +1,401 @@
+package labnet.db;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import labnet.Frame;
+import labnet.protocol.*;
+import java.sql.*;
+import java.time.OffsetDateTime;
+import java.util.*;
+import java.security.MessageDigest;
+import java.util.regex.Pattern;
+
+/** Real-account operations. Called only on the serialized StoreGateway writer, one transaction per request. */
+public final class ConversationRepository {
+    public record Result(ObjectNode reply, ChatMessage message, List<String> recipients, ObjectNode event, List<String> eventRecipients) {
+        public Result(ObjectNode reply,ChatMessage message,List<String> recipients) { this(reply,message,recipients,null,List.of()); }
+    }
+    public static final class Rejected extends RuntimeException {
+        public final String code;
+        public Rejected(String code) { super(code, null, false, false); this.code=code; }
+    }
+    private static void require(boolean ok, String code) { if (!ok) throw new Rejected(code); }
+    private static String text(JsonNode n, String field, int max) {
+        var v=n.get(field); require(v!=null && v.isTextual(),"BAD_PAYLOAD");
+        String s=v.asText(); require(!s.isBlank() && s.length()<=max && s.indexOf(0)<0,"BAD_PAYLOAD"); return s;
+    }
+    private static String optional(JsonNode n,String field,int max) {
+        var v=n.get(field); if(v==null || v.isNull())return null;
+        require(v.isTextual() && v.asText().length()<=max && v.asText().indexOf(0)<0,"BAD_PAYLOAD");
+        return v.asText().isBlank()?null:v.asText().strip();
+    }
+    private static long number(JsonNode n,String field) {
+        var v=n.get(field); require(v!=null && v.isIntegralNumber() && v.canConvertToLong() && v.longValue()>0,"BAD_PAYLOAD"); return v.longValue();
+    }
+    private static void fields(JsonNode n,String... fields) {
+        var allowed=new HashSet<>(List.of(fields)); allowed.add("type"); require(JsonCodec.onlyFields(n,allowed),"BAD_PAYLOAD");
+    }
+    private static PreparedStatement query(Connection c,String sql,Object... args) throws SQLException {
+        var p=c.prepareStatement(sql);
+        try { for(int i=0;i<args.length;i++) p.setObject(i+1,args[i]); return p; }
+        catch(SQLException ex) { p.close(); throw ex; }
+    }
+    private static int update(Connection c,String sql,Object... args) throws SQLException {
+        try(var p=query(c,sql,args)) { return p.executeUpdate(); }
+    }
+    private static long scalar(Connection c,String sql,Object... args) throws SQLException {
+        try(var p=query(c,sql,args);var rs=p.executeQuery()) { return rs.next()?rs.getLong(1):0; }
+    }
+    private static String string(Connection c,String sql,Object... args) throws SQLException {
+        try(var p=query(c,sql,args);var rs=p.executeQuery()) { return rs.next()?rs.getString(1):null; }
+    }
+    private static long user(Connection c,String name) throws SQLException {
+        require(Frame.validName(name),"BAD_PAYLOAD");
+        long id=scalar(c,"SELECT id FROM users WHERE username=? AND password_hash IS NOT NULL AND disabled_at IS NULL",name);
+        require(id>0,"NO_SUCH_USER"); return id;
+    }
+    private static long other(Connection c,JsonNode n,long me) throws SQLException {
+        long id=user(c,text(n,"username",24)); require(me!=id,"BAD_PAYLOAD"); return id;
+    }
+    private static boolean blocked(Connection c,long a,long b) throws SQLException {
+        return scalar(c,"SELECT count(*) FROM contact_blocks WHERE (blocker_id=? AND blocked_id=?) OR (blocker_id=? AND blocked_id=?)",a,b,b,a)>0;
+    }
+    private static void contact(Connection c,long a,long b) throws SQLException {
+        require(a!=b && !blocked(c,a,b) && scalar(c,"SELECT count(*) FROM contacts WHERE status='ACCEPTED' AND ((owner_id=? AND contact_id=?) OR (owner_id=? AND contact_id=?))",a,b,b,a)==2,"CONTACT_REQUIRED");
+    }
+    // A public recipient accepts new conversations. A public account may also reply
+    // to a private account that has already sent it a message. Blocking always wins.
+    // The same predicate is used for opening, sending, search and the chat list.
+    private static String privatePermission(String sender, String recipient) {
+        return """
+            (%1$s <> %2$s
+             AND EXISTS (SELECT 1 FROM users dst WHERE dst.id=%2$s AND dst.password_hash IS NOT NULL AND dst.disabled_at IS NULL)
+             AND NOT EXISTS (SELECT 1 FROM contact_blocks b WHERE (b.blocker_id=%1$s AND b.blocked_id=%2$s) OR (b.blocker_id=%2$s AND b.blocked_id=%1$s))
+             AND (
+               (EXISTS (SELECT 1 FROM contacts co WHERE co.owner_id=%1$s AND co.contact_id=%2$s AND co.status='ACCEPTED')
+                AND EXISTS (SELECT 1 FROM contacts co WHERE co.owner_id=%2$s AND co.contact_id=%1$s AND co.status='ACCEPTED'))
+               OR EXISTS (SELECT 1 FROM user_profiles p WHERE p.user_id=%2$s AND p.profile_visibility='EVERYONE')
+               OR (EXISTS (SELECT 1 FROM user_profiles p WHERE p.user_id=%1$s AND p.profile_visibility='EVERYONE')
+                   AND EXISTS (SELECT 1 FROM chats pc JOIN messages m ON m.chat_id=pc.id
+                       WHERE pc.type='PRIVATE' AND pc.private_low=least(%1$s,%2$s) AND pc.private_high=greatest(%1$s,%2$s)
+                       AND m.sender_id=%2$s AND m.deleted_at IS NULL))
+             ))
+            """.formatted(sender, recipient);
+    }
+    private static boolean profileAllowed(Connection c,long me,long target) throws SQLException {
+        if(me==target)return true;
+        if(blocked(c,me,target))return false;
+        String visibility=string(c,"SELECT profile_visibility FROM user_profiles WHERE user_id=?",target);
+        if("EVERYONE".equals(visibility))return true;
+        return "CONTACTS".equals(visibility) && scalar(c,"SELECT count(*) FROM contacts WHERE status='ACCEPTED' AND ((owner_id=? AND contact_id=?) OR (owner_id=? AND contact_id=?))",me,target,target,me)==2;
+    }
+    private static final String PROFILE_ROW="SELECT u.username,p.first_name,p.last_name,p.email,p.birth_date::text AS birth_date,p.about,coalesce(p.profile_visibility,'CONTACTS') AS profile_visibility FROM users u LEFT JOIN user_profiles p ON p.user_id=u.id WHERE u.id=?";
+    private static void privateAccess(Connection c,long me,long them) throws SQLException {
+        require(scalar(c,"SELECT CASE WHEN "+privatePermission("actor.sender_id","actor.recipient_id")+
+                " THEN 1 ELSE 0 END FROM (SELECT cast(? AS bigint) AS sender_id, cast(? AS bigint) AS recipient_id) actor",me,them)==1,"CONTACT_REQUIRED");
+    }
+    private static String role(Connection c,long chat,long me) throws SQLException {
+        String role=string(c,"SELECT role FROM chat_members WHERE chat_id=? AND user_id=?",chat,me);
+        require(role!=null,"FORBIDDEN"); return role;
+    }
+    private static String group(Connection c,long chat,long me) throws SQLException {
+        String role=role(c,chat,me);
+        require(scalar(c,"SELECT count(*) FROM chats WHERE id=? AND type='GROUP' AND system_key IS NULL",chat)==1,"FORBIDDEN"); return role;
+    }
+    private static void canSend(Connection c,long chat,long me) throws SQLException {
+        role(c,chat,me);
+        try(var p=query(c,"SELECT type,private_low,private_high FROM chats WHERE id=?",chat);var rs=p.executeQuery()) {
+            require(rs.next(),"FORBIDDEN");
+            if("PRIVATE".equals(rs.getString(1))) privateAccess(c,me,rs.getLong(2)==me?rs.getLong(3):rs.getLong(2));
+        }
+    }
+    private static String visibleMessage(String alias,String user) {
+        return "("+alias+".deleted_at IS NULL AND "+alias+".id>coalesce((SELECT s.cleared_through_id FROM chat_settings s WHERE s.chat_id="+alias+".chat_id AND s.user_id="+user+"),0) AND NOT EXISTS (SELECT 1 FROM message_hidden h WHERE h.message_id="+alias+".id AND h.user_id="+user+"))";
+    }
+    private static long visibleChat(Connection c,long me,long id) throws SQLException {
+        long chat=scalar(c,"SELECT m.chat_id FROM messages m CROSS JOIN (SELECT cast(? AS bigint) AS uid) actor WHERE m.id=? AND "+visibleMessage("m","actor.uid"),me,id);role(c,chat,me);return chat;
+    }
+    private static Result reply(ObjectNode n) { return new Result(n,null,List.of()); }
+    private static ObjectNode ok() { return JsonCodec.object("OK"); }
+    private static List<Map<String,Object>> rows(Connection c,String sql,Object... args) throws SQLException {
+        List<Map<String,Object>> list=new ArrayList<>();
+        try(var p=query(c,sql,args);var rs=p.executeQuery()) {
+            var md=rs.getMetaData();
+            while(rs.next()) {
+                var row=new LinkedHashMap<String,Object>();
+                for(int i=1;i<=md.getColumnCount();i++) {Object v=rs.getObject(i); row.put(md.getColumnLabel(i),v instanceof java.sql.Timestamp ts ? ts.toInstant().toString() : v instanceof OffsetDateTime? v.toString():v);}
+                list.add(row);
+            }
+        }
+        return list;
+    }
+    private static Result list(Connection c,String type,String sql,Object... args) throws SQLException {
+        ObjectNode n=JsonCodec.object(type); n.set("items",JsonCodec.tree(rows(c,sql,args))); return reply(n);
+    }
+    public Result execute(Connection c,String username,JsonNode n) throws SQLException {
+        long me=user(c,username);
+        String op=n.path("type").asText();
+        switch(op) {
+            case "PROFILE_GET" -> {
+                fields(n,"username"); long target=n.has("username")?user(c,text(n,"username",24)):me;
+                if(target!=me) {
+                    require(!blocked(c,me,target),"FORBIDDEN");
+                    String visibility=string(c,"SELECT profile_visibility FROM user_profiles WHERE user_id=?",target);
+                    require(!"NOBODY".equals(visibility),"FORBIDDEN");
+                    require(profileAllowed(c,me,target),"CONTACT_REQUIRED");
+                }
+                return list(c,"PROFILE",PROFILE_ROW,target);
+            }
+            case "PROFILE_SUMMARY" -> {
+                fields(n,"username"); long target=other(c,n,me);
+                boolean allowed=profileAllowed(c,me,target), isBlocked=blocked(c,me,target);
+                ObjectNode result=JsonCodec.object("PROFILE_SUMMARY").put("username",n.path("username").asText()).put("can_view",allowed);
+                result.put("can_open",scalar(c,"SELECT CASE WHEN "+privatePermission("actor.sender_id","actor.recipient_id")+" THEN 1 ELSE 0 END FROM (SELECT cast(? AS bigint) AS sender_id,cast(? AS bigint) AS recipient_id) actor",me,target)==1);
+                result.put("can_request",!isBlocked && scalar(c,"SELECT count(*) FROM contacts WHERE owner_id=? AND contact_id=? AND status IN ('PENDING','ACCEPTED')",me,target)==0);
+                if(allowed) result.set("profile",JsonCodec.tree(rows(c,PROFILE_ROW,target).getFirst()));
+                return reply(result);
+            }
+            case "PROFILE_UPDATE" -> {
+                fields(n,"firstName","lastName","email","birthDate","about","visibility");
+                String first=optional(n,"firstName",64), last=optional(n,"lastName",64), email=optional(n,"email",254), about=optional(n,"about",500);
+                require(email==null || email.matches("[^\\s@]+@[^\\s@]+\\.[^\\s@]+"),"BAD_PAYLOAD");
+                String date=optional(n,"birthDate",10); java.sql.Date birth=null;
+                if(date!=null) try { var parsed=java.time.LocalDate.parse(date); require(!parsed.isAfter(java.time.LocalDate.now()),"BAD_PAYLOAD"); birth=java.sql.Date.valueOf(parsed); } catch(java.time.DateTimeException invalid){throw new Rejected("BAD_PAYLOAD");}
+                String visibility=text(n,"visibility",10); require(Set.of("EVERYONE","CONTACTS","NOBODY").contains(visibility),"BAD_PAYLOAD");
+                require(email==null || scalar(c,"SELECT count(*) FROM user_profiles WHERE lower(email)=lower(?) AND user_id<>?",email,me)==0,"EMAIL_EXISTS");
+                require(update(c,"""
+                    INSERT INTO user_profiles(user_id,first_name,last_name,email,birth_date,about,profile_visibility)
+                    VALUES (?,?,?,?,?,?,?) ON CONFLICT(user_id) DO UPDATE SET first_name=excluded.first_name,
+                    last_name=excluded.last_name,email=excluded.email,birth_date=excluded.birth_date,about=excluded.about,
+                    profile_visibility=excluded.profile_visibility,updated_at=now()""",me,first,last,email,birth,about,visibility)==1,"FAILED");
+                var peers=new ArrayList<String>();
+                try(var q=query(c,"SELECT DISTINCT u.username FROM chats pc JOIN users u ON u.id=CASE WHEN pc.private_low=? THEN pc.private_high ELSE pc.private_low END WHERE pc.type='PRIVATE' AND (pc.private_low=? OR pc.private_high=?)",me,me,me);var rs=q.executeQuery()) {while(rs.next())peers.add(rs.getString(1));}
+                var saved=JsonCodec.object("PROFILE"); saved.set("items",JsonCodec.tree(rows(c,PROFILE_ROW,me)));
+                return new Result(saved,null,List.of(),JsonCodec.object("CHAT_CHANGED"),List.copyOf(peers));
+            }
+            case "SEARCH_USERS" -> {
+                fields(n,"prefix"); String prefix=text(n,"prefix",24); require(Frame.validName(prefix),"BAD_PAYLOAD");
+                return list(c,"USERS", "SELECT u.username, "+privatePermission("actor.sender_id","u.id")+
+                        " AS can_open FROM users u CROSS JOIN (SELECT cast(? AS bigint) AS sender_id) actor WHERE u.id<>actor.sender_id AND u.password_hash IS NOT NULL AND u.disabled_at IS NULL AND left(lower(u.username),length(?))=lower(?) ORDER BY u.username LIMIT 100",me,prefix,prefix);
+            }
+            case "CONTACTS" -> { fields(n); return list(c,"CONTACTS","""
+                SELECT u.username, co.status, (co.requested_by=co.owner_id) AS outgoing, co.category_id, cat.name AS category
+                FROM contacts co JOIN users u ON u.id=co.contact_id LEFT JOIN contact_categories cat ON cat.id=co.category_id
+                WHERE co.owner_id=? ORDER BY u.username LIMIT 200""",me); }
+            case "CONTACT_REQUEST", "CONTACT_ACCEPT", "CONTACT_DECLINE", "CONTACT_REMOVE", "BLOCK", "UNBLOCK" -> {
+                fields(n,"username"); long them=other(c,n,me);
+                if(op.equals("BLOCK")) {
+                    update(c,"INSERT INTO contact_blocks(blocker_id,blocked_id) VALUES (?,?) ON CONFLICT DO NOTHING",me,them);
+                    update(c,"DELETE FROM contacts WHERE (owner_id=? AND contact_id=?) OR (owner_id=? AND contact_id=?)",me,them,them,me);
+                } else if(op.equals("UNBLOCK")) update(c,"DELETE FROM contact_blocks WHERE blocker_id=? AND blocked_id=?",me,them);
+                else if(op.equals("CONTACT_REMOVE")) update(c,"DELETE FROM contacts WHERE (owner_id=? AND contact_id=?) OR (owner_id=? AND contact_id=?)",me,them,them,me);
+                else {
+                    require(!blocked(c,me,them),"FORBIDDEN");
+                    if(op.equals("CONTACT_REQUEST")) {
+                        require(scalar(c,"SELECT count(*) FROM contacts WHERE owner_id=? AND contact_id=? AND status IN ('PENDING','ACCEPTED')",me,them)==0,"CONTACT_EXISTS");
+                        for(long a:new long[]{me,them}) update(c,"INSERT INTO contacts(owner_id,contact_id,status,requested_by) VALUES (?,?,'PENDING',?) ON CONFLICT(owner_id,contact_id) DO UPDATE SET status='PENDING',requested_by=excluded.requested_by,responded_at=NULL",a,a==me?them:me,me);
+                    } else {
+                        require(scalar(c,"SELECT count(*) FROM contacts WHERE owner_id=? AND contact_id=? AND status='PENDING' AND requested_by=?",me,them,them)==1,"FORBIDDEN");
+                        update(c,"UPDATE contacts SET status=?,responded_at=now() WHERE (owner_id=? AND contact_id=?) OR (owner_id=? AND contact_id=?)",op.equals("CONTACT_ACCEPT")?"ACCEPTED":"DECLINED",me,them,them,me);
+                        if(op.equals("CONTACT_ACCEPT")) {long chat=new ChatRepository().findOrCreatePrivate(c,me,them);update(c,"UPDATE chat_settings SET archived=false WHERE chat_id=? AND user_id IN (?,?)",chat,me,them);}
+                    }
+                }
+                return new Result(ok(),null,List.of(),JsonCodec.object("CHAT_CHANGED"),List.of(username,n.path("username").asText()));
+            }
+            case "BLOCKS" -> { fields(n); return list(c,"BLOCKS","SELECT u.username FROM contact_blocks b JOIN users u ON u.id=b.blocked_id WHERE b.blocker_id=? ORDER BY u.username LIMIT 200",me); }
+            case "CATEGORIES" -> { fields(n); return list(c,"CATEGORIES","SELECT id,name FROM contact_categories WHERE owner_id=? ORDER BY name LIMIT 200",me); }
+            case "CATEGORY_CREATE" -> { fields(n,"name"); String name=text(n,"name",50).strip(); long id=scalar(c,"INSERT INTO contact_categories(owner_id,name) VALUES (?,?) ON CONFLICT DO NOTHING RETURNING id",me,name); require(id>0,"CATEGORY_EXISTS"); return reply(ok().put("categoryId",id)); }
+            case "CATEGORY_RENAME" -> { fields(n,"categoryId","name"); require(update(c,"UPDATE contact_categories SET name=? WHERE id=? AND owner_id=?",text(n,"name",50).strip(),number(n,"categoryId"),me)==1,"FORBIDDEN"); return reply(ok()); }
+            case "CATEGORY_DELETE" -> { fields(n,"categoryId"); require(update(c,"DELETE FROM contact_categories WHERE id=? AND owner_id=?",number(n,"categoryId"),me)==1,"FORBIDDEN"); return reply(ok()); }
+            case "CATEGORY_MOVE" -> {
+                fields(n,"username","categoryId"); long them=other(c,n,me); Long cat=n.path("categoryId").isNull()?null:number(n,"categoryId");
+                require(cat==null || scalar(c,"SELECT count(*) FROM contact_categories WHERE id=? AND owner_id=?",cat,me)==1,"FORBIDDEN");
+                require(update(c,"UPDATE contacts SET category_id=? WHERE owner_id=? AND contact_id=? AND status='ACCEPTED'",cat,me,them)==1,"FORBIDDEN"); return reply(ok());
+            }
+            case "CHAT_LIST" -> { fields(n); return list(c,"CHAT_LIST","""
+                SELECT c.id,c.type,coalesce(c.title,u.username) AS title,cm.role,c.description,(c.system_key IS NOT NULL) AS is_system,
+                       CASE WHEN c.type<>'PRIVATE' THEN true ELSE %s END AS can_send
+                FROM chats c JOIN chat_members cm ON cm.chat_id=c.id
+                LEFT JOIN users u ON u.id=CASE WHEN c.private_low=cm.user_id THEN c.private_high ELSE c.private_low END
+                LEFT JOIN chat_settings cs ON cs.chat_id=c.id AND cs.user_id=cm.user_id
+                WHERE cm.user_id=? AND (c.type<>'PRIVATE' OR NOT coalesce(cs.archived,false)) ORDER BY c.id DESC LIMIT 200""".formatted(privatePermission("cm.user_id","u.id")),me); }
+            case "PRIVATE_OPEN" -> {
+                fields(n,"username"); long them=other(c,n,me); privateAccess(c,me,them);
+                long chat=new ChatRepository().findOrCreatePrivate(c,me,them); update(c,"UPDATE chat_settings SET archived=false WHERE chat_id=? AND user_id=?",chat,me); return new Result(ok().put("chatId",chat),null,List.of(),JsonCodec.object("CHAT_CHANGED"),List.of(username,n.path("username").asText()));
+            }
+            case "GROUP_CREATE" -> {
+                fields(n,"title","description"); String title=text(n,"title",100); String description=n.has("description")?text(n,"description",500):null;
+                long chat=scalar(c,"INSERT INTO chats(type,title,description,created_by) VALUES ('GROUP',?,?,?) RETURNING id",title,description,me);
+                new ChatRepository().join(c,chat,me,"OWNER"); return reply(ok().put("chatId",chat));
+            }
+            case "GROUP_DELETE" -> {
+                fields(n,"chatId"); long chat=number(n,"chatId"); require(group(c,chat,me).equals("OWNER"),"FORBIDDEN");
+                var recipients=members(c,chat);
+                require(update(c,"DELETE FROM chats WHERE id=? AND type='GROUP' AND system_key IS NULL",chat)==1,"FORBIDDEN");
+                return new Result(ok(),null,List.of(),JsonCodec.object("CHAT_CHANGED"),recipients);
+            }
+            case "GROUP_MEMBERS" -> { fields(n,"chatId"); long chat=number(n,"chatId"); role(c,chat,me); return list(c,"GROUP_MEMBERS","SELECT u.username,cm.role FROM chat_members cm JOIN users u ON u.id=cm.user_id WHERE cm.chat_id=? ORDER BY u.username LIMIT 200",chat); }
+            case "GROUP_EDIT" -> {
+                fields(n,"chatId","title","description"); long chat=number(n,"chatId"); require(!group(c,chat,me).equals("MEMBER"),"FORBIDDEN");
+                update(c,"UPDATE chats SET title=?,description=? WHERE id=?",text(n,"title",100),n.has("description")?text(n,"description",500):null,chat); return groupNotice(c,chat,username+" edited the group",List.of());
+            }
+            case "GROUP_ADD", "GROUP_REMOVE", "GROUP_ROLE", "GROUP_TRANSFER", "GROUP_LEAVE" -> {
+                fields(n,op.equals("GROUP_LEAVE")?new String[]{"chatId"}:op.equals("GROUP_ROLE")?new String[]{"chatId","username","role"}:new String[]{"chatId","username"});
+                long chat=number(n,"chatId"); String myRole=group(c,chat,me);
+                long them=op.equals("GROUP_LEAVE")?me:other(c,n,me);
+                String theirRole=string(c,"SELECT role FROM chat_members WHERE chat_id=? AND user_id=?",chat,them);
+                if(op.equals("GROUP_ADD")) {
+                    require(!myRole.equals("MEMBER") && !blocked(c,me,them),"FORBIDDEN");
+                    require(theirRole==null,"ALREADY_MEMBER");
+                    require(scalar(c,"SELECT count(*) FROM chat_members WHERE chat_id=?",chat)<64,"GROUP_FULL"); new ChatRepository().join(c,chat,them,"MEMBER");
+                } else if(op.equals("GROUP_ROLE") || op.equals("GROUP_TRANSFER")) {
+                    require(myRole.equals("OWNER") && theirRole!=null,"FORBIDDEN");
+                    String next=op.equals("GROUP_TRANSFER")?"OWNER":text(n,"role",8);
+                    require(Set.of("OWNER","ADMIN","MEMBER").contains(next),"BAD_PAYLOAD");
+                    update(c,"UPDATE chat_members SET role=? WHERE chat_id=? AND user_id=?",next,chat,them);
+                    if(op.equals("GROUP_TRANSFER")) update(c,"UPDATE chat_members SET role='MEMBER' WHERE chat_id=? AND user_id=?",chat,me);
+                } else {
+                    require(theirRole!=null && (them==me || myRole.equals("OWNER") || myRole.equals("ADMIN") && theirRole.equals("MEMBER")),"FORBIDDEN");
+                    if(theirRole.equals("OWNER")) require(scalar(c,"SELECT count(*) FROM chat_members WHERE chat_id=? AND role='OWNER'",chat)>1,"LAST_OWNER");
+                    update(c,"DELETE FROM chat_members WHERE chat_id=? AND user_id=?",chat,them);
+                }
+                String target=op.equals("GROUP_LEAVE")?username:n.path("username").asText();
+                String notice=switch(op) {
+                    case "GROUP_ADD" -> username+" added "+target;
+                    case "GROUP_REMOVE" -> username+" removed "+target;
+                    case "GROUP_LEAVE" -> username+" left the group";
+                    case "GROUP_TRANSFER" -> username+" transferred ownership to "+target;
+                    default -> username+" changed the role of "+target;
+                };
+                return groupNotice(c,chat,notice,List.of(target));
+            }
+            case "CHAT_CLEAR" -> {
+                fields(n,"chatId"); long chat=number(n,"chatId"); role(c,chat,me);
+                require(scalar(c,"SELECT count(*) FROM chats WHERE id=? AND type='PRIVATE'",chat)==1,"FORBIDDEN");
+                long cutoff=scalar(c,"SELECT coalesce(max(id),0) FROM messages WHERE chat_id=?",chat);
+                update(c,"INSERT INTO chat_settings(chat_id,user_id,archived,cleared_through_id) VALUES (?,?,true,?) ON CONFLICT(chat_id,user_id) DO UPDATE SET archived=true,cleared_through_id=greatest(chat_settings.cleared_through_id,excluded.cleared_through_id),updated_at=now()",chat,me,cutoff);
+                return new Result(ok().put("cutoff",cutoff),null,List.of(),JsonCodec.object("CHAT_CLEARED").put("chatId",chat).put("cutoff",cutoff),List.of(username));
+            }
+            case "MESSAGE_HIDE" -> {
+                fields(n,"messageId");long id=number(n,"messageId");long chat=scalar(c,"SELECT chat_id FROM messages WHERE id=? AND deleted_at IS NULL AND kind<>'SYSTEM'",id);role(c,chat,me);
+                update(c,"INSERT INTO message_hidden(user_id,message_id) VALUES (?,?) ON CONFLICT DO NOTHING",me,id);
+                return new Result(ok(),null,List.of(),JsonCodec.object("MESSAGE_DELETED").put("messageId",id),List.of(username));
+            }
+            case "CHAT_HISTORY" -> {
+                fields(n,"chatId","beforeMessageId","limit"); long chat=number(n,"chatId"); role(c,chat,me);
+                long before=n.has("beforeMessageId")?number(n,"beforeMessageId"):Long.MAX_VALUE;
+                int limit=n.has("limit")?(int)Math.min(100,number(n,"limit")):20;
+                var ids=new ArrayList<Long>();
+                try(var q=query(c,"SELECT m.id FROM messages m CROSS JOIN (SELECT cast(? AS bigint) AS uid) actor WHERE m.chat_id=? AND m.id<? AND "+visibleMessage("m","actor.uid")+" ORDER BY m.id DESC LIMIT ?",me,chat,before,limit+1);var rs=q.executeQuery()) {while(rs.next())ids.add(rs.getLong(1));}
+                var page=new ArrayList<ChatMessage>(); int budget=58_000; boolean more=ids.size()>limit;
+                for(int i=0;i<Math.min(ids.size(),limit);i++) {
+                    ChatMessage m=message(c,ids.get(i)); int bytes=JsonCodec.encode(m).length+1;
+                    if(bytes>budget){more=true;break;} budget-=bytes; page.add(m);
+                }
+                Collections.reverse(page); var out=JsonCodec.object("HISTORY_PAGE").put("hasMore",more); out.set("messages",JsonCodec.tree(page)); return reply(out);
+            }
+            case "MESSAGE_SEND" -> { return send(c,me,username,n); }
+            case "MESSAGE_DELETE" -> {
+                fields(n,"messageId"); long id=number(n,"messageId");
+                long chat=scalar(c,"SELECT chat_id FROM messages WHERE id=? AND sender_id=? AND kind='TEXT'",id,me); role(c,chat,me);
+                update(c,"UPDATE messages SET deleted_at=coalesce(deleted_at,now()) WHERE id=? AND sender_id=?",id,me);
+                return new Result(ok(),null,List.of(),JsonCodec.object("MESSAGE_DELETED").put("messageId",id),members(c,chat));
+            }
+            case "MESSAGE_ACK" -> {
+                fields(n,"messageId","read"); long id=number(n,"messageId"); require(n.path("read").isBoolean(),"BAD_PAYLOAD");
+                long chat=visibleChat(c,me,id);
+                require(update(c,"UPDATE message_receipts SET delivered_at=coalesce(delivered_at,now()), read_at=CASE WHEN ? THEN coalesce(read_at,now()) ELSE read_at END WHERE message_id=? AND user_id=?",n.path("read").asBoolean(),id,me)==1,"FORBIDDEN");
+                String sender=string(c,"SELECT u.username FROM messages m JOIN users u ON u.id=m.sender_id JOIN chat_members cm ON cm.chat_id=m.chat_id AND cm.user_id=u.id WHERE m.id=?",id);
+                return new Result(ok(),null,List.of(),JsonCodec.object("RECEIPT").put("messageId",id).put("state",receiptState(c,id)),sender==null?List.of():List.of(sender));
+            }
+            case "MESSAGE_DETAILS" -> {
+                fields(n,"messageId"); long id=number(n,"messageId"); long chat=visibleChat(c,me,id);
+                ObjectNode out=JsonCodec.object("MESSAGE_DETAILS");
+                out.set("receipts",JsonCodec.tree(rows(c,"SELECT u.username,r.delivered_at,r.read_at FROM message_receipts r JOIN users u ON u.id=r.user_id WHERE r.message_id=? ORDER BY u.username LIMIT 200",id)));
+                out.set("quotes",JsonCodec.tree(rows(c,"SELECT quoted_message_id,quoted_excerpt FROM message_quotes WHERE message_id=? ORDER BY position",id)));
+                out.set("mentions",JsonCodec.tree(rows(c,"SELECT u.username FROM message_mentions mm JOIN users u ON u.id=mm.user_id WHERE mm.message_id=?",id)));
+                out.put("forwarded",scalar(c,"SELECT count(*) FROM message_forwards WHERE message_id=?",id)>0); return reply(out);
+            }
+            default -> throw new Rejected("BAD_TYPE");
+        }
+    }
+    private static final Pattern MENTION=Pattern.compile("(?<![A-Za-z0-9_@-])@([A-Za-z0-9_-]{1,24})(?![A-Za-z0-9_-])");
+    private Result send(Connection c,long me,String username,JsonNode n) throws SQLException {
+        fields(n,"chatId","clientMessageId","content","quotes","forwardId");
+        long chat=number(n,"chatId"); canSend(c,chat,me);
+        UUID uuid; try { uuid=UUID.fromString(text(n,"clientMessageId",36)); } catch(IllegalArgumentException ex) { throw new Rejected("BAD_PAYLOAD"); }
+        String content; Long forward=n.has("forwardId")?number(n,"forwardId"):null;
+        if(forward!=null) {
+            require(!n.has("content"),"BAD_PAYLOAD"); long source=visibleChat(c,me,forward); require(scalar(c,"SELECT count(*) FROM messages WHERE id=? AND kind='TEXT'",forward)==1,"FORBIDDEN");
+            content=string(c,"SELECT content FROM messages WHERE id=?",forward);
+        } else content=text(n,"content",4096);
+        require(content!=null && Frame.bytes(content).length<=4096,"BAD_PAYLOAD");
+        List<Long> quotes=new ArrayList<>();
+        if(n.has("quotes")) {
+            var q=n.get("quotes"); require(q.isArray() && q.size()<=5,"BAD_PAYLOAD");
+            for(var v:q) { require(v.isIntegralNumber() && v.canConvertToLong() && v.longValue()>0 && !quotes.contains(v.longValue()),"BAD_PAYLOAD");
+                require(visibleChat(c,me,v.longValue())==chat,"FORBIDDEN"); quotes.add(v.longValue()); }
+        }
+        String fingerprint;
+        try { fingerprint=HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(JsonCodec.encode(List.of(chat,content,quotes,forward==null?0L:forward)))); }
+        catch(java.security.GeneralSecurityException ex) { throw new IllegalStateException(ex); }
+        long old=scalar(c,"SELECT id FROM messages WHERE sender_id=? AND client_message_id=?",me,uuid);
+        if(old>0) {
+            require(scalar(c,"SELECT count(*) FROM messages WHERE id=? AND deleted_at IS NULL",old)==1,"MESSAGE_DELETED");
+            require(fingerprint.equals(string(c,"SELECT request_hash FROM messages WHERE id=?",old)),"CLIENT_ID_CONFLICT");
+            visibleChat(c,me,old);
+            return reply(accepted(c,old,uuid));
+        }
+        long id=scalar(c,"INSERT INTO messages(chat_id,sender_id,kind,content,client_message_id,request_hash) VALUES (?,?,'TEXT',?,?,?) RETURNING id",chat,me,content,uuid,fingerprint);
+        update(c,"UPDATE chat_settings SET archived=false WHERE chat_id=?",chat);
+        for(int i=0;i<quotes.size();i++) update(c,"INSERT INTO message_quotes(message_id,position,quoted_message_id,quoted_excerpt) SELECT ?,?,?,left(content,500) FROM messages WHERE id=?",id,(short)i,quotes.get(i),quotes.get(i));
+        if(forward!=null) update(c,"INSERT INTO message_forwards(message_id,original_message_id,original_sender_id,forwarded_by) SELECT ?,id,sender_id,? FROM messages WHERE id=?",id,me,forward);
+        var matcher=MENTION.matcher(content);
+        while(matcher.find()) update(c,"INSERT INTO message_mentions(message_id,user_id) SELECT ?,u.id FROM users u JOIN chat_members cm ON cm.user_id=u.id WHERE cm.chat_id=? AND u.username=? ON CONFLICT DO NOTHING",id,chat,matcher.group(1));
+        update(c,"INSERT INTO message_receipts(message_id,user_id) SELECT ?,user_id FROM chat_members WHERE chat_id=? AND user_id<>?",id,chat,me);
+        update(c,"INSERT INTO notifications(user_id,type,chat_id,message_id,actor_id) SELECT user_id,'MENTION',?,?,? FROM message_mentions WHERE message_id=? AND user_id<>?",chat,id,me,id,me);
+        return new Result(accepted(c,id,uuid),message(c,id),members(c,chat));
+    }
+    private static List<String> members(Connection c,long chat) throws SQLException {
+        List<String> recipients=new ArrayList<>();
+        try(var p=query(c,"SELECT u.username FROM chat_members cm JOIN users u ON u.id=cm.user_id WHERE cm.chat_id=?",chat);var rs=p.executeQuery()) {while(rs.next()) recipients.add(rs.getString(1));}
+        return List.copyOf(recipients);
+    }
+    private static Result groupNotice(Connection c,long chat,String text,List<String> extra) throws SQLException {
+        long id=scalar(c,"INSERT INTO messages(chat_id,kind,content) VALUES (?,'SYSTEM',?) RETURNING id",chat,text);
+        var recipients=members(c,chat); var eventRecipients=new LinkedHashSet<>(recipients); eventRecipients.addAll(extra);
+        return new Result(ok(),message(c,id),recipients,JsonCodec.object("CHAT_CHANGED"),List.copyOf(eventRecipients));
+    }
+    private static String receiptState(Connection c,long id) throws SQLException {
+        try(var q=query(c,"SELECT count(*),count(delivered_at),count(read_at) FROM message_receipts WHERE message_id=?",id);var rs=q.executeQuery()) {
+            rs.next(); long all=rs.getLong(1),delivered=rs.getLong(2),read=rs.getLong(3);
+            if(all==0)return "Accepted";
+            if(read==all)return "Read";
+            if(read>0)return "Partially read";
+            if(delivered==all)return "Delivered";
+            if(delivered>0)return "Partially delivered";
+            return "Awaiting delivery";
+        }
+    }
+    public static ChatMessage decorate(Connection c,ChatMessage message) throws SQLException {
+        long id=message.messageId();
+        if(scalar(c,"SELECT count(*) FROM messages WHERE id=? AND client_message_id IS NOT NULL",id)==0) return message;
+        var quotes=new ArrayList<String>();
+        try(var q=query(c,"SELECT quoted_excerpt FROM message_quotes WHERE message_id=? ORDER BY position",id);var rs=q.executeQuery()) {while(rs.next()) quotes.add(Objects.toString(rs.getString(1),""));}
+        var mentions=new ArrayList<String>();
+        try(var q=query(c,"SELECT u.username FROM message_mentions mm JOIN users u ON u.id=mm.user_id WHERE mm.message_id=? ORDER BY u.username",id);var rs=q.executeQuery()) {while(rs.next()) mentions.add(rs.getString(1));}
+        boolean forwarded=scalar(c,"SELECT count(*) FROM message_forwards WHERE message_id=?",id)>0;
+        return message.withExtras(new ChatMessage.Extras(List.copyOf(quotes),forwarded,List.copyOf(mentions),receiptState(c,id)));
+    }
+    private static ObjectNode accepted(Connection c,long id,UUID uuid) throws SQLException {
+        ObjectNode n=JsonCodec.object("MESSAGE_ACCEPTED").put("clientMessageId",uuid.toString()); n.set("message",JsonCodec.tree(message(c,id))); return n;
+    }
+    private static ChatMessage message(Connection c,long id) throws SQLException {
+        try(var p=query(c,"""
+            SELECT m.id,m.chat_id,c.type,u.username,case when c.private_low=m.sender_id then high.username else low.username end,
+                   m.content,m.created_at,m.kind FROM messages m JOIN chats c ON c.id=m.chat_id LEFT JOIN users u ON u.id=m.sender_id
+                   LEFT JOIN users low ON low.id=c.private_low LEFT JOIN users high ON high.id=c.private_high WHERE m.id=?""",id);var rs=p.executeQuery()) {
+            require(rs.next(),"NOT_FOUND"); return decorate(c,new ChatMessage(rs.getLong(1),rs.getLong(2),rs.getString(3),rs.getString(4),rs.getString(5),rs.getString(6),rs.getObject(7,OffsetDateTime.class).toInstant(),rs.getString(8)));
+        }
+    }
+}
