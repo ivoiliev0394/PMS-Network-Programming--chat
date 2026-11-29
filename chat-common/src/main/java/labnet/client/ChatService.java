@@ -80,12 +80,13 @@ public final class ChatService implements AutoCloseable {
     public static final int MAX_IN_FLIGHT = 4, OUTBOX = 32, MAX_TEXT = 4096, MAX_HISTORY = 100, MAX_EARLY_EVENTS = 1000;
     public static final long REPLY_TIMEOUT_MS = 10_000, QUIT_WAIT_MS = 3_000;
     private static final int QUEUED = 0, SENT = 1, ABANDONED = 2;
-    private static final String NOT_SENT = "Връзката е затворена, заявката не е изпратена";
+    private static final String NOT_SENT = "Connection closed; request was not sent";
 
     private final String host, name;
     private final int port;
     private final Callable<SSLContext> tls;
     private final Callable<byte[]> token;
+    private final boolean realAccount;
     private final Executor callbacks;
     private final Listener listener;
     private final ThreadPoolExecutor outbox;
@@ -135,6 +136,12 @@ public final class ChatService implements AutoCloseable {
      */
     public ChatService(String host, int port, String name, Callable<SSLContext> tls,
                        Callable<byte[]> token, Executor callbacks, Listener listener) {
+        this(host, port, name, tls, token, callbacks, listener, false);
+    }
+
+    public ChatService(String host, int port, String name, Callable<SSLContext> tls,
+                       Callable<byte[]> token, Executor callbacks, Listener listener, boolean realAccount) {
+        this.realAccount = realAccount;
         if (!Frame.validName(name)) throw new IllegalArgumentException("Invalid name");
         this.host = host;
         this.port = port;
@@ -159,31 +166,49 @@ public final class ChatService implements AutoCloseable {
     public long generalChatId() { return generalChatId; }
 
     /** TLS handshake, AUTH and LOGIN on the outbox thread. Never blocks the caller. */
-    public CompletableFuture<Void> connect() {
+    public boolean realAccount() { return realAccount; }
+    public CompletableFuture<Void> connect() { return connect(null, false); }
+    /** Ownership of password is transferred; it is cleared after use or rejection. */
+    public CompletableFuture<Void> connect(byte[] password, boolean register) {
         synchronized (this) {
-            if (closed) return deliver(CompletableFuture.failedFuture(new LocalReject("Услугата е затворена")));
-            if (state == State.CONNECTING || state == State.ONLINE)
-                return deliver(CompletableFuture.failedFuture(new LocalReject("Вече има връзка")));
+            if (closed || state == State.CONNECTING || state == State.ONLINE) {
+                if (password != null) Arrays.fill(password, (byte)0);
+                return deliver(CompletableFuture.failedFuture(new LocalReject("Already connected or service closed")));
+            }
             leaving = false;
             setState(State.CONNECTING, null);
         }
         var done = new CompletableFuture<Void>();
         try {
-            outbox.execute(() -> open(done));
+            outbox.execute(() -> { try { open(done, register, password); } finally { if (password != null) Arrays.fill(password, (byte)0); } });
         } catch (RejectedExecutionException full) {
-            synchronized (this) { setState(State.FAILED, new LocalReject("Твърде много чакащи заявки")); }
-            done.completeExceptionally(new LocalReject("Твърде много чакащи заявки"));
+            if (password != null) Arrays.fill(password, (byte)0);
+            synchronized (this) { setState(State.FAILED, new LocalReject("Too many pending requests")); }
+            done.completeExceptionally(new LocalReject("Too many pending requests"));
         }
         return deliver(done);
     }
 
-    private void open(CompletableFuture<Void> done) {
+    private void open(CompletableFuture<Void> done, boolean register, byte[] password) {
         ChatConnection opened = null;
         int version;
         try {
             var link = new Link();
-            opened = new ChatConnection(host, port, tls.call(), link::binary, link::json);
-            expect(opened.request(AUTH, new Named(name, token.call()).pack()), OK);
+            SSLContext context = tls.call();
+            if (realAccount && context == null) throw new IOException("TLS_REQUIRED");
+            opened = new ChatConnection(host, port, context, link::binary, link::json);
+            byte[] secret = password != null ? password : token.call();
+            try {
+                if (register) {
+                    if (!realAccount) throw new IllegalStateException("Registration requires real account mode");
+                    byte[] packed = new Named(name, secret).pack();
+                    try { expect(opened.request(REGISTER, packed), OK); }
+                    finally { Arrays.fill(packed, (byte)0); }
+                }
+                byte[] packed = new Named(name, secret).pack();
+                try { expect(opened.request(realAccount ? PASSWORD_AUTH : AUTH, packed), OK); }
+                finally { Arrays.fill(packed, (byte)0); }
+            } finally { if (realAccount) Arrays.fill(secret, (byte)0); }
             expect(opened.request(LOGIN, bytes(name)), OK);
             version = hello(opened);
             link.decide(version);
@@ -200,7 +225,7 @@ public final class ChatService implements AutoCloseable {
             if (leaving || closed) {
                 opened.close();
                 setState(State.DISCONNECTED, null);
-                done.completeExceptionally(new LocalReject("Свързването беше прекратено"));
+                done.completeExceptionally(new LocalReject("Connection attempt cancelled"));
                 return;
             }
             connection = opened;
@@ -216,7 +241,7 @@ public final class ChatService implements AutoCloseable {
     private int hello(ChatConnection target) throws Exception {
         ObjectNode request = JsonCodec.object("HELLO").put("protocol", 2);
         Frame reply = target.request(JSON, JsonCodec.encode(request));
-        if (reply.type() == ERROR) return 1;
+        if (reply.type() == ERROR && !realAccount) return 1;
         expect(reply, DATA);
         JsonNode ok = JsonCodec.parse(reply.body());
         if (!"HELLO_OK".equals(ok.get("type").asText()) || ok.path("protocol").asInt() != 2)
@@ -230,7 +255,7 @@ public final class ChatService implements AutoCloseable {
      * ({@code null} = the newest), oldest first, only from this user's chats.
      */
     public CompletableFuture<HistoryPage> history(Long beforeMessageId, int limit) {
-        if (protocol != 2) return deliver(CompletableFuture.failedFuture(new LocalReject("Сървърът не поддържа история")));
+        if (protocol != 2) return deliver(CompletableFuture.failedFuture(new LocalReject("Server does not support history")));
         if (limit < 1 || limit > MAX_HISTORY) throw new IllegalArgumentException("limit 1.." + MAX_HISTORY);
         ObjectNode request = JsonCodec.object("HISTORY").put("limit", limit);
         if (beforeMessageId != null) request.put("beforeMessageId", beforeMessageId);
@@ -262,7 +287,7 @@ public final class ChatService implements AutoCloseable {
     /** SEND to one logged-in user; completes when the server has written it to the recipient. */
     public CompletableFuture<Void> sendPrivate(String recipient, String text) {
         try {
-            if (recipient == null || !Frame.validName(recipient)) throw new LocalReject("Невалидно име на получател");
+            if (recipient == null || !Frame.validName(recipient)) throw new LocalReject("Invalid recipient username");
             byte[] body = new Named(recipient, messageBytes(text)).pack();
             return deliver(send(SEND, body, OK).thenApply(frame -> (Void) null));
         } catch (LocalReject invalid) {
@@ -329,7 +354,7 @@ public final class ChatService implements AutoCloseable {
         ChatConnection target;
         synchronized (this) {
             if (state != State.ONLINE || connection == null || leaving)
-                return CompletableFuture.failedFuture(new LocalReject("Няма връзка със сървъра"));
+                return CompletableFuture.failedFuture(new LocalReject("Not connected to server"));
             target = connection;
         }
         var result = new CompletableFuture<Frame>();
@@ -339,17 +364,17 @@ public final class ChatService implements AutoCloseable {
         try {
             timeout = timers.schedule(() -> {
                 if (stage.compareAndSet(QUEUED, ABANDONED))
-                    result.completeExceptionally(new LocalReject("Не беше изпратено навреме"));
+                    result.completeExceptionally(new LocalReject("Request was not sent in time"));
                 else result.completeExceptionally(new UnknownOutcome());
             }, REPLY_TIMEOUT_MS, TimeUnit.MILLISECONDS);
         } catch (RejectedExecutionException closedService) {
-            return CompletableFuture.failedFuture(new LocalReject("Услугата е затворена"));
+            return CompletableFuture.failedFuture(new LocalReject("Service is closed"));
         }
         try {
             outbox.execute(() -> write(target, type, body, expected, stage, result));
         } catch (RejectedExecutionException full) {
             timeout.cancel(false);
-            return CompletableFuture.failedFuture(new LocalReject("Твърде много чакащи съобщения"));
+            return CompletableFuture.failedFuture(new LocalReject("Too many pending messages"));
         }
         result.whenComplete((frame, error) -> timeout.cancel(false));
         return result;
@@ -362,7 +387,7 @@ public final class ChatService implements AutoCloseable {
             inFlight.acquire();
         } catch (InterruptedException stop) {
             Thread.currentThread().interrupt();
-            if (stage.compareAndSet(QUEUED, ABANDONED)) result.completeExceptionally(new LocalReject("Изпращането е спряно"));
+            if (stage.compareAndSet(QUEUED, ABANDONED)) result.completeExceptionally(new LocalReject("Sending cancelled"));
             return;
         }
         if (!isCurrent(target)) {
@@ -447,9 +472,9 @@ public final class ChatService implements AutoCloseable {
     }
 
     private static byte[] messageBytes(String text) throws LocalReject {
-        if (text == null || text.isBlank()) throw new LocalReject("Празно съобщение");
+        if (text == null || text.isBlank()) throw new LocalReject("Empty message");
         byte[] bytes = Frame.bytes(text);
-        if (bytes.length > MAX_TEXT) throw new LocalReject("Съобщението е над 4096 байта");
+        if (bytes.length > MAX_TEXT) throw new LocalReject("Message exceeds 4096 bytes");
         return bytes;
     }
 

@@ -18,13 +18,13 @@ import java.util.function.Function;
  * UI state of one account. Every method runs on the JavaFX Application Thread: ChatService
  * delivers its callbacks and futures there, so nothing in this class blocks or needs locks.
  *
- * <p>Conversations (Step 4): "Всички" is the general group, every other key is a private chat with
+ * <p>Conversations (Step 4): "Everyone (general)" is the general group, every other key is a private chat with
  * that user. With protocol v2 the history is loaded after connecting, page by page, and merged with the
  * live MESSAGE events by message id, so nothing is shown twice. With a protocol-1 server everything goes
- * to "Всички", as in Step 3.
+ * to "Everyone (general)", as in Step 3.
  */
 public final class AccountContext implements ChatService.Listener {
-    public static final String EVERYONE = "Всички";
+    public static final String EVERYONE = "Everyone (general)";
     /**
      * A HISTORY page holds the newest messages of all the user's chats together, so with one page a busy
      * group pushed older private chats out of a new window. Older pages are loaded too, up to HISTORY_LIMIT
@@ -35,7 +35,7 @@ public final class AccountContext implements ChatService.Listener {
     private final String name;
     private final ChatService service;
     private final ObjectProperty<State> state = new SimpleObjectProperty<>(State.DISCONNECTED);
-    private final StringProperty status = new SimpleStringProperty("Натиснете „Свържи“");
+    private final StringProperty status = new SimpleStringProperty("Sign in to continue");
     private final IntegerProperty unread = new SimpleIntegerProperty();
     private final IntegerProperty pending = new SimpleIntegerProperty();
     private final Map<String, ObservableList<ChatLine>> conversations = new HashMap<>();
@@ -52,8 +52,10 @@ public final class AccountContext implements ChatService.Listener {
         this.service = serviceFactory.apply(this);
     }
 
-    public void connect() {
-        service.connect().thenRun(() -> {
+    public boolean realAccount() { return service.realAccount(); }
+    public void connect() { connect(null, false); }
+    public void connect(byte[] password, boolean register) {
+        service.connect(password, register).thenRun(() -> {
             refreshUsers();
             loadHistory();
         }).exceptionally(failure -> null);   // stateChanged shows the cause
@@ -73,7 +75,7 @@ public final class AccountContext implements ChatService.Listener {
     /** Protocol v2: the stored messages of all this user's chats, newest page first. */
     private void loadHistory() {
         if (service.protocol() != 2) {
-            add(EVERYONE, ChatLine.system("Сървърът не поддържа история (протокол 1)"));
+            add(EVERYONE, ChatLine.system("Server does not support history (protocol 1)"));
             return;
         }
         loadHistory(null, 0, ++historyRun);
@@ -85,7 +87,7 @@ public final class AccountContext implements ChatService.Listener {
             boolean wanted = run == historyRun && state.get() == State.ONLINE;
             if (error != null) {
                 // After a disconnect the failed page is expected; the state line already says what happened.
-                if (wanted) add(current, ChatLine.error("Историята не се зареди: " + UiText.describe(error)));
+                if (wanted) add(current, ChatLine.error("Could not load history: " + UiText.describe(error)));
                 return;
             }
             for (ChatMessage message : page.messages()) store(message, false);
@@ -131,19 +133,19 @@ public final class AccountContext implements ChatService.Listener {
         state.set(next);
         status.set(UiText.state(next, cause));
         if (next == State.FAILED) add(current, ChatLine.error(UiText.state(next, cause)));
-        if (next == State.ONLINE) add(current, ChatLine.system("Свързан като " + name));
+        if (next == State.ONLINE) add(current, ChatLine.system("Signed in as " + name));
         if (next != State.ONLINE) {
             online.clear();
             rebuildRecipients();
         }
     }
 
-    /** Protocol 1: a binary event; it cannot tell private from public, so it goes to "Всички". */
+    /** Protocol 1: a binary event; it cannot tell private from public, so it goes to "Everyone (general)". */
     @Override
     public void message(ChatConnection.Message message) {
         String author = message.author();
         if (author.equals(name)) add(EVERYONE, ChatLine.own(author, message.text()));
-        else if (author.equals("server")) add(EVERYONE, ChatLine.system("[сървър] " + message.text()));
+        else if (author.equals("server")) add(EVERYONE, ChatLine.system("[server] " + message.text()));
         else add(EVERYONE, ChatLine.incoming(author, message.text()));
         if (!author.equals(name)) countUnread(EVERYONE);
     }
@@ -170,7 +172,7 @@ public final class AccountContext implements ChatService.Listener {
     /**
      * Stored lines are ordered by message id. A live message normally goes to the end, never above a
      * notice that came before it. A history message goes above newer messages and above trailing notices
-     * such as "Свързан като …", because it is older than the connection.
+     * such as "Signed in as …", because it is older than the connection.
      */
     private static void insert(ObservableList<ChatLine> lines, ChatLine line, boolean live) {
         int at = lines.size();
@@ -208,7 +210,7 @@ public final class AccountContext implements ChatService.Listener {
         return text.length() <= 40 ? text : text.substring(0, 40) + "…";
     }
 
-    /** The lines of one conversation ("Всички" or a username), created on first use. */
+    /** The lines of one conversation ("Everyone (general)" or a username), created on first use. */
     public ObservableList<ChatLine> conversation(String key) {
         return conversations.computeIfAbsent(key == null ? EVERYONE : key, k -> FXCollections.observableArrayList());
     }

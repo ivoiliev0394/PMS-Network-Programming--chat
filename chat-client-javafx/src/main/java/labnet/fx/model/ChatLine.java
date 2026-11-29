@@ -20,7 +20,7 @@ public record ChatLine(long messageId, LocalDateTime time, Kind kind, String tex
     public static ChatLine incoming(String author, String text) { return now(Kind.INCOMING, author + ": " + text); }
     public static ChatLine own(String author, String text) { return now(Kind.OWN, author + ": " + text); }
     public static ChatLine privateOut(String author, String recipient, String text) {
-        return now(Kind.PRIVATE_OUT, author + " → " + recipient + " (лично): " + text);
+        return now(Kind.PRIVATE_OUT, author + " → " + recipient + " (private): " + text);
     }
     public static ChatLine system(String text) { return now(Kind.SYSTEM, text); }
     public static ChatLine error(String text) { return now(Kind.ERROR, text); }
@@ -29,7 +29,7 @@ public record ChatLine(long messageId, LocalDateTime time, Kind kind, String tex
     public static ChatLine stored(ChatMessage message, String me) {
         Kind kind;
         String text;
-        if (message.sender() == null) { kind = Kind.SYSTEM; text = "[сървър] " + message.content(); }
+        if (message.sender() == null) { kind = Kind.SYSTEM; text = "[server] " + message.content(); }
         else if (message.sender().equals(me)) { kind = Kind.OWN; text = me + ": " + message.content(); }
         else { kind = Kind.INCOMING; text = message.sender() + ": " + message.content(); }
         return new ChatLine(message.messageId(), LocalDateTime.ofInstant(message.sentAt(), ZoneId.systemDefault()), kind, text);

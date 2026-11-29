@@ -40,6 +40,7 @@ public final class MainController {
 
     private final AccountManager accounts;
     private final InvalidationListener controlsChanged = observable -> updateControls();
+    private final InvalidationListener stateChanged = observable -> { showConversation(); updateControls(); };
     private final ListChangeListener<String> recipientsChanged = change -> keepRecipient();
     private final ListChangeListener<ChatLine> linesChanged = change -> scrollToEnd();
     private final MapChangeListener<String, Integer> unreadChanged = change -> updateUnread();
@@ -52,18 +53,23 @@ public final class MainController {
 
     @FXML
     private void initialize() {
-        endpointLabel.setText("Сървър: " + accounts.endpoint());
-        accountList.setItems(FXCollections.observableArrayList(accounts.accounts()));
+        endpointLabel.setText("Server: " + accounts.endpoint());
+        accountList.setItems(accounts.accounts());
         accountList.setCellFactory(list -> new AccountCell());
         messagesList.setCellFactory(list -> {
             var cell = new MessageCell();
-            cell.prefWidthProperty().bind(list.widthProperty().subtract(36));
+            cell.prefWidthProperty().bind(
+                    list.widthProperty().subtract(60)
+            );
+            cell.maxWidthProperty().bind(
+                    cell.prefWidthProperty()
+            );
             return cell;
         });
-        messagesList.setPlaceholder(new Label("Още няма съобщения"));
+        messagesList.setPlaceholder(new Label("No messages yet"));
         messageInput.textProperty().addListener(controlsChanged);
         accountList.getSelectionModel().selectedItemProperty().addListener((observable, previous, selected) -> show(selected));
-        // "До:" also picks the conversation on screen: "Всички" or the private chat with that user.
+        // "To:" also picks the conversation on screen: "Everyone (general)" or the private chat with that user.
         recipientChoice.valueProperty().addListener((observable, previous, selected) -> {
             if (active != null && selected != null) {
                 active.select(selected);
@@ -71,13 +77,15 @@ public final class MainController {
             }
         });
         accountList.getSelectionModel().selectFirst();
+        if (active == null) show(null);
+        updateControls();
     }
 
     /** Switching accounts only swaps what is shown; the other connections keep running. */
     private void show(AccountContext next) {
         if (active != null) {
             active.setVisible(false);
-            active.stateProperty().removeListener(controlsChanged);
+            active.stateProperty().removeListener(stateChanged);
             active.pendingProperty().removeListener(controlsChanged);
             active.recipients().removeListener(recipientsChanged);
             active.unreadByConversation().removeListener(unreadChanged);
@@ -89,12 +97,15 @@ public final class MainController {
             activeAccountLabel.setText(next.name());
             statusLabel.textProperty().bind(next.statusProperty());
             recipientChoice.setItems(next.recipients());
-            next.stateProperty().addListener(controlsChanged);
+            next.stateProperty().addListener(stateChanged);
             next.pendingProperty().addListener(controlsChanged);
             next.recipients().addListener(recipientsChanged);
             next.unreadByConversation().addListener(unreadChanged);
             keepRecipient();
             showConversation();
+        } else {
+            activeAccountLabel.setText("Welcome"); statusLabel.setText("Log in or create an account to start chatting.");
+            recipientChoice.setItems(FXCollections.observableArrayList()); showConversation();
         }
         updateControls();
         updateUnread();
@@ -103,8 +114,8 @@ public final class MainController {
     /** Shows the conversation the active account has selected and follows its new lines. */
     private void showConversation() {
         if (shown != null) shown.removeListener(linesChanged);
-        shown = active == null ? null : active.conversation(active.current());
-        messagesList.setItems(shown);
+        shown = active == null || !active.online() ? null : active.conversation(active.current());
+        messagesList.setItems(shown == null ? FXCollections.observableArrayList() : shown);
         if (shown != null) {
             shown.addListener(linesChanged);
             scrollToEnd();
@@ -112,13 +123,13 @@ public final class MainController {
         updateUnread();
     }
 
-    /** Private chats with unread messages, for example "Нови: iva (2)". */
+    /** Private chats with unread messages, for example "Unread: iva (2)". */
     private void updateUnread() {
         if (active == null || active.unreadByConversation().isEmpty()) {
             unreadLabel.setText("");
             return;
         }
-        unreadLabel.setText("Нови: " + active.unreadByConversation().entrySet().stream()
+        unreadLabel.setText("Unread: " + active.unreadByConversation().entrySet().stream()
                 .sorted(java.util.Map.Entry.comparingByKey())
                 .map(entry -> entry.getKey() + " (" + entry.getValue() + ")")
                 .collect(Collectors.joining(", ")));
@@ -126,7 +137,111 @@ public final class MainController {
 
     @FXML
     private void connect() {
-        if (active != null) active.connect();
+        if (active == null) return;
+        if (active.realAccount()) {
+            AuthDialog.login(accountList.getScene().getWindow(), active.name(), true)
+                    .ifPresent(credentials -> submitCredentials(credentials, false));
+        } else active.connect();
+    }
+
+    @FXML private void addAccount() { accountDialog(false); }
+    @FXML private void registerAccount() { accountDialog(true); }
+    @FXML private void removeAccount() {
+        if (active == null) return;
+        if (active.stateProperty().get() == State.CONNECTING || active.online()) {
+            showAccountError("Log out before forgetting this account.");
+            return;
+        }
+        accounts.remove(active);
+        if (accounts.accounts().isEmpty()) show(null);
+        else accountList.getSelectionModel().selectFirst();
+    }
+
+    private void accountDialog(boolean register) {
+        if (!accounts.real()) {
+            if (register) { showAccountError("Registration requires the PostgreSQL server."); return; }
+            var dialog = new TextInputDialog();
+            dialog.initOwner(accountList.getScene().getWindow());
+            dialog.setTitle("Demo login"); dialog.setHeaderText("Username");
+            dialog.showAndWait().ifPresent(name -> {
+                try {
+                    var account = accounts.add(name.strip());
+                    accountList.getSelectionModel().select(account);
+                    if (!account.online()) account.connect();
+                } catch (IllegalArgumentException invalid) { showAccountError(invalid.getMessage()); }
+            });
+            return;
+        }
+        var owner = accountList.getScene().getWindow();
+        var result = register ? AuthDialog.register(owner) : AuthDialog.login(owner, "", false);
+        result.ifPresent(credentials -> submitCredentials(credentials, register));
+    }
+
+    private void submitCredentials(AuthDialog.Credentials credentials, boolean register) {
+        boolean handedOff = false;
+        try {
+            // AccountManager enforces the one-account limit in Step 5; Step 6 removes that limit.
+            var account = accounts.add(credentials.username());
+            accountList.getSelectionModel().select(account);
+            if (account.online() || account.stateProperty().get() == State.CONNECTING) {
+                showAccountError("This account is already online or connecting.");
+                return;
+            }
+            account.connect(credentials.password(), register);
+            handedOff = true;
+        } catch (IllegalArgumentException invalid) { showAccountError(invalid.getMessage()); }
+        finally { if (!handedOff) java.util.Arrays.fill(credentials.password(), (byte) 0); }
+    }
+
+    private void showAccountError(String message) {
+        var alert = new Alert(Alert.AlertType.NONE);
+
+        alert.initOwner(accountList.getScene().getWindow());
+        alert.setTitle("PMS Chat");
+        alert.setHeaderText(null);
+        alert.setGraphic(null);
+        alert.setResizable(true);
+
+        var pane = alert.getDialogPane();
+
+        pane.getStyleClass().add("auth-dialog");
+        pane.getStylesheets().add(
+                MainController.class
+                        .getResource("style.css")
+                        .toExternalForm()
+        );
+
+        pane.setPrefWidth(460);
+
+        var title = new Label("Unable to continue");
+        title.getStyleClass().add("auth-title");
+
+        var description = new Label(message);
+        description.setWrapText(true);
+        description.getStyleClass().add("auth-subtitle");
+
+        var content = new javafx.scene.layout.VBox(
+                12, title, description
+        );
+
+        content.setPadding(
+                new javafx.geometry.Insets(20)
+        );
+
+        pane.setContent(content);
+
+        var close = new ButtonType(
+                "Close",
+                ButtonBar.ButtonData.CANCEL_CLOSE
+        );
+
+        pane.getButtonTypes().setAll(close);
+
+        pane.lookupButton(close)
+                .getStyleClass()
+                .add("primary-button");
+
+        alert.showAndWait();
     }
 
     @FXML
@@ -155,12 +270,12 @@ public final class MainController {
         connectButton.setDisable(active == null || online || state == State.CONNECTING);
         disconnectButton.setDisable(active == null || !(online || state == State.CONNECTING));
         refreshButton.setDisable(!online);
-        recipientChoice.setDisable(active == null);   // conversations stay readable offline
+        recipientChoice.setDisable(!online);
         messageInput.setDisable(!online);
         String text = messageInput.getText();
         sendButton.setDisable(!online || text == null || text.isBlank());
         int pending = active == null ? 0 : active.pendingProperty().get();
-        pendingLabel.setText(pending > 0 ? "Изпраща се… (" + pending + ")" : "");
+        pendingLabel.setText(pending > 0 ? "Sending… (" + pending + ")" : "");
         connectionStateLabel.setText(UiText.state(state));
         connectionStateLabel.getStyleClass().setAll("label", "state-badge", styleOf(state));
     }

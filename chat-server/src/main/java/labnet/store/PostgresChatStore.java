@@ -47,6 +47,15 @@ public final class PostgresChatStore implements ChatStore {
         }
     }
 
+    private final AccountRepository accounts = new AccountRepository();
+
+    public boolean registerAccount(String username, String hash) throws SQLException {
+        return database.inTransaction(c -> accounts.register(c, username, hash));
+    }
+    public String passwordHash(String username) throws SQLException {
+        return database.inTransaction(c -> accounts.hash(c, username));
+    }
+
     @Override public long generalChatId() { return general; }
 
     @Override public String describe() { return label; }

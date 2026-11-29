@@ -13,12 +13,17 @@
 <BorderPane xmlns="http://javafx.com/javafx/21" xmlns:fx="http://javafx.com/fxml/1"
             fx:controller="labnet.fx.MainController" styleClass="app-root">
     <left>
-        <VBox spacing="18" prefWidth="235" styleClass="sidebar">
+        <VBox spacing="14" prefWidth="260" minWidth="250" styleClass="sidebar">
             <Label text="PMS CHAT" styleClass="brand-title"/>
-            <Label text="Акаунти" styleClass="sidebar-heading"/>
+            <Label text="Accounts" styleClass="sidebar-heading"/>
+            <VBox spacing="8" fillWidth="true">
+                <Button text="Login" onAction="#addAccount" maxWidth="Infinity" styleClass="primary-button"/>
+                <Button text="Register" onAction="#registerAccount" maxWidth="Infinity" styleClass="secondary-button"/>
+                <Button text="Forget account" onAction="#removeAccount" maxWidth="Infinity" styleClass="secondary-button"/>
+            </VBox>
             <ListView fx:id="accountList" VBox.vgrow="ALWAYS" styleClass="account-list"/>
-            <Label fx:id="endpointLabel" text="Сървър:" styleClass="sidebar-footnote"/>
-            <Label text="Стъпка 4 — история в базата" styleClass="sidebar-footnote"/>
+            <Label fx:id="endpointLabel" text="Server:" wrapText="true" styleClass="sidebar-footnote"/>
+            <Label text="Accounts and history stored on server" wrapText="true" styleClass="sidebar-footnote"/>
         </VBox>
     </left>
     <center>
@@ -26,11 +31,11 @@
             <top>
                 <VBox spacing="7" styleClass="conversation-header">
                     <HBox spacing="12" alignment="CENTER_LEFT">
-                        <Label fx:id="activeAccountLabel" text="—" styleClass="chat-title"/>
-                        <Label fx:id="connectionStateLabel" text="Не е свързан" styleClass="state-badge"/>
+                        <Label fx:id="activeAccountLabel" text="Welcome" styleClass="chat-title"/>
+                        <Label fx:id="connectionStateLabel" text="Disconnected" styleClass="state-badge"/>
                         <Region HBox.hgrow="ALWAYS"/>
-                        <Button fx:id="connectButton" text="Свържи" onAction="#connect" styleClass="primary-button"/>
-                        <Button fx:id="disconnectButton" text="Изключи" onAction="#disconnect" styleClass="secondary-button"/>
+                        <Button fx:id="connectButton" text="Reconnect" onAction="#connect" styleClass="primary-button"/>
+                        <Button fx:id="disconnectButton" text="Logout" onAction="#disconnect" styleClass="secondary-button"/>
                     </HBox>
                     <Label fx:id="statusLabel" styleClass="muted-label" wrapText="true"/>
                 </VBox>
@@ -41,17 +46,17 @@
             <bottom>
                 <VBox spacing="10" styleClass="composer">
                     <HBox spacing="10" alignment="CENTER_LEFT">
-                        <Label text="До:" styleClass="field-label"/>
+                        <Label text="To:" styleClass="field-label"/>
                         <ComboBox fx:id="recipientChoice" prefWidth="180"/>
-                        <Button fx:id="refreshButton" text="Обнови" onAction="#refreshUsers" styleClass="secondary-button"/>
+                        <Button fx:id="refreshButton" text="Refresh" onAction="#refreshUsers" styleClass="secondary-button"/>
                         <Label fx:id="unreadLabel" styleClass="warning-label"/>
                         <Region HBox.hgrow="ALWAYS"/>
                         <Label fx:id="pendingLabel" styleClass="warning-label"/>
                     </HBox>
                     <HBox spacing="10" alignment="CENTER_LEFT">
                         <TextField fx:id="messageInput" HBox.hgrow="ALWAYS"
-                                   promptText="Напишете съобщение…" onAction="#send"/>
-                        <Button fx:id="sendButton" text="Изпрати" onAction="#send" styleClass="primary-button"/>
+                                   promptText="Type a message…" onAction="#send"/>
+                        <Button fx:id="sendButton" text="Send" onAction="#send" styleClass="primary-button"/>
                     </HBox>
                 </VBox>
             </bottom>

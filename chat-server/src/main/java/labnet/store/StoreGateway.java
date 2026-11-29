@@ -61,7 +61,7 @@ public final class StoreGateway implements AutoCloseable {
             } catch (Throwable failure) {
                 if (failure instanceof InterruptedException) Thread.currentThread().interrupt();
                 failed.increment();
-                System.err.println("store: " + failure);
+                System.err.println("store: " + failure.getClass().getSimpleName() + (failure instanceof java.sql.SQLException sql ? " SQLSTATE=" + sql.getSQLState() : ""));
                 result.completeExceptionally(new StoreException("FAILED", failure));
             }
         }

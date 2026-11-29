@@ -48,11 +48,18 @@ public final class Room implements AutoCloseable {
     private final ThreadPoolExecutor workers = new ThreadPoolExecutor(4, 4, 0, TimeUnit.SECONDS, new ArrayBlockingQueue<>(64));
     private final StoreGateway store;
     private volatile boolean stopping;
+    private final boolean realAccounts;
+    private final labnet.store.PostgresChatStore accountStore;
 
     public Room(Map<String, byte[]> tokens) {
         this(tokens, new StoreGateway(new MemoryChatStore()));
     }
     public Room(Map<String, byte[]> tokens, StoreGateway store) {
+        this(tokens, store, null);
+    }
+    public Room(Map<String, byte[]> tokens, StoreGateway store, labnet.store.PostgresChatStore accountStore) {
+        this.accountStore = accountStore;
+        this.realAccounts = accountStore != null;
         this.tokens = new ConcurrentHashMap<>(tokens);
         this.store = store;
         JsonCodec.encode(JsonCodec.object("READY"));   // load Jackson now, not inside the first message (~0.3 s)
@@ -155,7 +162,11 @@ public final class Room implements AutoCloseable {
             }
             if (type == PING && body.length == 0) return peer.send(new Frame(OK, id, EMPTY));
             if (type == QUIT || type == PING) return error(peer, id, "BAD_PAYLOAD");
-            if (type == AUTH) return authenticate(peer, id, body);
+            if (type == REGISTER || type == PASSWORD_AUTH) {
+                if (!realAccounts) return error(peer, id, "BAD_TYPE");
+                return passwordOperation(peer, id, body, type == REGISTER);
+            }
+            if (type == AUTH) return realAccounts ? error(peer, id, "PASSWORD_REQUIRED") : authenticate(peer, id, body);
             if (peer.principal == null) return error(peer, id, "AUTH_REQUIRED");
             if (type == ECHO) return peer.send(new Frame(DATA, id, body));
             if (type == LOGIN) {
@@ -273,13 +284,57 @@ public final class Room implements AutoCloseable {
             if (++peer.authFailures >= 3) result.thenRun(peer::close);
             return result;
         }
+        return openAuthenticated(peer, id, credential.name(), false);
+    }
+
+    private CompletableFuture<Boolean> passwordOperation(Peer peer, long id, byte[] body, boolean register) throws IOException {
+        Named credential = Named.unpack(body);
+        String user = credential.name();
+        char[] password = text(credential.value()).toCharArray();
+        Arrays.fill(credential.value(), (byte)0);
+        Arrays.fill(body, (byte)0);
+        if ("server".equals(user) || !labnet.security.PasswordHasher.valid(password)) {
+            Arrays.fill(password, '\0');
+            return error(peer, id, "PASSWORD_POLICY");
+        }
+        synchronized (this) {
+            if (peer.retired || peer.principal != null || peer.authenticating) {
+                Arrays.fill(password, '\0');
+                return error(peer, id, "AUTH_STATE");
+            }
+            if (++peer.authFailures > 3) {
+                Arrays.fill(password, '\0');
+                return error(peer, id, "AUTH_LIMIT").whenComplete((ok, ex) -> peer.close());
+            }
+            peer.authenticating = true;
+        }
+        // Expensive hashing is on bounded store readers, not the selector or serialized writer.
+        return store.read(s -> register ? labnet.security.PasswordHasher.hash(password)
+                : (labnet.security.PasswordHasher.verify(password, accountStore.passwordHash(user)) ? "OK" : "NO"))
+            .whenComplete((v, ex) -> Arrays.fill(password, '\0'))
+            .thenCompose(result -> {
+                if (register) return store.write(s -> accountStore.registerAccount(user, result) ? "REGISTERED" : "NAME_IN_USE");
+                return CompletableFuture.completedFuture(result);
+            }).handle((result, failure) -> {
+                synchronized (this) {
+                    if (peer.retired) { peer.authenticating = false; return CompletableFuture.completedFuture(false); }
+                    if (failure != null || register || !"OK".equals(result)) peer.authenticating = false;
+                }
+                if (failure != null) return error(peer, id, codeOf(failure));
+                if (register) return "REGISTERED".equals(result) ? peer.send(new Frame(OK, id, EMPTY)) : error(peer, id, result);
+                if (!"OK".equals(result)) return error(peer, id, "AUTH_FAILED");
+                return openAuthenticated(peer, id, user, true);
+            }).thenCompose(Function.identity());
+    }
+
+    private CompletableFuture<Boolean> openAuthenticated(Peer peer, long id, String user, boolean reservedAuth) {
         UUID session = UUID.randomUUID();
-        String user = credential.name(), remote = peer.remote, transport = peer.model;
+        String remote = peer.remote, transport = peer.model;
         synchronized (this) {
             if (peer.retired) return error(peer, id, "SESSION_CLOSED");
             if (peer.principal != null) return error(peer, id, "ALREADY_AUTHENTICATED");
-            if (peer.authenticating) return error(peer, id, "AUTH_PENDING");
-            if (!store.reserveSession()) return error(peer, id, "BUSY");
+            if (peer.authenticating && !reservedAuth) return error(peer, id, "AUTH_PENDING");
+            if (!store.reserveSession()) { peer.authenticating = false; return error(peer, id, "BUSY"); }
             peer.authenticating = true;
         }
         // Do not authenticate until the session transaction commits. No JDBC on the selector.

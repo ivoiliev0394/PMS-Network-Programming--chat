@@ -221,3 +221,15 @@
 .messages-list .list-cell.msg-error {
     -fx-text-fill: #b3362e;
 }
+
+/* Authentication forms and readable sidebar actions. */
+.sidebar .button { -fx-padding: 10 14; -fx-font-size: 13px; }
+.sidebar .sidebar-heading { -fx-font-size: 14px; }
+.auth-dialog { -fx-font-family: "Segoe UI", "Arial", sans-serif; -fx-font-size: 14px; -fx-background-color: #f6faf7; }
+.auth-dialog .auth-title { -fx-font-size: 25px; -fx-font-weight: bold; -fx-text-fill: #183b30; }
+.auth-dialog .auth-subtitle { -fx-text-fill: #536f5f; -fx-padding: 0 0 8 0; }
+.auth-dialog .auth-field-label { -fx-font-weight: bold; -fx-text-fill: #284a38; }
+.auth-dialog .auth-hint { -fx-font-size: 12px; -fx-text-fill: #536f5f; }
+.auth-dialog .auth-error { -fx-text-fill: #a52c28; -fx-font-weight: bold; }
+.auth-dialog .password-field, .auth-dialog .text-field { -fx-pref-height: 42px; -fx-padding: 10; }
+.auth-dialog .button-bar { -fx-padding: 8 20 18 20; }

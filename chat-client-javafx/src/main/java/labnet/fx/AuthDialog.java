@@ -1,0 +1,103 @@
+package labnet.fx;
+
+import javafx.application.Platform;
+import javafx.event.ActionEvent;
+import javafx.geometry.Insets;
+import javafx.scene.control.*;
+import javafx.scene.layout.VBox;
+import javafx.stage.Modality;
+import javafx.stage.Window;
+import labnet.Frame;
+
+import java.util.Optional;
+
+/** One complete credential form per action. Passwords are never saved to preferences. */
+final class AuthDialog {
+    record Credentials(String username, byte[] password) {}
+
+    private AuthDialog() {}
+
+    static Optional<Credentials> login(Window owner, String username, boolean fixedName) {
+        return show(owner, false, username, fixedName);
+    }
+
+    static Optional<Credentials> register(Window owner) {
+        return show(owner, true, "", false);
+    }
+
+    private static Optional<Credentials> show(Window owner, boolean register, String initial, boolean fixedName) {
+        Dialog<Credentials> dialog = new Dialog<>();
+        dialog.initOwner(owner);
+        dialog.initModality(Modality.WINDOW_MODAL);
+        dialog.setTitle(register ? "Create account | PMS Chat" : "Login | PMS Chat");
+        var pane = dialog.getDialogPane();
+        pane.getStyleClass().add("auth-dialog");
+        pane.getStylesheets().add(AuthDialog.class.getResource("style.css").toExternalForm());
+        pane.setPrefWidth(480);
+        dialog.setResizable(true);
+
+        var title = new Label(register ? "Create your account" : "Welcome back");
+        title.getStyleClass().add("auth-title");
+        var subtitle = new Label(register ? "Register to start chatting securely." : "Sign in to access your messages and history.");
+        subtitle.getStyleClass().add("auth-subtitle"); subtitle.setWrapText(true);
+        var username = new TextField(initial);
+        username.setPromptText("Enter username"); username.setEditable(!fixedName);
+        var password = new PasswordField(); password.setPromptText("Enter password");
+        var confirm = new PasswordField(); confirm.setPromptText("Repeat password");
+        var error = new Label(); error.getStyleClass().add("auth-error"); error.setWrapText(true);
+        error.setMinHeight(44);
+        error.setPrefHeight(44);
+        error.setMaxWidth(Double.MAX_VALUE);
+        error.setVisible(false);
+        error.setManaged(true);
+        var fields = new VBox(12, title, subtitle, field("Username", username));
+        if (register) {
+            var hint = new Label("1–24 English letters, digits, underscores or hyphens.");
+            hint.getStyleClass().add("auth-hint"); hint.setWrapText(true); fields.getChildren().add(hint);
+        }
+        fields.getChildren().add(field("Password", password));
+        if (register) {
+            var hint = new Label("Use 12–128 characters."); hint.getStyleClass().add("auth-hint");
+            fields.getChildren().addAll(hint, field("Confirm password", confirm));
+        }
+        fields.getChildren().add(error); fields.setPadding(new Insets(12, 20, 18, 20));
+        pane.setContent(fields);
+        var submit = new ButtonType(register ? "Register" : "Login", ButtonBar.ButtonData.OK_DONE);
+        var cancel = new ButtonType("Cancel", ButtonBar.ButtonData.CANCEL_CLOSE);
+        pane.getButtonTypes().setAll(submit, cancel);
+        pane.lookupButton(submit).getStyleClass().add("primary-button");
+        pane.lookupButton(cancel).getStyleClass().add("secondary-button");
+        pane.lookupButton(submit).addEventFilter(ActionEvent.ACTION, e -> {
+            String name = username.getText().strip();
+            String secret = password.getText();
+            String problem = null;
+            if (!Frame.validName(name) || "server".equals(name)) problem = "Enter a valid username (1–24 letters, digits, _ or -).";
+            else if (secret.length() < 12 || secret.length() > 128) problem = "Password must contain 12–128 characters.";
+            else if (register && !secret.equals(confirm.getText())) problem = "Passwords do not match.";
+            if (problem != null) {
+                error.setText(problem); error.setManaged(true); error.setVisible(true); e.consume();
+            }
+        });
+        dialog.setResultConverter(button -> button == submit
+                ? new Credentials(username.getText().strip(), Frame.bytes(password.getText())) : null);
+        dialog.setOnShown(e -> Platform.runLater(() -> {
+            pane.applyCss();
+            pane.layout();
+            pane.getScene().getWindow().sizeToScene();
+
+            if (fixedName || !initial.isBlank()) {
+                password.requestFocus();
+            } else {
+                username.requestFocus();
+            }
+        }));
+        try { return dialog.showAndWait(); }
+        finally { password.clear(); confirm.clear(); }
+    }
+
+    private static VBox field(String caption, TextField control) {
+        var label = new Label(caption); label.setLabelFor(control); label.getStyleClass().add("auth-field-label");
+        control.setMaxWidth(Double.MAX_VALUE);
+        return new VBox(5, label, control);
+    }
+}

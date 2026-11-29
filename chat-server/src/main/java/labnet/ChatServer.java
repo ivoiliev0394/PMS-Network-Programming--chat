@@ -42,6 +42,13 @@ public final class ChatServer implements AutoCloseable {
 
     /** The server owns {@code store} from now on and closes it in {@link #close()}. */
     public ChatServer(int port, int udpPort, ChatStore store) throws Exception {
+        this(port, udpPort, store, false);
+    }
+
+    public ChatServer(int port, int udpPort, ChatStore store, boolean realAccounts) throws Exception {
+        if (realAccounts && !(store instanceof PostgresChatStore)) {
+            store.close(); throw new IllegalArgumentException("Real accounts require PostgreSQL");
+        }
         try {
             keys.prepare();
             for (int n = 1; n <= DemoKeys.BENCH_CLIENTS; n++) keys.provision("bench" + n);
@@ -50,7 +57,7 @@ public final class ChatServer implements AutoCloseable {
             store.close();
             throw failure;
         }
-        room = new Room(keys.tokens(), new StoreGateway(store));
+        room = new Room(keys.tokens(), new StoreGateway(store), realAccounts ? (PostgresChatStore) store : null);
         selector = Selector.open();
         listener = ServerSocketChannel.open();
         try {
@@ -189,7 +196,7 @@ public final class ChatServer implements AutoCloseable {
             System.exit(1);
             return;
         }
-        try (var server = new ChatServer(opts.number("port", 9000, 0, 65535), opts.number("udp-port", 9001, 0, 65535), store)) {
+        try (var server = new ChatServer(opts.number("port", 9000, 0, 65535), opts.number("udp-port", 9001, 0, 65535), store, store instanceof PostgresChatStore)) {
             ConsoleIO.line("ChatServer ready | TLS localhost:" + server.port() + " | UDP " + server.udpPort() + " | /help");
             ConsoleIO.line("Storage: " + server.storage());
             var in = ConsoleIO.input();
