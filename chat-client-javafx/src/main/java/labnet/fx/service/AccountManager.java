@@ -30,7 +30,6 @@ public final class AccountManager implements AutoCloseable {
     public AccountContext add(String name) {
         if (!Frame.validName(name) || "server".equals(name)) throw new IllegalArgumentException("Invalid username");
         for (var account:accounts) if (account.name().equals(name)) return account;
-        if (real && !accounts.isEmpty()) throw new IllegalArgumentException("Log out and forget the current account first");
         if (accounts.size() >= 20) throw new IllegalArgumentException("Maximum 20 local accounts");
         var result = new AccountContext(name, listener -> new ChatService(host, port, name, this::tls,
                 () -> { if (real) throw new IllegalStateException("Enter a password"); return keys.token(name); }, ui, listener, real));

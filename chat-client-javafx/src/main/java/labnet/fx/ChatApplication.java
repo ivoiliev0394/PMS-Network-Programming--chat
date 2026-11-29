@@ -31,7 +31,7 @@ public final class ChatApplication extends Application {
         catch (IOException unreadable) { /* keep ana, boris and iva */ }
         try {
             remembered=java.util.Arrays.stream(java.util.prefs.Preferences.userNodeForPackage(ChatApplication.class).get("accounts", "").split(","))
-                    .filter(labnet.Frame::validName).filter(n->!n.equals("server")).distinct().limit(1).toList();
+                    .filter(labnet.Frame::validName).filter(n->!n.equals("server")).distinct().limit(20).toList();
         } catch (RuntimeException unavailable) { /* local preference storage is optional */ }
     }
 

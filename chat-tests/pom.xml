@@ -80,6 +80,10 @@
             <id>auth-tls-postgres-checks</id><phase>test</phase><goals><goal>java</goal></goals>
             <configuration><mainClass>labnet.demo.AuthIntegrationDemo</mainClass></configuration>
           </execution>
+          <execution>
+            <id>multi-account-checks</id><phase>test</phase><goals><goal>java</goal></goals>
+            <configuration><mainClass>labnet.demo.MultiAccountDemo</mainClass></configuration>
+          </execution>
         </executions>
       </plugin>
     </plugins>
