@@ -17,12 +17,20 @@ public final class ChatConnection implements AutoCloseable {
     private final DataInputStream input;
     private final OutputStream output;
     private final Consumer<Message> events;
+    private final Consumer<String> jsonEvents;   // protocol v2 MESSAGE events; null for protocol-1 clients
     private final ConcurrentMap<Long, CompletableFuture<Frame>> pending = new ConcurrentHashMap<>();
     private final CompletableFuture<Void> ended = new CompletableFuture<>();
     private long lastId;
 
     public ChatConnection(String host, int port, SSLContext tls, Consumer<Message> events) throws IOException {
+        this(host, port, tls, events, null);
+    }
+
+    /** {@code jsonEvents} receives the UTF-8 body of every EVENT_JSON frame (after HELLO, protocol v2). */
+    public ChatConnection(String host, int port, SSLContext tls, Consumer<Message> events,
+                          Consumer<String> jsonEvents) throws IOException {
         this.events = events;
+        this.jsonEvents = jsonEvents;
         Socket plain = new Socket();
         Socket connected = plain;
         try {
@@ -54,6 +62,8 @@ public final class ChatConnection implements AutoCloseable {
                 if (frame.type() == EVENT && frame.id() == 0) {
                     Named named = Named.unpack(frame.body());
                     events.accept(new Message(named.name(), text(named.value())));
+                } else if (frame.type() == EVENT_JSON && frame.id() == 0 && jsonEvents != null) {
+                    jsonEvents.accept(text(frame.body()));
                 } else {
                     if (frame.type() != DATA && frame.type() != OK && frame.type() != ERROR)
                         throw new IOException("Unexpected response type");

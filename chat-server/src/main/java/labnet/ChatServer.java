@@ -1,5 +1,10 @@
 package labnet;
 
+import labnet.db.DbConfig;
+import labnet.store.ChatStore;
+import labnet.store.MemoryChatStore;
+import labnet.store.PostgresChatStore;
+import labnet.store.StoreGateway;
 import labnet.tls.DemoKeys;
 import labnet.transport.*;
 import labnet.udp.Counter;
@@ -30,11 +35,22 @@ public final class ChatServer implements AutoCloseable {
     private volatile int chunk = 65536;
     private volatile boolean running = true;
 
+    /** A server whose history lives in memory (the automatic checks use this one). */
     public ChatServer(int port, int udpPort) throws Exception {
-        keys.prepare();
-        for (int n = 1; n <= 16; n++) keys.provision("bench" + n);
-        tls = keys.serverContext();
-        room = new Room(keys.tokens());
+        this(port, udpPort, new MemoryChatStore());
+    }
+
+    /** The server owns {@code store} from now on and closes it in {@link #close()}. */
+    public ChatServer(int port, int udpPort, ChatStore store) throws Exception {
+        try {
+            keys.prepare();
+            for (int n = 1; n <= DemoKeys.BENCH_CLIENTS; n++) keys.provision("bench" + n);
+            tls = keys.serverContext();
+        } catch (Exception failure) {
+            store.close();
+            throw failure;
+        }
+        room = new Room(keys.tokens(), new StoreGateway(store));
         selector = Selector.open();
         listener = ServerSocketChannel.open();
         try {
@@ -73,6 +89,7 @@ public final class ChatServer implements AutoCloseable {
                 session = new BlockingSession(channel.socket(), tls, room, sessions::remove, timers, handshakes);
             }
             session.model = selected.name();
+            session.remote = String.valueOf(channel.getRemoteAddress());
             room.enter(session);
             sessions.add(session);
             if (session instanceof BlockingSession blocking)
@@ -112,7 +129,7 @@ public final class ChatServer implements AutoCloseable {
     public String console(String line) throws Exception {
         String[] words = line.split(" ", 2);
         if (line.equals("/stats")) return room.stats() + ";newConnections=" + model;
-        if (line.equals("/help")) return "/stats, /user name, /io nio|thread|pool, /chunk 1..65536, /slow name|off, /drop-ack seq, /quit";
+        if (line.equals("/help")) return "/stats, /user name, /io nio|thread|pool, /chunk 1..65536, /slow name|off, /drop-ack seq, /db-delay ms, /quit";
         if (words.length == 2) {
             switch (words[0]) {
                 case "/user" -> { room.provision(words[1], keys.provision(words[1])); return "User ready: " + words[1]; }
@@ -131,6 +148,10 @@ public final class ChatServer implements AutoCloseable {
                     }
                     return found || words[1].equals("off") ? "Slow: " + words[1] : "NO_SUCH_USER";
                 }
+                case "/db-delay" -> {
+                    room.store().delay(Long.parseLong(words[1]));
+                    return "Store delay=" + words[1] + " ms";
+                }
                 case "/drop-ack" -> {
                     int seq = Integer.parseInt(words[1]);
                     if (seq < 0) throw new IllegalArgumentException("SEQ must be >= 0");
@@ -142,14 +163,35 @@ public final class ChatServer implements AutoCloseable {
         return room.publish("server", Frame.bytes(line)).get(8, TimeUnit.SECONDS);
     }
     public void close() throws Exception {
+        room.stopping();
         running = false; selector.wakeup(); loop.join();
         listener.close(); selector.close(); counter.close();
         threads.close(); pool.close(); handshakeTasks.close(); timers.shutdownNow(); room.close();
     }
+    /** PostgreSQL when PMS_DB_URL is set (schema migrated at start), otherwise memory. */
+    static ChatStore openStore() throws Exception {
+        var config = DbConfig.fromEnvironment(DbConfig.SERVER);
+        return config.isPresent() ? PostgresChatStore.open(config.get()) : new MemoryChatStore();
+    }
+
+    public String storage() { return room.store().describe(); }
+
     public static void main(String[] args) throws Exception {
         var opts = new Options(args);
-        try (var server = new ChatServer(opts.number("port", 9000, 0, 65535), opts.number("udp-port", 9001, 0, 65535))) {
+        ChatStore store;
+        try {
+            store = openStore();
+        } catch (Exception failure) {
+            // No fallback to memory: the history would then be lost without anyone noticing.
+            String where = DbConfig.fromEnvironment(DbConfig.SERVER).map(DbConfig::safeUrl).orElse("PostgreSQL");
+            ConsoleIO.line("Storage: cannot open " + where + ": " + failure.getMessage());
+            ConsoleIO.line("The server did not start. Check PMS_DB_URL, PMS_DB_USER and PMS_DB_PASSWORD (docs/DATABASE.md).");
+            System.exit(1);
+            return;
+        }
+        try (var server = new ChatServer(opts.number("port", 9000, 0, 65535), opts.number("udp-port", 9001, 0, 65535), store)) {
             ConsoleIO.line("ChatServer ready | TLS localhost:" + server.port() + " | UDP " + server.udpPort() + " | /help");
+            ConsoleIO.line("Storage: " + server.storage());
             var in = ConsoleIO.input();
             for (String line; (line = in.readLine()) != null && !line.equals("/quit");) {
                 try { ConsoleIO.line(server.console(line)); }

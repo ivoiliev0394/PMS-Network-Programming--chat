@@ -44,7 +44,7 @@ public abstract class Session extends Room.Peer {
         synchronized (this) {
             if (closed) return CompletableFuture.completedFuture(false);
             if (queuedBytes + encoded.remaining() <= 256 * 1024 && queue.size() < (slow ? 2 : 64)) {
-                var item = new Write(encoded, encoded.remaining(), frame.type() == Frame.EVENT, new CompletableFuture<>());
+                var item = new Write(encoded, encoded.remaining(), Frame.isEvent(frame.type()), new CompletableFuture<>());
                 queue.addLast(item);
                 queuedBytes += item.size;
                 notifyAll();
@@ -65,7 +65,7 @@ public abstract class Session extends Room.Peer {
         item.done.complete(true);
     }
     protected void dispatch(Frame frame) {
-        if (frame.id() <= lastId || frame.type() == Frame.EVENT) { close(); return; }
+        if (frame.id() <= lastId || Frame.isEvent(frame.type())) { close(); return; }
         lastId = frame.id();
         int outstanding = inFlight.incrementAndGet();
         if (outstanding > 4) { close(); return; }

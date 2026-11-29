@@ -116,8 +116,8 @@ public final class Benchmark {
     }
 
     public static void measure(String host, int port, SSLContext tls, DemoKeys keys, int clients, int messages, int intervalMs, Path csv) throws Exception {
-        if (clients < 1 || clients > 16 || messages < 1 || messages > 100 || intervalMs < 1 || intervalMs > 1000)
-            throw new IllegalArgumentException("Benchmark: 1..16 clients, 1..100 messages, 1..1000 ms");
+        if (clients < 1 || clients > DemoKeys.BENCH_CLIENTS || messages < 1 || messages > 100 || intervalMs < 1 || intervalMs > 1000)
+            throw new IllegalArgumentException("Benchmark: 1.." + DemoKeys.BENCH_CLIENTS + " clients, 1..100 messages, 1..1000 ms");
         Files.createDirectories(csv.toAbsolutePath().getParent());
         System.out.println(HEADER);
         run(host, port, tls, keys, clients, messages, intervalMs, csv);
