@@ -222,6 +222,8 @@
     -fx-text-fill: #b3362e;
 }
 
+.messages-list .list-cell.msg-mention { -fx-border-color: #42996e; -fx-border-width: 0 0 0 3; }
+
 /* Authentication forms and readable sidebar actions. */
 .sidebar .button { -fx-padding: 10 14; -fx-font-size: 13px; }
 .sidebar .sidebar-heading { -fx-font-size: 14px; }
@@ -233,7 +235,6 @@
 .auth-dialog .auth-error { -fx-text-fill: #a52c28; -fx-font-weight: bold; }
 .auth-dialog .password-field, .auth-dialog .text-field { -fx-pref-height: 42px; -fx-padding: 10; }
 .auth-dialog .button-bar { -fx-padding: 8 20 18 20; }
-
 /* Conversation workspace and management dialogs */
 .chat-rail { -fx-background-color: #e5efe9; -fx-padding: 15 10; -fx-border-color: #c0d8c8; -fx-border-width: 0 1 0 0; }
 .rail-title { -fx-font-size: 15px; -fx-font-weight: bold; -fx-text-fill: #173b2c; }
@@ -294,3 +295,41 @@
 .bubble-receipt { -fx-font-family: "Segoe UI Symbol", "Segoe UI", sans-serif; -fx-font-size: 14px; -fx-font-weight: bold; }
 .receipt-neutral { -fx-text-fill: #536f5f; }
 .receipt-read { -fx-text-fill: #167c46; }
+
+/* Step 8: consistent messaging tools, popups and structured message metadata. */
+.composer { -fx-background-color: #e3f0e7; -fx-padding: 12 20 16 20; -fx-border-width: 1 0 0 0; }
+.composer-tools { -fx-padding: 0 0 2 0; }
+.composer-tool { -fx-font-size: 13px; -fx-font-weight: bold; -fx-text-fill: #24543c; -fx-background-color: #f9fdfa; -fx-border-color: #a7cdb4; -fx-background-radius: 8; -fx-border-radius: 8; -fx-padding: 8 15; -fx-cursor: hand; }
+.composer-tool:hover { -fx-background-color: #d3ebdc; }
+.composer-tool:disabled { -fx-opacity: 0.48; -fx-cursor: default; }
+.composer .text-field { -fx-min-height: 40; }
+.conversation-header { -fx-padding: 17 24 15 24; }
+.conversation-header .muted-label { -fx-background-color: #e6f4eb; -fx-background-radius: 6; -fx-padding: 5 10; }
+.pms-menu.context-menu { -fx-font-family: "Segoe UI", "Arial", sans-serif; -fx-font-size: 13px; -fx-background-color: #fcfefc; -fx-background-radius: 9; -fx-background-insets: 0; -fx-border-color: #b9d7c5; -fx-border-radius: 9; -fx-padding: 6; -fx-effect: dropshadow(gaussian, #193c2e30, 12, 0.1, 0, 3); }
+.pms-menu .menu-item { -fx-padding: 8 15; -fx-background-radius: 6; }
+.pms-menu .menu-item > .label { -fx-text-fill: #214d37; }
+.pms-menu .menu-item:focused { -fx-background-color: #d5ecde; }
+.pms-menu .menu-item:focused > .label { -fx-text-fill: #173b2c; }
+.pms-menu .danger-menu-item > .label { -fx-text-fill: #9d3931; }
+.pms-menu .danger-menu-item:focused { -fx-background-color: #f9e4df; }
+.pms-menu .menu-item:disabled { -fx-opacity: 0.53; }
+.pms-menu .separator .line { -fx-border-color: #d9e7de transparent transparent transparent; }
+.forward-label { -fx-font-size: 11px; -fx-font-weight: bold; -fx-font-style: italic; -fx-text-fill: #326b4d; -fx-background-color: #e1efe6; -fx-background-radius: 5; -fx-padding: 3 7; }
+.quote-card { -fx-background-color: #eaf3ed; -fx-background-radius: 5; -fx-border-color: transparent transparent transparent #42996e; -fx-border-width: 0 0 0 3; -fx-padding: 7 10; }
+.reference-title { -fx-font-size: 11px; -fx-font-weight: bold; -fx-text-fill: #286b49; }
+.reference-text { -fx-font-size: 12px; -fx-text-fill: #365646; }
+.messaging-body { -fx-padding: 18 20 14 20; }
+.messaging-dialog .auth-title { -fx-font-size: 22px; }
+.messaging-dialog .auth-subtitle { -fx-padding: 0 0 3 0; }
+.messaging-scroll, .messaging-scroll > .viewport { -fx-background-color: transparent; -fx-background-insets: 0; -fx-padding: 0; }
+.detail-row { -fx-background-color: #edf5ef; -fx-background-radius: 7; -fx-padding: 9 10; }
+.detail-person { -fx-font-weight: bold; -fx-text-fill: #214d37; }
+.receipt-pill { -fx-font-size: 11px; -fx-font-weight: bold; -fx-background-radius: 12; -fx-padding: 4 9; }
+.pill-read { -fx-background-color: #ccebd7; -fx-text-fill: #17653c; }
+.pill-delivered { -fx-background-color: #e0ebe5; -fx-text-fill: #365646; }
+.pill-waiting { -fx-background-color: #f5eedb; -fx-text-fill: #795b20; }
+.messaging-dialog .history-list .list-cell:filled { -fx-padding: 4 6; -fx-background-color: transparent; -fx-font-weight: normal; }
+.messaging-dialog .history-list .list-cell:filled:selected { -fx-background-color: #e3f0e7; }
+.history-card { -fx-padding: 10 12; -fx-background-radius: 9; -fx-border-radius: 9; -fx-border-color: #d5e5db; }
+.history-own { -fx-background-color: #e2f2e7; }
+.history-other { -fx-background-color: #ffffff; }

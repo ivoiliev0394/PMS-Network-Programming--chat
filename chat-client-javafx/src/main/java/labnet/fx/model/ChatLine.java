@@ -11,7 +11,11 @@ import java.time.format.DateTimeFormatter;
  * One line in a conversation, as the UI shows it. Stored messages keep their server id (protocol v2);
  * local notices such as "connected" or errors have {@code messageId == 0}.
  */
-public record ChatLine(long messageId, LocalDateTime time, Kind kind, String text, String sender, String body, String receipt) {
+public record ChatLine(long messageId, LocalDateTime time, Kind kind, String text, String sender, String body, String receipt, boolean forwarded, java.util.List<String> quotes) {
+    public ChatLine { quotes = quotes == null ? java.util.List.of() : java.util.List.copyOf(quotes); }
+    public ChatLine(long messageId, LocalDateTime time, Kind kind, String text, String sender, String body, String receipt) {
+        this(messageId, time, kind, text, sender, body, receipt, false, java.util.List.of());
+    }
     public enum Kind { INCOMING, OWN, PRIVATE_OUT, SYSTEM, ERROR }
 
     public ChatLine(long messageId, LocalDateTime time, Kind kind, String text) {
@@ -20,7 +24,7 @@ public record ChatLine(long messageId, LocalDateTime time, Kind kind, String tex
 
     public ChatLine withReceipt(String state) {
         return new ChatLine(messageId, time, kind, text, sender, body,
-                kind == Kind.OWN ? java.util.Objects.toString(state, "") : "");
+                kind == Kind.OWN ? java.util.Objects.toString(state, "") : "", forwarded, quotes);
     }
 
     private static final DateTimeFormatter CLOCK = DateTimeFormatter.ofPattern("HH:mm:ss"),
@@ -41,17 +45,22 @@ public record ChatLine(long messageId, LocalDateTime time, Kind kind, String tex
         String sender = java.util.Objects.toString(message.sender(), "");
         String body = message.content();
         String receipt = "";
+        boolean forwarded = false;
+        java.util.List<String> quotes = java.util.List.of();
+        String display = body;
         if (message.extras() != null) {
             var extra = message.extras();
+            forwarded = extra.forwarded();
+            quotes = extra.quotes() == null ? java.util.List.of() : java.util.List.copyOf(extra.quotes());
             StringBuilder prefix = new StringBuilder();
             if (extra.forwarded()) prefix.append("Forwarded\n");
-            for (String quote : extra.quotes()) prefix.append("› ").append(quote).append("\n");
-            body = prefix + body;
+            for (String quote : quotes) prefix.append("› ").append(quote).append("\n");
+            display = prefix + body;
             if (kind == Kind.OWN) receipt = java.util.Objects.toString(extra.state(), "");
         }
-        String text = sender.isEmpty() ? body : sender + ": " + body;
+        String text = sender.isEmpty() ? display : sender + ": " + display;
         return new ChatLine(message.messageId(), LocalDateTime.ofInstant(message.sentAt(), ZoneId.systemDefault()),
-                kind, text, sender, body, receipt);
+                kind, text, sender, body, receipt, forwarded, quotes);
     }
 
     private static ChatLine now(Kind kind, String text) { return new ChatLine(0, LocalDateTime.now(), kind, text); }

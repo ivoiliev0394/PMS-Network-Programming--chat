@@ -210,7 +210,14 @@ public final class AccountContext implements ChatService.Listener {
             if (error!=null) {
                 Throwable cause = error;
                 while (cause instanceof java.util.concurrent.CompletionException && cause.getCause()!=null) cause=cause.getCause();
-                if (cause instanceof ChatService.ServerError || cause instanceof ChatService.LocalReject) failed.remove(id);
+                if (cause instanceof ChatService.LocalReject) {
+                    failed.remove(id);
+                } else if (cause instanceof ChatService.ServerError serverError) {
+                    if (!java.util.Set.of("FAILED", "BUSY", "EXPIRED")
+                            .contains(serverError.code())) {
+                        failed.remove(id);
+                    }
+                }
                 status.set(UiText.describe(error));
                 if(cause instanceof ChatService.ServerError) refreshUsers();
                 add("#"+request.path("chatId").asLong(), ChatLine.error(UiText.describe(error)+" — "+preview(request.path("content").asText("Message"))));

@@ -47,6 +47,10 @@
                     <VBox spacing="7" styleClass="composer">
                         <Label fx:id="unreadLabel" styleClass="warning-label" wrapText="true"/>
                         <Label fx:id="pendingLabel" styleClass="warning-label"/>
+                        <FlowPane hgap="8" vgap="6" styleClass="composer-tools">
+                            <Button fx:id="historyButton" text="History" onAction="#history" minWidth="100" styleClass="composer-tool"/>
+                            <Button fx:id="mentionButton" text="Mention" onAction="#mention" minWidth="110" styleClass="composer-tool"/>
+                        </FlowPane>
                         <HBox spacing="8" alignment="CENTER_LEFT">
                             <TextField fx:id="messageInput" HBox.hgrow="ALWAYS" promptText="Type a message…" onAction="#send"/>
                             <Button fx:id="sendButton" text="Send" onAction="#send" styleClass="primary-button"/>

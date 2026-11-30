@@ -45,6 +45,7 @@ public final class MainController {
     @FXML private Button refreshButton;
     @FXML private Button sendButton;
     @FXML private Button manageButton;
+    @FXML private Button mentionButton, historyButton;
 
     private final AccountManager accounts;
     private final InvalidationListener controlsChanged = observable -> updateControls();
@@ -74,8 +75,33 @@ public final class MainController {
             );
             return cell;
         });
-        var delete=new MenuItem("Delete for everyone");delete.setOnAction(e->deleteSelectedMessage(true));var hide=new MenuItem("Delete for me");hide.setOnAction(e->deleteSelectedMessage(false));var messageMenu=new ContextMenu(hide,delete);
-        messageMenu.setOnShowing(e->{var line=messagesList.getSelectionModel().getSelectedItem();boolean available=active!=null&&active.online()&&active.realAccount()&&line!=null&&line.stored()&&line.kind()!=ChatLine.Kind.SYSTEM;hide.setDisable(!available);delete.setDisable(!available||line.kind()!=ChatLine.Kind.OWN);});messagesList.setContextMenu(messageMenu);
+        messagesList.getSelectionModel().setSelectionMode(SelectionMode.MULTIPLE);
+        var menu = new ContextMenu();
+        var quote = new MenuItem("Quote selected");
+        var forward = new MenuItem("Forward");
+        var details = new MenuItem("Message details");
+        var retry = new MenuItem("Retry sending");
+        for (var item : List.of(quote, forward, details, retry)) item.setOnAction(e -> messageAction(item.getText()));
+        var hide = new MenuItem("Delete for me"); hide.setOnAction(e -> deleteSelectedMessage(false));
+        var delete = new MenuItem("Delete for everyone"); delete.setOnAction(e -> deleteSelectedMessage(true));
+        hide.getStyleClass().add("danger-menu-item"); delete.getStyleClass().add("danger-menu-item");
+        menu.getItems().setAll(quote, forward, new SeparatorMenuItem(), details, retry, new SeparatorMenuItem(), hide, delete);
+        menu.setOnShowing(e -> {
+            ConversationActions.styleMenu(menu);
+            var line = messagesList.getSelectionModel().getSelectedItem();
+            boolean online = active != null && active.online() && active.realAccount();
+            boolean available = online && line != null && line.stored() && line.kind() != ChatLine.Kind.SYSTEM;
+            quote.setDisable(!available); forward.setDisable(!available); details.setDisable(!available);
+            retry.setDisable(!online || active.failedMessages().isEmpty());
+            hide.setDisable(!available); delete.setDisable(!available || line.kind() != ChatLine.Kind.OWN);
+        });
+        messagesList.setContextMenu(menu);
+        for (var label : List.of(statusLabel, pendingLabel, unreadLabel)) {
+            label.visibleProperty().bind(label.textProperty().isNotEmpty());
+            label.managedProperty().bind(label.visibleProperty());
+        }
+        mentionButton.setTooltip(new Tooltip("Insert a participant's username"));
+        historyButton.setTooltip(new Tooltip("Browse conversation history"));
         recipientChoice.setCellFactory(list -> new ListCell<>() {
             @Override protected void updateItem(String key, boolean empty) {
                 super.updateItem(key, empty);
@@ -84,7 +110,7 @@ public final class MainController {
             }
         });
         var clearChat=new MenuItem("Delete conversation for me");clearChat.setOnAction(e->{var account=active;String key=recipientChoice.getSelectionModel().getSelectedItem();if(account!=null&&account.isPrivateChat(key)&&ConversationActions.confirm(recipientChoice.getScene().getWindow(),"Delete conversation?","Your existing history will be hidden and the chat removed from your list. The other participant keeps their messages. New messages can reopen the chat.","Delete conversation"))account.clearPrivateChat(key);});
-        var chatMenu=new ContextMenu(clearChat);chatMenu.setOnShowing(e->clearChat.setDisable(active==null||!active.online()||!active.realAccount()||!active.isPrivateChat(recipientChoice.getSelectionModel().getSelectedItem())));recipientChoice.setContextMenu(chatMenu);
+        var chatMenu=new ContextMenu(clearChat);chatMenu.setOnShowing(e->{ConversationActions.styleMenu(chatMenu);clearChat.setDisable(active==null||!active.online()||!active.realAccount()||!active.isPrivateChat(recipientChoice.getSelectionModel().getSelectedItem()));});recipientChoice.setContextMenu(chatMenu);
         recipientChoice.setPlaceholder(new Label("No conversations"));
         messagesList.setPlaceholder(new Label("No messages yet"));
         messageInput.textProperty().addListener(controlsChanged);
@@ -118,6 +144,7 @@ public final class MainController {
             next.setVisible(true);
             activeAccountLabel.setText(next.name());
             statusLabel.textProperty().bind(next.statusProperty());
+
             next.stateProperty().addListener(stateChanged);
             next.pendingProperty().addListener(controlsChanged);
             next.recipients().addListener(recipientsChanged);
@@ -293,6 +320,47 @@ public final class MainController {
     @FXML private void findPeople() { if (active != null && active.online()) ConversationActions.find(active, accountList.getScene().getWindow()); }
     @FXML private void groups() { if (active != null && active.online()) ConversationActions.groups(active, accountList.getScene().getWindow()); }
     @FXML private void profile() { if (active != null && active.online()) ConversationActions.profile(active, accountList.getScene().getWindow(), active.name(), true); }
+    @FXML private void history() { if(active!=null && active.online()) ConversationActions.history(active); }
+    @FXML private void mention() {
+        if(active==null || !active.online() || active.chatId(active.current())==0) return;
+        var account=active;
+        String conversation = account.current();
+        account.operation(JsonCodec.object("GROUP_MEMBERS").put("chatId",account.chatId(conversation))).whenComplete((result,error)-> {
+            if(error!=null) { ConversationActions.error(error); return; }
+            if(active!=account || !java.util.Objects.equals(conversation, account.current())) return;
+            var names=new java.util.ArrayList<String>();
+            for(var item:result.path("items")) names.add(item.path("username").asText());
+            if(names.isEmpty()) return;
+            ConversationActions.selectOption(messageInput.getScene().getWindow(), "Mention someone", "Choose a participant to mention in this conversation.", "Mention", names, name -> "@" + name)
+                    .ifPresent(name -> { if(active==account && java.util.Objects.equals(conversation, account.current())) { messageInput.insertText(messageInput.getCaretPosition(), "@"+name+" "); messageInput.requestFocus(); } });
+        });
+    }
+    private void messageAction(String action) {
+        if(active==null || !active.realAccount() || !active.online()) return;
+        var account=active;
+        var selected=messagesList.getSelectionModel().getSelectedItem();
+        if(action.equals("Retry sending")) {
+            var ids=new java.util.ArrayList<>(account.failedMessages().keySet());
+            if(ids.isEmpty()) return;
+            var failed = account.failedMessages();
+            ConversationActions.selectOption(messagesList.getScene().getWindow(), "Retry sending", "Choose a message to resend with its original client ID.", "Retry", ids, id -> {
+                var request = failed.get(id); return request.path("content").asText(request.has("forwardId") ? "Forwarded message" : "Pending message") + "  •  " + id.toString().substring(0,8);
+            }).ifPresent(account::retry); return;
+        }
+        if(selected==null || !selected.stored()) return;
+        switch(action) {
+            case "Message details" -> ConversationActions.show(account,JsonCodec.object("MESSAGE_DETAILS").put("messageId",selected.messageId()));
+            case "Quote selected" -> account.quote(messagesList.getSelectionModel().getSelectedItems().stream().filter(ChatLine::stored).map(ChatLine::messageId).limit(5).toList());
+            case "Forward" -> {
+                var destinations=account.recipients().stream().filter(k->account.chatId(k)>0).toList();
+                if(destinations.isEmpty()) return;
+                var choices=new java.util.LinkedHashMap<String,String>();
+                for(String key:destinations) { String title=account.title(key); while(choices.containsKey(title))title+=" •"; choices.put(title,key); }
+                ConversationActions.selectOption(messagesList.getScene().getWindow(), "Forward message", "Choose the destination conversation.", "Forward", List.copyOf(choices.keySet()), label -> label)
+                        .ifPresent(label -> account.forward(selected.messageId(), choices.get(label)));
+            }
+        }
+    }
     private void deleteSelectedMessage(boolean everyone) {
         var account=active;var line=messagesList.getSelectionModel().getSelectedItem();
         if(account==null||!account.online()||!account.realAccount()||line==null||!line.stored()||line.kind()==ChatLine.Kind.SYSTEM||(everyone&&line.kind()!=ChatLine.Kind.OWN))return;
@@ -306,6 +374,8 @@ public final class MainController {
         refreshButton.setDisable(!online);
         manageButton.setDisable(!online || !active.realAccount());
         boolean real = online && active.realAccount();
+        historyButton.setDisable(!real || active.chatId(active.current())==0);
+        mentionButton.setDisable(!real || active.chatId(active.current()) == 0 || !active.canSend(active.current()));
         findButton.setDisable(!real); groupsButton.setDisable(!real); profileButton.setDisable(!real);
         recipientChoice.setDisable(!online);
         messageInput.setDisable(!online || !active.canSend(active.current()));
@@ -392,6 +462,7 @@ public final class MainController {
         private final javafx.scene.layout.VBox bubble = new javafx.scene.layout.VBox(4);
         private final Label author = new Label();
         private final Label content = new Label();
+        private final javafx.scene.layout.VBox references = new javafx.scene.layout.VBox(4);
         private final Label time = new Label();
         private final Label receipt = new Label();
         private final HBox meta = new HBox(7, time, receipt);
@@ -407,7 +478,7 @@ public final class MainController {
             time.getStyleClass().add("bubble-time");
             receipt.getStyleClass().add("bubble-receipt");
             meta.setAlignment(javafx.geometry.Pos.CENTER_RIGHT);
-            bubble.getChildren().addAll(author, content, meta);
+            bubble.getChildren().addAll(author, references, content, meta);
             bubble.setMinWidth(0);
             bubble.setMaxWidth(javafx.scene.layout.Region.USE_PREF_SIZE);
             bubble.prefWidthProperty().bind(javafx.beans.binding.Bindings.max(120.0,
@@ -430,6 +501,7 @@ public final class MainController {
             author.setText(line.sender());
             author.setVisible(!own && !notice && !line.sender().isBlank());
             author.setManaged(author.isVisible());
+            ConversationActions.renderReferences(references, line);
             content.setText(line.body());
             time.setText(line.timeText());
             String state = own ? line.receipt() : "";
@@ -447,6 +519,7 @@ public final class MainController {
             receipt.setTooltip(glyph.isEmpty() ? null : new Tooltip(state.equals("Accepted") ? "Accepted by server" : state));
             receipt.setAccessibleText(state);
             getStyleClass().add("msg-" + line.kind().name().toLowerCase(Locale.ROOT).replace('_', '-'));
+            if(line.body().matches("(?s).*@[A-Za-z0-9_-]{1,24}.*")) getStyleClass().add("msg-mention");
             setGraphic(row);
         }
     }

@@ -91,6 +91,9 @@ public final class UpgradeDemo {
             alice.denied(send.deepCopy().put("content","changed"),"CLIENT_ID_CONFLICT");
             carol.denied(JsonCodec.object("MESSAGE_DETAILS").put("messageId",original),"FORBIDDEN");
             bob.op(JsonCodec.object("MESSAGE_ACK").put("messageId",original).put("read",true));
+            var details=alice.op(JsonCodec.object("MESSAGE_DETAILS").put("messageId",original));
+            check(!details.path("receipts").get(0).path("read_at").isNull(),"read timestamp");
+            check(details.path("mentions").get(0).path("username").asText().equals(b),"mention stored");
             long group=alice.op(JsonCodec.object("GROUP_CREATE").put("title","Test group")).path("chatId").asLong();
             alice.op(alice.user("GROUP_ADD",b).put("chatId",group)); alice.op(alice.user("GROUP_ADD",d).put("chatId",group));
             bob.denied(bob.user("GROUP_REMOVE",d).put("chatId",group),"FORBIDDEN");
@@ -98,6 +101,13 @@ public final class UpgradeDemo {
             alice.op(alice.user("GROUP_ROLE",b).put("chatId",group).put("role","ADMIN"));
             bob.op(bob.user("GROUP_REMOVE",d).put("chatId",group));
             carol.denied(JsonCodec.object("GROUP_MEMBERS").put("chatId",group),"FORBIDDEN");
+            var forward=JsonCodec.object("MESSAGE_SEND").put("chatId",group).put("clientMessageId",UUID.randomUUID().toString()).put("forwardId",original);
+            long forwarded=alice.op(forward).path("message").path("messageId").asLong();
+            check(alice.op(JsonCodec.object("MESSAGE_DETAILS").put("messageId",forwarded)).path("forwarded").asBoolean(),"forward metadata");
+            var quote=JsonCodec.object("MESSAGE_SEND").put("chatId",chat).put("clientMessageId",UUID.randomUUID().toString()).put("content","quote");
+            quote.set("quotes",JsonCodec.tree(List.of(original)));
+            long quoted=bob.op(quote).path("message").path("messageId").asLong();
+            check(bob.op(JsonCodec.object("MESSAGE_DETAILS").put("messageId",quoted)).path("quotes").size()==1,"quote metadata");
             bob.op(bob.user("BLOCK",a));alice.denied(send.deepCopy().put("clientMessageId",UUID.randomUUID().toString()),"CONTACT_REQUIRED");
             check(alice.request(SEND,new Named(b,bytes("bypass")).pack()).type()==ERROR,"legacy SEND cannot bypass block");
         }
@@ -109,7 +119,7 @@ public final class UpgradeDemo {
         offlineMessaging(db,suffix);
         publicMessaging(db,suffix);
         profileAndDeletion(db,suffix);
-        System.out.println("PASS step 7 contact/group TLS/PostgreSQL ("+checks+" assertions)");
+        System.out.println("PASS upgrade TLS/PostgreSQL ("+checks+" assertions)");
     }
 
     private static void offlineMessaging(DbConfig db,String suffix) throws Exception {

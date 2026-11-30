@@ -208,53 +208,134 @@ final class ConversationActions {
         v.body.disableProperty().addListener((o,old,disabled)->save.setDisable(disabled||visibility.getSelectedToggle()==null));
         v.show(()->v.call(req("PROFILE_GET"),r->{var n=r.path("items").path(0);if(n.isMissingNode()){v.status.setText("Profile unavailable.");return;}read.accept(n);save.setDisable(visibility.getSelectedToggle()==null);}));
     }
+    static void styleMenu(ContextMenu menu) {
+        if (!menu.getStyleClass().contains("pms-menu")) menu.getStyleClass().add("pms-menu");
+        var css = ConversationActions.class.getResource("style.css").toExternalForm();
+        if (!menu.getScene().getStylesheets().contains(css)) menu.getScene().getStylesheets().add(css);
+    }
+    private static DialogPane messagingPane(Dialog<?> dialog, Window owner, String title, double width) {
+        if (owner != null) dialog.initOwner(owner);
+        dialog.setTitle(title + " | PMS Chat"); dialog.setResizable(true);
+        var pane = dialog.getDialogPane();
+        pane.getStyleClass().addAll("auth-dialog", "management-dialog", "messaging-dialog");
+        pane.getStylesheets().add(ConversationActions.class.getResource("style.css").toExternalForm());
+        pane.setPrefWidth(width); return pane;
+    }
+    private static VBox messagingBody(String title, String subtitle) {
+        var heading = label(title); heading.getStyleClass().add("auth-title");
+        var sub = label(subtitle); sub.getStyleClass().add("auth-subtitle");
+        var body = new VBox(10, heading, sub); body.getStyleClass().add("messaging-body"); return body;
+    }
+    static <T> Optional<T> selectOption(Window owner, String title, String subtitle, String action, List<T> options, Function<T,String> render) {
+        if (options.isEmpty()) return Optional.empty();
+        var dialog = new Dialog<T>(); var pane = messagingPane(dialog, owner, title, 460);
+        var body = messagingBody(title, subtitle);
+        var choices = new ListView<T>(); choices.getStyleClass().add("management-list");
+        choices.setPrefHeight(Math.min(250, Math.max(66, options.size()*44+12)));
+        choices.getItems().setAll(options);
+        choices.setCellFactory(v -> new ListCell<>() {
+            @Override protected void updateItem(T item, boolean empty) {
+                super.updateItem(item, empty); setText(null); setGraphic(null);
+                if (!empty && item != null) { var value = label(render.apply(item)); value.setMaxWidth(365); setGraphic(value); }
+            }
+        });
+        choices.getSelectionModel().selectFirst(); body.getChildren().add(choices); pane.setContent(body);
+        var ok = new ButtonType(action, ButtonBar.ButtonData.OK_DONE);
+        pane.getButtonTypes().addAll(ButtonType.CANCEL, ok); styleDialogButtons(pane);
+        pane.lookupButton(ok).disableProperty().bind(choices.getSelectionModel().selectedItemProperty().isNull());
+        dialog.setResultConverter(type -> type == ok ? choices.getSelectionModel().getSelectedItem() : null);
+        return dialog.showAndWait();
+    }
+    static void renderReferences(VBox target, labnet.fx.model.ChatLine line) {
+        target.getChildren().clear();
+        if (line.forwarded()) { var tag = label("Forwarded message"); tag.getStyleClass().add("forward-label"); target.getChildren().add(tag); }
+        for (String excerpt : line.quotes()) {
+            var title = label("Quoted message"); title.getStyleClass().add("reference-title");
+            var text = label(excerpt); text.getStyleClass().add("reference-text");
+            var block = new VBox(3, title, text); block.getStyleClass().add("quote-card"); target.getChildren().add(block);
+        }
+        target.setVisible(!target.getChildren().isEmpty()); target.setManaged(target.isVisible());
+    }
+    private static VBox detailSection(String title) {
+        var heading = label(title); heading.getStyleClass().add("management-section-title");
+        var section = new VBox(8, heading); section.getStyleClass().add("management-section"); return section;
+    }
+    private static HBox receiptRow(JsonNode n) {
+        String read = text(n,"read_at"), delivered = text(n,"delivered_at");
+        String state = !read.isBlank() ? "Read" : !delivered.isBlank() ? "Delivered" : "Awaiting delivery";
+        var name = label(text(n,"username")); name.getStyleClass().add("detail-person");
+        var spacer = new Region(); HBox.setHgrow(spacer,Priority.ALWAYS);
+        var badge = label(state); badge.getStyleClass().addAll("receipt-pill", !read.isBlank()?"pill-read":!delivered.isBlank()?"pill-delivered":"pill-waiting");
+        var row = new HBox(10,name,spacer,badge); row.setAlignment(Pos.CENTER_LEFT); row.getStyleClass().add("detail-row"); return row;
+    }
     static void show(AccountContext a,ObjectNode request) {
-        var owner=javafx.stage.Window.getWindows().stream().filter(javafx.stage.Window::isFocused).findFirst().orElse(null);
+        var owner=Window.getWindows().stream().filter(Window::isFocused).findFirst().orElse(null);
         if(owner==null)return;
-        var v=new View(a,owner,"Message details","Delivery and read status");
-        v.show(()->v.call(request,r->{
-            for(var n:r.path("receipts"))v.body.getChildren().add(label(text(n,"username")+" — "+(text(n,"read_at").isBlank()?(text(n,"delivered_at").isBlank()?"Awaiting delivery":"Delivered"):"Read")));
-            for(var n:r.path("quotes"))v.body.getChildren().add(label("Quote: "+text(n,"quoted_excerpt")));
-            for(var n:r.path("mentions"))v.body.getChildren().add(label("Mention: "+text(n,"username")));
-            if(r.path("forwarded").asBoolean())v.body.getChildren().add(label("Forwarded message"));
-            if(v.body.getChildren().isEmpty())v.body.getChildren().add(label("No additional details"));
-        }));
+        var dialog = new Dialog<Void>(); var pane = messagingPane(dialog,owner,"Message details",490);
+        var body = messagingBody("Message details",a.title(a.current())+"  •  "+a.name());
+        var content = new VBox(10); var loading = label("Loading message details..."); content.getChildren().add(loading);
+        var scroll = new ScrollPane(content); scroll.setFitToWidth(true); scroll.setHbarPolicy(ScrollPane.ScrollBarPolicy.NEVER); scroll.getStyleClass().add("messaging-scroll");
+        scroll.setPrefViewportHeight(112); body.getChildren().add(scroll); VBox.setVgrow(scroll,Priority.ALWAYS);
+        pane.setContent(body); pane.getButtonTypes().add(ButtonType.CLOSE); styleDialogButtons(pane);
+        dialog.setOnShown(e -> a.operation(request).whenComplete((r,error) -> {
+            if(!dialog.isShowing())return;
+            content.getChildren().clear();
+            if(error!=null){content.getChildren().add(label(UiText.describe(error)));return;}
+            var delivery=detailSection("Delivery and read status");
+            for(var n:r.path("receipts"))delivery.getChildren().add(receiptRow(n));
+            if(delivery.getChildren().size()==1)delivery.getChildren().add(label("No recipient receipts available."));
+            content.getChildren().add(delivery);
+            if(r.path("quotes").size()>0){var section=detailSection("Quoted messages");for(var n:r.path("quotes")){var q=label(text(n,"quoted_excerpt"));q.getStyleClass().add("quote-card");section.getChildren().add(q);}content.getChildren().add(section);}
+            if(r.path("mentions").size()>0){var section=detailSection("Mentions");for(var n:r.path("mentions")){var tag=label("@"+text(n,"username"));tag.getStyleClass().add("forward-label");section.getChildren().add(tag);}content.getChildren().add(section);}
+            if(r.path("forwarded").asBoolean()){var section=detailSection("Forwarded message");section.getChildren().add(label("This message was forwarded from another message."));content.getChildren().add(section);}
+            content.applyCss(); content.layout(); scroll.setPrefViewportHeight(Math.max(100,Math.min(390,content.prefHeight(420)+12)));
+            pane.getScene().getWindow().sizeToScene();
+        })); dialog.show();
     }
     static void history(AccountContext account) {
         long chat=account.chatId(account.current()); if(chat==0)return;
-        var dialog=new Dialog<Void>(); dialog.setTitle("History — "+account.title(account.current()));
-        dialog.setResizable(true); dialog.getDialogPane().getStyleClass().addAll("auth-dialog","management-dialog");
-        dialog.getDialogPane().getStylesheets().add(ConversationActions.class.getResource("style.css").toExternalForm());
-        var area=new TextArea(); area.setEditable(false); area.setWrapText(true); area.setPrefSize(640,420);
-        var older=button("Older",()->{}); var newest=button("Newest",()->{});
-        var cursor=new long[]{Long.MAX_VALUE};
-        var controls=new javafx.scene.layout.HBox(8,older,newest);
-        dialog.getDialogPane().setContent(new javafx.scene.layout.VBox(8,area,controls));
-        dialog.getDialogPane().getButtonTypes().add(ButtonType.CLOSE);styleDialogButtons(dialog.getDialogPane());
-        Runnable load=()-> {
-            older.setDisable(true); newest.setDisable(true);
+        var owner=Window.getWindows().stream().filter(Window::isFocused).findFirst().orElse(null);
+        var dialog=new Dialog<Void>(); var pane=messagingPane(dialog,owner,"Conversation history",680);
+        var body=messagingBody("Conversation history",account.title(account.current())+"  •  "+account.name());
+        var history=new ListView<labnet.fx.model.ChatLine>(); history.setPrefHeight(385); history.getStyleClass().addAll("management-list","history-list"); history.setPlaceholder(label("No messages on this page"));
+        history.setCellFactory(v->new ListCell<>() {
+            @Override protected void updateItem(labnet.fx.model.ChatLine line, boolean empty){
+                super.updateItem(line,empty);setText(null);setGraphic(null);if(empty||line==null)return;
+                var name=label(line.sender().isBlank()?"System":line.sender());name.getStyleClass().add("bubble-author");
+                var time=label(line.timeText());time.getStyleClass().add("bubble-time");var spacer=new Region();HBox.setHgrow(spacer,Priority.ALWAYS);
+                var header=new HBox(8,name,spacer,time);header.setAlignment(Pos.CENTER_LEFT);
+                var refs=new VBox(4);renderReferences(refs,line);var content=label(line.body());content.getStyleClass().add("bubble-content");
+                var card=new VBox(6,header,refs,content);card.getStyleClass().addAll("history-card",line.kind()==labnet.fx.model.ChatLine.Kind.OWN?"history-own":"history-other");
+                card.prefWidthProperty().bind(javafx.beans.binding.Bindings.max(120,widthProperty().subtract(36)));card.setMaxWidth(Region.USE_PREF_SIZE);setGraphic(card);
+            }
+        });
+        var older=button("Older messages",()->{});var newest=button("Newest messages",()->{});
+        var summary=label("Loading history...");summary.getStyleClass().add("muted-label");
+        var controls=new HBox(8,older,newest); controls.setAlignment(Pos.CENTER_LEFT);
+        body.getChildren().addAll(controls,summary,history);VBox.setVgrow(history,Priority.ALWAYS);pane.setContent(body);
+        pane.getButtonTypes().add(ButtonType.CLOSE);styleDialogButtons(pane);
+        var cursor=new long[]{Long.MAX_VALUE};var pageNumber=new int[]{1};
+        Runnable load=()->{
+            older.setDisable(true);newest.setDisable(true);summary.setText("Loading history...");
             var request=JsonCodec.object("CHAT_HISTORY").put("chatId",chat).put("limit",20);
-            if(cursor[0]!=Long.MAX_VALUE) request.put("beforeMessageId",cursor[0]);
-            account.operation(request).whenComplete((page,failed)-> {
-                newest.setDisable(false);
-                if(!dialog.isShowing())return;
-                if(failed!=null){area.setText(UiText.describe(failed));return;}
-                var output=new StringBuilder(); long first=Long.MAX_VALUE;
-                try {
-                    for(var item:page.path("messages")) {
+            if(cursor[0]!=Long.MAX_VALUE)request.put("beforeMessageId",cursor[0]);
+            account.operation(request).whenComplete((page,failed)->{
+                if(!dialog.isShowing())return;newest.setDisable(false);
+                if(failed!=null){summary.setText(UiText.describe(failed));return;}
+                var lines=new ArrayList<labnet.fx.model.ChatLine>();long first=Long.MAX_VALUE;
+                try{
+                    for(var item:page.path("messages")){
                         var message=JsonCodec.read(item,labnet.protocol.ChatMessage.class);
-                        first=Math.min(first,message.messageId());
-                        var line=labnet.fx.model.ChatLine.stored(message,account.name());
-                        output.append('[').append(line.timeText()).append("] ").append(line.text()).append("\n\n");
-                        account.viewedHistory(message);
+                        first=Math.min(first,message.messageId());lines.add(labnet.fx.model.ChatLine.stored(message,account.name()));account.viewedHistory(message);
                     }
-                    area.setText(output.length()==0?"No messages":output.toString());
-                    cursor[0]=first; older.setDisable(first==Long.MAX_VALUE || !page.path("hasMore").asBoolean());
-                } catch(java.io.IOException invalid){area.setText("Invalid history response");}
+                    history.getItems().setAll(lines);if(!lines.isEmpty())history.scrollTo(lines.size()-1);
+                    boolean more=first!=Long.MAX_VALUE&&page.path("hasMore").asBoolean();cursor[0]=first;older.setDisable(!more);
+                    summary.setText("Page "+pageNumber[0]+"  •  "+lines.size()+" messages"+(more?"  •  Older messages available":"  •  Beginning of history"));
+                }catch(java.io.IOException invalid){summary.setText("Invalid history response");}
             });
         };
-        older.setOnAction(e->load.run()); newest.setOnAction(e->{cursor[0]=Long.MAX_VALUE;load.run();});
-        dialog.setOnShown(e->load.run()); dialog.show();
+        older.setOnAction(e->{pageNumber[0]++;load.run();});newest.setOnAction(e->{cursor[0]=Long.MAX_VALUE;pageNumber[0]=1;load.run();});
+        dialog.setOnShown(e->load.run());dialog.show();
     }
     static void error(Throwable failure) {
         var dialog=new Dialog<Void>(); dialog.setTitle("Unable to continue | PMS Chat");
