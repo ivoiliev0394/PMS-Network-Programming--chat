@@ -2,6 +2,7 @@ package labnet;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import labnet.files.FileService;
 import labnet.protocol.ChatMessage;
 import labnet.protocol.HistoryPage;
 import labnet.protocol.JsonCodec;
@@ -10,6 +11,7 @@ import labnet.store.StoreGateway;
 
 import java.io.*;
 import java.nio.charset.CharacterCodingException;
+import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.time.Instant;
 import java.util.*;
@@ -50,6 +52,7 @@ public final class Room implements AutoCloseable {
     private volatile boolean stopping;
     private final boolean realAccounts;
     private final labnet.store.PostgresChatStore accountStore;
+    private final FileService files;   // Step 9: only with real accounts (PostgreSQL)
 
     public Room(Map<String, byte[]> tokens) {
         this(tokens, new StoreGateway(new MemoryChatStore()));
@@ -58,24 +61,35 @@ public final class Room implements AutoCloseable {
         this(tokens, store, null);
     }
     public Room(Map<String, byte[]> tokens, StoreGateway store, labnet.store.PostgresChatStore accountStore) {
+        this(tokens, store, accountStore, accountStore == null ? null : FileService.defaultDirectory());
+    }
+    /** {@code filesDir}: where uploaded files are kept; null turns files off. */
+    public Room(Map<String, byte[]> tokens, StoreGateway store, labnet.store.PostgresChatStore accountStore, Path filesDir) {
         this.accountStore = accountStore;
         this.realAccounts = accountStore != null;
         this.tokens = new ConcurrentHashMap<>(tokens);
         this.store = store;
+        this.files = accountStore == null || filesDir == null ? null : new FileService(filesDir, store, accountStore);
         JsonCodec.encode(JsonCodec.object("READY"));   // load Jackson now, not inside the first message (~0.3 s)
     }
     public StoreGateway store() { return store; }
+    /** Null in demo (memory) mode. */
+    public FileService files() { return files; }
     public void provision(String name, byte[] token) { tokens.put(name, token); }
     public synchronized void enter(Peer peer) { connected.add(peer); }
     public void rejected() { rejected.increment(); }
     public synchronized String stats() {
         return "active=" + connected.size() + ";loggedIn=" + members.size() + ";requests=" + requests.sum()
                 + ";errors=" + errors.sum() + ";rejected=" + rejected.sum() + ";workQueued=" + workers.getQueue().size()
-                + ";" + store.stats();
+                + ";" + store.stats() + (files == null ? "" : ";uploads=" + files.activeUploads());
     }
     /** The server is shutting down: sessions closed from now on end with reason SERVER_STOP. */
     public void stopping() { stopping = true; }
-    public void close() { workers.shutdownNow(); store.close(); }
+    public void close() {
+        if (files != null) files.close();   // before the store: no disk task is left to write to it
+        workers.shutdownNow();
+        store.close();
+    }
 
     public void leave(Peer peer) { leave(peer, stopping ? "SERVER_STOP" : "DISCONNECTED"); }
     private void leave(Peer peer, String reason) {
@@ -90,6 +104,7 @@ public final class Room implements AutoCloseable {
         }
         // Only a committed open is published here; cleanup is idempotent and retried independently.
         if (session != null) store.endSession(session, reason);
+        if (files != null) files.disconnected(peer);   // its unfinished uploads are cancelled
     }
     private synchronized String login(Peer peer, String name) {
         if (peer.retired) return "SESSION_CLOSED";
@@ -173,6 +188,11 @@ public final class Room implements AutoCloseable {
                 String problem = login(peer, text(body));
                 return problem == null ? peer.send(new Frame(OK, id, EMPTY)) : error(peer, id, problem);
             }
+            if (type == FILE_PART || type == FILE_CHUNK) {   // Step 9: binary frames, see FileService
+                if (peer.name == null) return error(peer, id, "NOT_LOGGED_IN");
+                if (files == null || !peer.json) return error(peer, id, "BAD_TYPE");
+                return type == FILE_PART ? files.part(peer, id, body) : files.chunk(peer, id, body);
+            }
             if (type != USERS && type != BROADCAST && type != SEND && type != STATS && type != WORK && type != JSON)
                 return error(peer, id, "BAD_TYPE");
             if (peer.name == null) return error(peer, id, "NOT_LOGGED_IN");
@@ -240,6 +260,7 @@ public final class Room implements AutoCloseable {
                 peer.json = true;
                 ObjectNode reply = JsonCodec.object("HELLO_OK").put("protocol", 2).put("user", peer.name)
                         .put("generalChatId", store.generalChatId()).put("serverTime", Instant.now().toString());
+                if (files != null) files.describeLimits(reply);
                 return peer.send(new Frame(DATA, id, JsonCodec.encode(reply)));
             }
             case "HISTORY" -> {
@@ -253,6 +274,10 @@ public final class Room implements AutoCloseable {
                 int size = limit == null ? DEFAULT_HISTORY : limit.intValue();
                 return replyAfter(peer, id, (realAccounts ? store.write(s -> accountStore.realHistory(user, beforeId, size)) : store.read(s -> s.history(user, beforeId, size))),
                         page -> peer.send(new Frame(DATA, id, historyReply(page))));
+            }
+            case "FILE_UPLOAD_START", "FILE_UPLOAD_FINISH", "FILE_UPLOAD_CANCEL", "FILE_DOWNLOAD_OPEN" -> {
+                if (files == null || !peer.json) return error(peer, id, "BAD_TYPE");
+                return files.json(peer, id, request);
             }
             default -> {
                 if (!realAccounts || !peer.json) return error(peer,id,"BAD_TYPE");

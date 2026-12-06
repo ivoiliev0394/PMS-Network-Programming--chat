@@ -51,6 +51,29 @@ public final class PostgresChatStore implements ChatStore {
     public ConversationRepository.Result conversation(String user, com.fasterxml.jackson.databind.JsonNode request) throws SQLException {
         return database.inTransaction(c -> conversations.execute(c,user,request));
     }
+    // Step 9: attachment metadata, one transaction per call, always on a store thread (StoreGateway).
+    private final AttachmentRepository attachments = new AttachmentRepository();
+    public long startUpload(String user, String fileName, String contentType, long size, String sha256, String storagePath) throws SQLException {
+        return database.inTransaction(c -> attachments.create(c, user, fileName, contentType, size, sha256, storagePath));
+    }
+    public Void uploadReady(long id, labnet.media.Wav.Info voice) throws SQLException {
+        return database.inTransaction(c -> { attachments.ready(c, id, voice); return null; });
+    }
+    public boolean uploadFailed(long id) throws SQLException {
+        return database.inTransaction(c -> attachments.failed(c, id));
+    }
+    public AttachmentRepository.Ready finishedUpload(String user, long id) throws SQLException {
+        return database.inTransaction(c -> attachments.finished(c, user, id));
+    }
+    public java.util.List<String> abandonUploads() throws SQLException {
+        return database.inTransaction(attachments::abandon);
+    }
+    public java.util.List<String> expireFiles(int unsentMinutes) throws SQLException {
+        return database.inTransaction(c -> attachments.expire(c, unsentMinutes));
+    }
+    public AttachmentRepository.Download download(String user, long id) throws SQLException {
+        return database.inTransaction(c -> attachments.download(c, user, id));
+    }
     private final AccountRepository accounts = new AccountRepository();
 
     public boolean registerAccount(String username, String hash) throws SQLException {

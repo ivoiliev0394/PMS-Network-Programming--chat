@@ -1,6 +1,7 @@
 package labnet;
 
 import labnet.db.DbConfig;
+import labnet.files.FileService;
 import labnet.store.ChatStore;
 import labnet.store.MemoryChatStore;
 import labnet.store.PostgresChatStore;
@@ -12,6 +13,7 @@ import javax.net.ssl.SSLContext;
 import java.io.*;
 import java.net.*;
 import java.nio.channels.*;
+import java.nio.file.Path;
 import java.util.*;
 import java.util.concurrent.*;
 
@@ -46,6 +48,11 @@ public final class ChatServer implements AutoCloseable {
     }
 
     public ChatServer(int port, int udpPort, ChatStore store, boolean realAccounts) throws Exception {
+        this(port, udpPort, store, realAccounts, realAccounts ? FileService.defaultDirectory() : null);
+    }
+
+    /** {@code filesDir}: uploaded files (Step 9), used only with real accounts; the checks pass a temporary one. */
+    public ChatServer(int port, int udpPort, ChatStore store, boolean realAccounts, Path filesDir) throws Exception {
         if (realAccounts && !(store instanceof PostgresChatStore)) {
             store.close(); throw new IllegalArgumentException("Real accounts require PostgreSQL");
         }
@@ -57,7 +64,8 @@ public final class ChatServer implements AutoCloseable {
             store.close();
             throw failure;
         }
-        room = new Room(keys.tokens(), new StoreGateway(store), realAccounts ? (PostgresChatStore) store : null);
+        room = new Room(keys.tokens(), new StoreGateway(store), realAccounts ? (PostgresChatStore) store : null,
+                realAccounts ? filesDir : null);
         selector = Selector.open();
         listener = ServerSocketChannel.open();
         try {
@@ -182,6 +190,8 @@ public final class ChatServer implements AutoCloseable {
     }
 
     public String storage() { return room.store().describe(); }
+    /** Step 9 file service, or null without real accounts. */
+    public FileService files() { return room.files(); }
 
     public static void main(String[] args) throws Exception {
         var opts = new Options(args);

@@ -88,6 +88,10 @@
             <id>upgrade-tls-postgres-checks</id><phase>test</phase><goals><goal>java</goal></goals>
             <configuration><mainClass>labnet.demo.UpgradeDemo</mainClass></configuration>
           </execution>
+          <execution>
+            <id>file-transfer-checks</id><phase>test</phase><goals><goal>java</goal></goals>
+            <configuration><mainClass>labnet.demo.FileTransferDemo</mainClass></configuration>
+          </execution>
         </executions>
       </plugin>
     </plugins>

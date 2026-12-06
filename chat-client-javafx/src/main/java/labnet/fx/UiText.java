@@ -48,7 +48,16 @@ public final class UiText {
             entry("IN_FLIGHT", "Requests are still pending"),
             entry("SESSION_CLOSED", "Session is closed"),
             entry("EXPIRED", "Request expired before execution"),
-            entry("FAILED", "Server could not process the request"));
+            entry("FAILED", "Server could not process the request"),
+            // Step 9: files and voice messages
+            entry("FILE_TOO_LARGE", "The file is larger than the server allows"),
+            entry("UPLOAD_LIMIT", "Two uploads are already running — wait for one to finish"),
+            entry("UPLOAD_NOT_FOUND", "The upload is no longer active — send the file again"),
+            entry("FILE_PART_INVALID", "A part of the file was rejected"),
+            entry("FILE_INCOMPLETE", "The file was not uploaded completely"),
+            entry("FILE_INTEGRITY", "File check failed (SHA-256 mismatch)"),
+            entry("BAD_VOICE", "Not a valid voice recording (WAV)"),
+            entry("FILE_NOT_READY", "The file is not ready yet"));
 
     private UiText() {}
 
@@ -71,6 +80,8 @@ public final class UiText {
         Throwable e = error;
         while ((e instanceof CompletionException || e instanceof ExecutionException) && e.getCause() != null)
             e = e.getCause();
+        if (e instanceof java.util.concurrent.CancellationException) return "Cancelled";
+        if (e instanceof java.nio.file.AccessDeniedException) return "Access denied to the file";
         if (e instanceof ChatService.ServerError server)
             return CODES.getOrDefault(server.code(), "Server error: " + server.code());
         if (e instanceof ChatService.UnknownOutcome) return "No confirmation — outcome unknown";
@@ -87,6 +98,19 @@ public final class UiText {
         if (message != null && message.startsWith("No demo credential"))
             return "No demo token for this account (create one using /user on the server console)";
         return "Unexpected error (" + e.getClass().getSimpleName() + ")";
+    }
+
+    /** 900 B, 12.5 KB, 3.4 MB (1 KB = 1024 bytes). */
+    public static String size(long bytes) {
+        if (bytes < 1024) return bytes + " B";
+        if (bytes < 1024 * 1024) return String.format(java.util.Locale.ROOT, "%.1f KB", bytes / 1024.0);
+        return String.format(java.util.Locale.ROOT, "%.1f MB", bytes / (1024.0 * 1024));
+    }
+
+    /** 75 000 ms → 1:15. */
+    public static String duration(long millis) {
+        long seconds = Math.max(0, millis) / 1000;
+        return seconds / 60 + ":" + String.format(java.util.Locale.ROOT, "%02d", seconds % 60);
     }
 
     /** {@code delivered=3;failed=0} → “Delivered to 3, failed: 0”. */

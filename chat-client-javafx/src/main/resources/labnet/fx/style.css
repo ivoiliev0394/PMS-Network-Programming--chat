@@ -333,3 +333,23 @@
 .history-card { -fx-padding: 10 12; -fx-background-radius: 9; -fx-border-radius: 9; -fx-border-color: #d5e5db; }
 .history-own { -fx-background-color: #e2f2e7; }
 .history-other { -fx-background-color: #ffffff; }
+
+/* Step 9: files and voice messages */
+.composer-danger { -fx-text-fill: #9d3931; -fx-border-color: #e5c2ba; -fx-background-color: #fff8f6; }
+.composer-danger:hover { -fx-background-color: #f9e4df; }
+.transfers-box { -fx-padding: 0 0 4 0; }
+.transfer-row { -fx-background-color: #f8fcf9; -fx-background-radius: 8; -fx-border-color: #c5dfcc; -fx-border-radius: 8; -fx-padding: 6 10; }
+.transfer-name { -fx-font-weight: bold; -fx-text-fill: #214d37; }
+.transfer-detail, .file-meta { -fx-font-size: 11px; -fx-text-fill: #546e60; }
+.transfer-failed { -fx-text-fill: #9e332b; -fx-font-weight: bold; }
+.transfer-action, .file-action { -fx-font-size: 12px; -fx-font-weight: bold; -fx-text-fill: #24543c; -fx-background-color: #ffffff; -fx-border-color: #a7cdb4; -fx-background-radius: 7; -fx-border-radius: 7; -fx-padding: 5 11; -fx-cursor: hand; }
+.transfer-action:hover, .file-action:hover { -fx-background-color: #d3ebdc; }
+.file-action:disabled { -fx-opacity: 0.45; }
+.file-card, .voice-card { -fx-padding: 4 0 2 0; -fx-min-width: 230; }
+.file-badge { -fx-background-color: #2f9c63; -fx-text-fill: #ffffff; -fx-font-size: 11px; -fx-font-weight: bold; -fx-background-radius: 7; -fx-min-width: 44; -fx-min-height: 44; -fx-alignment: center; }
+.file-name { -fx-font-size: 14px; -fx-font-weight: bold; -fx-text-fill: #193c2e; }
+.voice-play { -fx-font-family: "Segoe UI Symbol", "Segoe UI", sans-serif; -fx-font-size: 14px; -fx-text-fill: #ffffff; -fx-background-color: #2f9c63; -fx-background-radius: 22; -fx-min-width: 40; -fx-min-height: 40; -fx-max-width: 40; -fx-max-height: 40; -fx-padding: 0; -fx-cursor: hand; }
+.voice-play:hover { -fx-background-color: #278452; }
+.voice-play:disabled { -fx-opacity: 0.45; }
+.file-card .progress-bar, .voice-card .progress-bar, .transfer-row .progress-bar { -fx-accent: #2f9c63; -fx-pref-height: 8; }
+.voice-progress > .track { -fx-background-color: #e1efe6; }

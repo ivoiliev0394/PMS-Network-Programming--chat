@@ -1,0 +1,391 @@
+package labnet.client;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import labnet.Frame;
+import labnet.media.Wav;
+import labnet.protocol.JsonCodec;
+
+import java.io.IOException;
+import java.io.InputStream;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
+import java.nio.file.*;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.ArrayDeque;
+import java.util.HexFormat;
+import java.util.Locale;
+import java.util.Objects;
+import java.util.concurrent.*;
+
+/**
+ * Step 9: sends and fetches files in parts over an online {@link ChatService} (see docs/PROTOCOL.md).
+ *
+ * <p>Every transfer runs on a virtual thread of its own and keeps at most two parts on the way; all transfers
+ * of one account share two of the four in-flight slots, so chat messages are never stuck behind a file.
+ * A part whose reply is lost is simply sent again: the server writes it to the same place. Progress and the
+ * result arrive on the service's callbacks executor (the JavaFX thread in the UI).
+ */
+public final class FileTransfer<T> {
+    /** Requests of all transfers of one account on the way at the same time (of the four allowed). */
+    public static final int MAX_FILE_REQUESTS = 2;
+    static final int WINDOW = 2, ATTEMPTS = 3;
+    static final long PROGRESS_EVERY_MS = 100, RETRY_PAUSE_MS = 250;
+
+    /** Called on the callbacks executor with the bytes done so far and the total size. */
+    public interface Progress { void update(long done, long total); }
+
+    /** A finished upload: send it with MESSAGE_SEND {@code attachmentId}. */
+    public record Uploaded(long attachmentId, String fileName, long size, String sha256, Integer durationMs) {}
+
+    /** What FILE_DOWNLOAD_OPEN said about the file. */
+    public record Remote(long attachmentId, String fileName, String contentType, long size, String sha256) {}
+
+    private final CompletableFuture<T> result;
+    private volatile Thread worker;
+    private volatile boolean cancelled;
+
+    private FileTransfer(ChatService service, String name, Work<T> work) {
+        var outcome = new CompletableFuture<T>();
+        result = service.deliver(outcome);
+        worker = Thread.ofVirtual().name(name).unstarted(() -> {
+            try { outcome.complete(work.run(this)); }
+            catch (Throwable failure) {
+                outcome.completeExceptionally(cancelled ? new CancellationException("Transfer cancelled") : unwrap(failure));
+            }
+        });
+        worker.start();
+    }
+
+    private interface Work<T> { T run(FileTransfer<T> transfer) throws Exception; }
+
+    /** Completes on the callbacks executor; a cancelled transfer ends with {@link CancellationException}. */
+    public CompletableFuture<T> result() { return result; }
+
+    /** Stops the transfer; an unfinished upload is cancelled on the server too, a partial download deleted. */
+    public void cancel() {
+        cancelled = true;
+        Thread running = worker;
+        if (running != null) running.interrupt();
+    }
+
+    public boolean cancelled() { return cancelled; }
+
+    // ---------------------------------------------------------------- upload
+
+    /**
+     * Uploads {@code file}: FILE_UPLOAD_START, the parts, FILE_UPLOAD_FINISH. The message itself is sent
+     * afterwards with the returned attachment id.
+     *
+     * @param contentType a MIME type, or null to guess it from the file name
+     * @param voice       a voice message: the file must be a WAV ({@link Wav}) and the server reads its duration
+     */
+    public static FileTransfer<Uploaded> upload(ChatService service, Path file, String contentType, boolean voice,
+                                                Progress progress) {
+        return new FileTransfer<>(service, "file-upload-" + service.name(),
+                transfer -> transfer.sendFile(service, file, contentType, voice, progress));
+    }
+
+    private Uploaded sendFile(ChatService service, Path file, String requestedType, boolean voice, Progress progress)
+            throws Exception {
+        long limit = service.maxFileBytes();
+        int partBytes = service.filePartBytes();
+        if (limit <= 0 || partBytes <= 0) throw new ChatService.LocalReject("The server does not accept files");
+        if (!Files.isRegularFile(file)) throw new ChatService.LocalReject("Not a file");
+        long size = Files.size(file);
+        if (size == 0) throw new ChatService.LocalReject("The file is empty");
+        if (size > limit) throw new ChatService.ServerError("FILE_TOO_LARGE");
+        String type = voice ? Wav.CONTENT_TYPE : contentType(file, requestedType);
+        String sha256 = sha256(file);
+        ObjectNode start = JsonCodec.object("FILE_UPLOAD_START").put("fileName", file.getFileName().toString())
+                .put("contentType", type).put("size", size).put("sha256", sha256);
+        if (voice) start.put("voice", true);
+        // START is not repeated after an unknown outcome: it would open a second upload. BUSY means it did not run.
+        JsonNode ready = retry(service, () -> json(service, start, "FILE_UPLOAD_READY"), false);
+        long uploadId = ready.path("uploadId").asLong();
+        int serverPart = ready.path("partBytes").asInt(), parts = ready.path("parts").asInt();
+        if (serverPart <= 0 || parts != (int) ((size + serverPart - 1) / serverPart))
+            throw new IOException("Unexpected FILE_UPLOAD_READY");
+        try {
+            var meter = new Meter(service, progress, size);
+            try (var channel = FileChannel.open(file, StandardOpenOption.READ)) {
+                var window = new ArrayDeque<Pending>();
+                for (int part = 0; part < parts; part++) {
+                    if (window.size() == WINDOW) settle(service, window.poll(), meter);
+                    window.add(sendPart(service, channel, uploadId, part, serverPart, size));
+                }
+                while (!window.isEmpty()) settle(service, window.poll(), meter);
+            }
+            ObjectNode finish = JsonCodec.object("FILE_UPLOAD_FINISH").put("uploadId", uploadId);
+            JsonNode done = retry(service, () -> json(service, finish, "FILE_UPLOAD_DONE"), true);
+            meter.finish();
+            JsonNode duration = done.get("durationMs");
+            return new Uploaded(done.path("attachmentId").asLong(), done.path("fileName").asText(), done.path("size").asLong(),
+                    done.path("sha256").asText(), duration == null || duration.isNull() ? null : duration.asInt());
+        } catch (Exception failure) {
+            // Best effort; the server also cancels it when the connection closes or stays idle.
+            if (service.state() == ChatService.State.ONLINE)
+                service.requestJson(JsonCodec.object("FILE_UPLOAD_CANCEL").put("uploadId", uploadId));
+            throw failure;
+        }
+    }
+
+    /** One part on the way; resent with the same index if its outcome is unknown. */
+    private final class Pending {
+        final Callable<CompletableFuture<Frame>> send;
+        final long bytes;
+        CompletableFuture<Frame> reply;
+
+        Pending(Callable<CompletableFuture<Frame>> send, long bytes) throws Exception {
+            this.send = send;
+            this.bytes = bytes;
+            reply = send.call();
+        }
+    }
+
+    private Pending sendPart(ChatService service, FileChannel channel, long uploadId, int part, int partBytes, long size)
+            throws Exception {
+        int length = (int) Math.min(partBytes, size - (long) part * partBytes);
+        var body = ByteBuffer.allocate(Long.BYTES + Integer.BYTES + length).putLong(uploadId).putInt(part);
+        long position = (long) part * partBytes;
+        while (body.hasRemaining()) {
+            int read = channel.read(body, position);
+            if (read < 0) throw new IOException("The file changed while it was sent");
+            position += read;
+        }
+        byte[] frame = body.array();
+        return new Pending(() -> slotted(service, Frame.FILE_PART, frame, Frame.OK), length);
+    }
+
+    private void settle(ChatService service, Pending pending, Meter meter) throws Exception {
+        for (int attempt = 1; ; attempt++) {
+            try {
+                pending.reply.get();
+                meter.add(pending.bytes);
+                return;
+            } catch (ExecutionException failed) {
+                Throwable cause = unwrap(failed);
+                if (attempt >= ATTEMPTS || !retryable(service, cause, true)) throw asException(cause);
+                pause(attempt);
+                pending.reply = pending.send.call();
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- download
+
+    /** FILE_DOWNLOAD_OPEN and then the chunks into {@code target}; the SHA-256 is checked before the move. */
+    public static FileTransfer<Path> download(ChatService service, long attachmentId, Path target, Progress progress) {
+        return new FileTransfer<>(service, "file-download-" + service.name(),
+                transfer -> transfer.fetch(service, attachmentId, target, progress));
+    }
+
+    /** Asks only for the description (name, type, size), e.g. before a save dialog. */
+    public static CompletableFuture<Remote> describe(ChatService service, long attachmentId) {
+        return service.deliver(service.requestJson(open(attachmentId)).thenApply(reply -> {
+            try { return remote(reply); }
+            catch (IOException malformed) { throw new CompletionException(malformed); }
+        }));
+    }
+
+    private static ObjectNode open(long attachmentId) {
+        return JsonCodec.object("FILE_DOWNLOAD_OPEN").put("attachmentId", attachmentId);
+    }
+
+    private static Remote remote(JsonNode reply) throws IOException {
+        if (!"FILE_DOWNLOAD_READY".equals(reply.path("type").asText())) throw new IOException("Unexpected reply");
+        return new Remote(reply.path("attachmentId").asLong(), reply.path("fileName").asText(),
+                reply.path("contentType").asText(), reply.path("size").asLong(), reply.path("sha256").asText());
+    }
+
+    private Path fetch(ChatService service, long attachmentId, Path target, Progress progress) throws Exception {
+        if (service.maxFileBytes() <= 0) throw new ChatService.LocalReject("The server does not send files");
+        JsonNode ready = retry(service, () -> json(service, open(attachmentId), "FILE_DOWNLOAD_READY"), true);
+        Remote file = remote(ready);
+        int partBytes = ready.path("partBytes").asInt();
+        if (file.size() <= 0 || partBytes <= 0 || !file.sha256().matches("[0-9a-f]{64}"))
+            throw new IOException("Unexpected FILE_DOWNLOAD_READY");
+        Path folder = target.toAbsolutePath().getParent();
+        Files.createDirectories(folder);
+        Path temporary = Files.createTempFile(folder, ".pms-", ".part");
+        boolean moved = false;
+        try {
+            var digest = MessageDigest.getInstance("SHA-256");
+            var meter = new Meter(service, progress, file.size());
+            try (var channel = FileChannel.open(temporary, StandardOpenOption.WRITE)) {
+                var window = new ArrayDeque<Pending>();
+                long next = 0, written = 0;
+                while (next < file.size() || !window.isEmpty()) {
+                    while (next < file.size() && window.size() < WINDOW) {
+                        int length = (int) Math.min(partBytes, file.size() - next);
+                        byte[] request = ByteBuffer.allocate(2 * Long.BYTES + Integer.BYTES)
+                                .putLong(attachmentId).putLong(next).putInt(length).array();
+                        window.add(new Pending(() -> slotted(service, Frame.FILE_CHUNK, request, Frame.DATA), length));
+                        next += length;
+                    }
+                    Pending oldest = window.poll();
+                    byte[] bytes = chunk(service, oldest);
+                    if (bytes.length != oldest.bytes) throw new IOException("Unexpected chunk length");
+                    digest.update(bytes);   // the chunks are taken in order, so the hash is too
+                    var buffer = ByteBuffer.wrap(bytes);
+                    while (buffer.hasRemaining()) written += channel.write(buffer, written);
+                    meter.add(bytes.length);
+                }
+            }
+            if (!HexFormat.of().formatHex(digest.digest()).equals(file.sha256()))
+                throw new ChatService.ServerError("FILE_INTEGRITY");
+            move(temporary, target);
+            moved = true;
+            meter.finish();
+            return target;
+        } finally {
+            if (!moved) Files.deleteIfExists(temporary);
+        }
+    }
+
+    private byte[] chunk(ChatService service, Pending pending) throws Exception {
+        for (int attempt = 1; ; attempt++) {
+            try { return pending.reply.get().body(); }
+            catch (ExecutionException failed) {
+                Throwable cause = unwrap(failed);
+                if (attempt >= ATTEMPTS || !retryable(service, cause, true)) throw asException(cause);
+                pause(attempt);
+                pending.reply = pending.send.call();
+            }
+        }
+    }
+
+    private static void move(Path from, Path to) throws IOException {
+        try { Files.move(from, to, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE); }
+        catch (AtomicMoveNotSupportedException otherDisk) { Files.move(from, to, StandardCopyOption.REPLACE_EXISTING); }
+    }
+
+    // ---------------------------------------------------------------- shared
+
+    /** Sends one file request inside the account's shared slots; the slot is free again with the reply. */
+    private CompletableFuture<Frame> slotted(ChatService service, int type, byte[] body, int expected)
+            throws InterruptedException {
+        if (cancelled) throw new InterruptedException("cancelled");
+        service.fileSlots.acquire();
+        CompletableFuture<Frame> reply;
+        try { reply = service.request(type, body, expected); }
+        catch (RuntimeException failure) { service.fileSlots.release(); throw failure; }
+        return reply.whenComplete((frame, failure) -> service.fileSlots.release());
+    }
+
+    private JsonNode json(ChatService service, ObjectNode request, String expected) throws Exception {
+        if (cancelled) throw new InterruptedException("cancelled");
+        JsonNode reply;
+        try { reply = service.requestJson(request).get(); }
+        catch (ExecutionException failed) { throw asException(unwrap(failed)); }
+        if (!expected.equals(reply.path("type").asText())) throw new IOException("Unexpected reply " + reply.path("type").asText());
+        return reply;
+    }
+
+    private interface Step<V> { V call() throws Exception; }
+
+    /** A few attempts for refusals that did nothing (BUSY, full outbox) and, if {@code idempotent}, lost replies. */
+    private <V> V retry(ChatService service, Step<V> step, boolean idempotent) throws Exception {
+        for (int attempt = 1; ; attempt++) {
+            try { return step.call(); }
+            catch (InterruptedException stop) { throw stop; }
+            catch (Exception failure) {
+                if (attempt >= ATTEMPTS + 2 || !retryable(service, failure, idempotent)) throw failure;
+                pause(attempt);
+            }
+        }
+    }
+
+    private static boolean retryable(ChatService service, Throwable failure, boolean idempotent) {
+        if (service.state() != ChatService.State.ONLINE) return false;
+        if (failure instanceof ChatService.ServerError error) return "BUSY".equals(error.code());
+        if (failure instanceof ChatService.LocalReject reject)
+            return reject.getMessage().startsWith("Too many pending") || reject.getMessage().startsWith("Request was not sent");
+        return idempotent && failure instanceof ChatService.UnknownOutcome;
+    }
+
+    private void pause(int attempt) throws InterruptedException {
+        if (cancelled) throw new InterruptedException("cancelled");
+        Thread.sleep(RETRY_PAUSE_MS * attempt);
+    }
+
+    /** Progress at most every 100 ms, and always at the end. */
+    private final class Meter {
+        final ChatService service;
+        final Progress progress;
+        final long total;
+        long done, last;
+
+        Meter(ChatService service, Progress progress, long total) {
+            this.service = service; this.progress = progress; this.total = total;
+            report();
+        }
+
+        void add(long bytes) {
+            done += bytes;
+            long now = System.nanoTime();
+            if (now - last >= TimeUnit.MILLISECONDS.toNanos(PROGRESS_EVERY_MS)) report();
+        }
+
+        void finish() { done = total; report(); }
+
+        private void report() {
+            last = System.nanoTime();
+            if (progress == null || cancelled) return;
+            long value = done;
+            service.post(() -> progress.update(value, total));
+        }
+    }
+
+    /** The given type when it is a valid MIME type, else a guess from the extension, else application/octet-stream. */
+    static String contentType(Path file, String requested) {
+        // The own table first: the operating system's guess differs between machines (zip on Windows, for example).
+        String type = requested != null ? requested : guess(file.getFileName().toString().toLowerCase(Locale.ROOT));
+        if ("application/octet-stream".equals(type)) {
+            try { type = Objects.requireNonNullElse(Files.probeContentType(file), type); }
+            catch (IOException unknown) { /* keep application/octet-stream */ }
+        }
+        type = type.strip().toLowerCase(Locale.ROOT);
+        return type.length() <= 127 && type.matches("[a-z0-9][a-z0-9.+-]*/[a-z0-9][a-z0-9.+-]*")
+                ? type : "application/octet-stream";
+    }
+
+    private static String guess(String name) {
+        int dot = name.lastIndexOf('.');
+        return switch (dot < 0 ? "" : name.substring(dot + 1)) {
+            case "png" -> "image/png";
+            case "jpg", "jpeg" -> "image/jpeg";
+            case "gif" -> "image/gif";
+            case "webp" -> "image/webp";
+            case "pdf" -> "application/pdf";
+            case "txt", "log", "md" -> "text/plain";
+            case "wav" -> "audio/wav";
+            case "zip" -> "application/zip";
+            case "docx" -> "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+            default -> "application/octet-stream";
+        };
+    }
+
+    public static String sha256(Path file) throws IOException {
+        try (InputStream in = Files.newInputStream(file)) {
+            var digest = MessageDigest.getInstance("SHA-256");
+            byte[] buffer = new byte[64 * 1024];
+            for (int read; (read = in.read(buffer)) > 0; ) digest.update(buffer, 0, read);
+            return HexFormat.of().formatHex(digest.digest());
+        } catch (NoSuchAlgorithmException impossible) {
+            throw new IllegalStateException(impossible);
+        }
+    }
+
+    private static Exception asException(Throwable failure) {
+        return failure instanceof Exception exception ? exception : new ExecutionException(failure);
+    }
+
+    private static Throwable unwrap(Throwable error) {
+        Throwable current = error;
+        while ((current instanceof CompletionException || current instanceof ExecutionException)
+                && current.getCause() != null) current = current.getCause();
+        return current;
+    }
+}

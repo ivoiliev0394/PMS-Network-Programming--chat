@@ -21,6 +21,7 @@ import java.util.Objects;
 public final class ChatApplication extends Application {
     private List<String> names = DemoKeys.NAMES;
     private AccountManager accounts;
+    private MainController controller;
     private List<String> remembered=List.of();
 
     /** Runs on the launcher thread before start(), so reading .local/tls never holds the JavaFX thread. */
@@ -46,7 +47,7 @@ public final class ChatApplication extends Application {
         FXMLLoader loader = new FXMLLoader(
                 Objects.requireNonNull(ChatApplication.class.getResource("main.fxml")));
         loader.setControllerFactory(type -> {
-            if (type == MainController.class) return new MainController(accounts);
+            if (type == MainController.class) return controller = new MainController(accounts);
             throw new IllegalArgumentException("Unexpected controller " + type);
         });
         Parent content = loader.load();
@@ -63,6 +64,7 @@ public final class ChatApplication extends Application {
 
     @Override
     public void stop() {
+        if (controller != null) controller.close();   // voice player and a running recording
         if (accounts != null) {
             if(accounts.real()) try {
                 java.util.prefs.Preferences.userNodeForPackage(ChatApplication.class).put("accounts",String.join(",",accounts.accounts().stream().map(labnet.fx.model.AccountContext::name).toList()));

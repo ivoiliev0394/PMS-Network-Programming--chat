@@ -1,4 +1,4 @@
-# PostgreSQL — схема и работа (стъпки 1–8)
+# PostgreSQL — схема и работа (стъпки 1–9)
 
 [Главен README](../README.md) · [Step 4](steps/STEP_04.md) · [Тестове](TESTING.md)
 
@@ -33,8 +33,9 @@ CREATE DATABASE pms_chat_test OWNER pms_test;
 | V3 | Account passwords — формат на password hash, допуска NULL за legacy |
 | V4 | Message request hash — fingerprint за надеждно изпращане |
 | V5 | Personal chat deletion — `chat_settings.cleared_through_id` и `message_hidden` |
+| V6 | Message attachments — `messages.attachment_id`, `voice_messages` с ключ по attachment (Step 9) |
 
-V1–V2 са запазени, V3–V5 надграждат. Стъпка 8 използва съществуващата схема. Не редактирайте вече приложени миграции. Следващите промени се правят с нова миграция при необходимост.
+V1–V2 са запазени, V3–V6 надграждат. Стъпка 8 използва съществуващата схема; стъпка 9 добавя V6 без нови таблици. Не редактирайте вече приложени миграции. Следващите промени се правят с нова миграция при необходимост.
 
 ## Таблици и използване
 
@@ -47,7 +48,8 @@ V1–V2 са запазени, V3–V5 надграждат. Стъпка 8 из
 | Разговори | `chats`, `chat_members`, `chat_settings` |
 | Съобщения | `messages`, `message_quotes`, `message_forwards`, `message_mentions`, `message_receipts`, `message_hidden` |
 | Известия | `notifications`, `notification_settings` |
-| Предвидени функции | `attachments`, `voice_messages`, `calls`, `call_participants`, `user_presence`, `user_status_messages` |
+| Файлове и глас (Step 9) | `attachments`, `voice_messages` |
+| Предвидени функции | `calls`, `call_participants`, `user_presence`, `user_status_messages` |
 | Миграции | `flyway_schema_history` |
 
 Наличието на таблица не означава, че съответната функция е реализирана. Известия за mention се записват, но отделен пълен център за известия и настройки предстоят.
@@ -62,7 +64,7 @@ V1–V2 са запазени, V3–V5 надграждат. Стъпка 8 из
 - Офлайн получател: съобщение се записва в `messages`, след което се възстановява от историята/събитията при достъп.
 - `client_message_id` е UUID; идентична заявка от същия автор връща съществуващия ID, различен fingerprint се отказва. `request_hash` е SHA-256 върху съдържание и параметри на заявката, не парола.
 - `message_receipts` пази `delivered_at` и `read_at`. Sent означава запис, не доставка.
-- Delete for me: `message_hidden`; Delete conversation for me: cutoff в `chat_settings`; Delete for everyone: `messages.deleted_at` за собствено текстово съобщение. Цитати/препратени копия могат да останат. Изтриването на група е операция на Owner.
+- Delete for me: `message_hidden`; Delete conversation for me: cutoff в `chat_settings`; Delete for everyone: `messages.deleted_at` за собствено съобщение (текст, файл или глас). Цитати/препратени копия могат да останат. Изтриването на група е операция на Owner.
 
 ## Безопасни проверки (pgAdmin)
 
@@ -83,7 +85,13 @@ SELECT * FROM message_receipts;
 SELECT * FROM message_mentions;
 SELECT * FROM message_quotes;
 SELECT * FROM message_forwards;
+
+SELECT id, file_name, content_type, size_bytes, status, message_id, created_at
+FROM attachments ORDER BY id DESC LIMIT 20;
+SELECT * FROM voice_messages;
 ```
+
+Файловете на Step 9 са на диска в `PMS_FILES_DIR` (по подразбиране `.local/files`) с имена `<storage_path>.bin`; в базата са само метаданните. Архивът на базата не съдържа самите файлове.
 
 В локалната приемателна проверка на Step 8 Retry записът е един, `id=99`. На друга база ID е различен. Не публикувайте лични данни или записи с пароли; проверявайте хешове само като наличие/формат, без показване на стойността.
 

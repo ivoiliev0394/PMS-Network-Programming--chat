@@ -1,6 +1,6 @@
-# LabNet — мрежов протокол (актуален до Step 8)
+# LabNet — мрежов протокол (актуален до Step 9)
 
-[Главен README](../README.md) · [Step 1](steps/STEP_01.md) · [Step 8](steps/STEP_08.md)
+[Главен README](../README.md) · [Step 1](steps/STEP_01.md) · [Step 8](steps/STEP_08.md) · [Step 9](steps/STEP_09.md)
 
 ## Транспорт и рамкиране
 
@@ -41,7 +41,7 @@ version (1 B) | type (1 B) | length (4 B) | requestId (8 B) | body
 | GROUP_MEMBERS / GROUP_LEAVE / GROUP_DELETE | chatId |
 | GROUP_ADD / GROUP_REMOVE / GROUP_TRANSFER | chatId, username |
 | GROUP_ROLE | chatId, username, role |
-| MESSAGE_SEND | chatId, clientMessageId, content или forwardId; quotes (optional) |
+| MESSAGE_SEND | chatId, clientMessageId, content или forwardId или attachmentId; quotes (optional) |
 | MESSAGE_ACK | messageId, read (boolean) |
 | MESSAGE_DETAILS / MESSAGE_HIDE / MESSAGE_DELETE | messageId |
 | CHAT_CLEAR | chatId |
@@ -63,6 +63,24 @@ version (1 B) | type (1 B) | length (4 B) | requestId (8 B) | body
 
 Цитати до 5 видими съобщения от целевия чат, откъс до 500 символа; forward копира текст от видим източник. Текст до 4096 UTF-8 bytes. Mention разпознава `@username` с допустими граници и съпоставя с член на чата; за собствено споменаване няма известие към себе си. `CHAT_HISTORY` връща `HISTORY_PAGE` с messages и hasMore; по подразбиране 20, максимум 100, ограничено и от бюджет на JSON отговора. Редът е хронологичен в страницата; курсорът е най-старият ID от предходната страница.
 
+## Файлове и гласови съобщения (Step 9)
+
+Само в реалния режим и след `HELLO`. `HELLO_OK` обявява лимитите: `maxFileBytes` (26 214 400 = 25 MiB) и `filePartBytes` (32 768). Демо режимът няма тези полета и отговаря `BAD_TYPE`.
+
+| Заявка | Тяло | Отговор |
+|---|---|---|
+| `JSON` FILE_UPLOAD_START | fileName, contentType, size (1…maxFileBytes), sha256 (64 hex, малки букви), voice (optional) | `FILE_UPLOAD_READY` uploadId, partBytes, parts |
+| `FILE_PART` 0x31 | uploadId (8 B) \| part (4 B) \| байтове | `OK` |
+| `JSON` FILE_UPLOAD_FINISH | uploadId | `FILE_UPLOAD_DONE` attachmentId, fileName, size, sha256, durationMs (само за глас) |
+| `JSON` FILE_UPLOAD_CANCEL | uploadId | `OK` (и ако качването вече не съществува) |
+| `JSON` MESSAGE_SEND | chatId, clientMessageId, attachmentId (без content) | `MESSAGE_ACCEPTED`, message.kind = FILE или VOICE |
+| `JSON` FILE_DOWNLOAD_OPEN | attachmentId | `FILE_DOWNLOAD_READY` attachmentId, fileName, contentType, size, sha256, partBytes |
+| `FILE_CHUNK` 0x32 | attachmentId (8 B) \| offset (8 B) \| length (4 B, 1…partBytes) | `DATA` със суровите байтове |
+
+Части: номерирани от 0, всички по `partBytes` освен последната; `parts = ceil(size / partBytes)`. Повторена част се записва на същото място, затова при неизвестен резултат се изпраща отново. Сървърът записва в `.part` файл, при FINISH проверява размера и SHA-256, за глас чете WAV заглавието (PCM 8/16 bit, 1–2 канала, 8–192 kHz, до 15 минути) и тогава преименува на `.bin`. Повторен FINISH връща същия `FILE_UPLOAD_DONE` от базата.
+
+Ограничения на връзка: 2 едновременни качвания, 16 разрешения за изтегляне (най-старото отпада), качването спира след 2 минути без част и при затваряне на връзката. Изпращането с attachmentId е позволено само на качилия файла; съобщението има content = името на файла или `Voice message (m:ss)` и поле `attachment` {attachmentId, fileName, contentType, size, sha256, durationMs, codec, sampleRate}. Препращане на FILE/VOICE използва същия attachment. Изтегляне е позволено, ако потребителят вижда поне едно съобщение с този файл; за непознат id отговорът също е `FORBIDDEN`.
+
 ## Грешки и повторни опити
 
 | Код | Значение |
@@ -73,5 +91,10 @@ version (1 B) | type (1 B) | length (4 B) | requestId (8 B) | body
 | CLIENT_ID_CONFLICT | UUID с несъвпадащ fingerprint |
 | MESSAGE_DELETED | Оригиналът вече е изтрит |
 | FAILED / BUSY / EXPIRED | Временна или обща грешка на обработката, допустима за Retry в текущия клиент |
+| FILE_TOO_LARGE / UPLOAD_LIMIT | Над лимита за размер / вече 2 качвания на тази връзка |
+| UPLOAD_NOT_FOUND | Качването не е активно (отказано, прекъснато, чужда връзка) |
+| FILE_PART_INVALID / FILE_INCOMPLETE | Номер или дължина на част / FINISH преди всички части |
+| FILE_INTEGRITY / BAD_VOICE | SHA-256 или размерът не съвпадат / не е валиден WAV за глас |
+| FILE_NOT_READY | Файлът не е READY (още се качва, отказан или изтекъл) |
 
 При неизвестен резултат повторете същата заявка, не генерирайте нов UUID. `AccountContext` запазва временните неуспехи и отстранява окончателните откази; тестовата симулация е премахната. Съхранение на чакащите заявки през рестарт на клиента не е реализирано.

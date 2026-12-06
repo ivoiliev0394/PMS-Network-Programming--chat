@@ -109,7 +109,8 @@ public final class ConversationRepository {
             if("PRIVATE".equals(rs.getString(1))) privateAccess(c,me,rs.getLong(2)==me?rs.getLong(3):rs.getLong(2));
         }
     }
-    private static String visibleMessage(String alias,String user) {
+    /** Also used by {@link AttachmentRepository#download}: a file can be downloaded only through a visible message. */
+    static String visibleMessage(String alias,String user) {
         return "("+alias+".deleted_at IS NULL AND "+alias+".id>coalesce((SELECT s.cleared_through_id FROM chat_settings s WHERE s.chat_id="+alias+".chat_id AND s.user_id="+user+"),0) AND NOT EXISTS (SELECT 1 FROM message_hidden h WHERE h.message_id="+alias+".id AND h.user_id="+user+"))";
     }
     private static long visibleChat(Connection c,long me,long id) throws SQLException {
@@ -297,7 +298,7 @@ public final class ConversationRepository {
             case "MESSAGE_SEND" -> { return send(c,me,username,n); }
             case "MESSAGE_DELETE" -> {
                 fields(n,"messageId"); long id=number(n,"messageId");
-                long chat=scalar(c,"SELECT chat_id FROM messages WHERE id=? AND sender_id=? AND kind='TEXT'",id,me); role(c,chat,me);
+                long chat=scalar(c,"SELECT chat_id FROM messages WHERE id=? AND sender_id=? AND kind IN ('TEXT','FILE','VOICE')",id,me); role(c,chat,me);
                 update(c,"UPDATE messages SET deleted_at=coalesce(deleted_at,now()) WHERE id=? AND sender_id=?",id,me);
                 return new Result(ok(),null,List.of(),JsonCodec.object("MESSAGE_DELETED").put("messageId",id),members(c,chat));
             }
@@ -321,13 +322,22 @@ public final class ConversationRepository {
     }
     private static final Pattern MENTION=Pattern.compile("(?<![A-Za-z0-9_@-])@([A-Za-z0-9_-]{1,24})(?![A-Za-z0-9_-])");
     private Result send(Connection c,long me,String username,JsonNode n) throws SQLException {
-        fields(n,"chatId","clientMessageId","content","quotes","forwardId");
+        fields(n,"chatId","clientMessageId","content","quotes","forwardId","attachmentId");
         long chat=number(n,"chatId"); canSend(c,chat,me);
         UUID uuid; try { uuid=UUID.fromString(text(n,"clientMessageId",36)); } catch(IllegalArgumentException ex) { throw new Rejected("BAD_PAYLOAD"); }
         String content; Long forward=n.has("forwardId")?number(n,"forwardId"):null;
+        // Step 9: a FILE or VOICE message carries the id of a finished upload; a forward reuses the source's file.
+        Long requested=n.has("attachmentId")?number(n,"attachmentId"):null, attachment=requested;
+        String kind="TEXT";
         if(forward!=null) {
-            require(!n.has("content"),"BAD_PAYLOAD"); long source=visibleChat(c,me,forward); require(scalar(c,"SELECT count(*) FROM messages WHERE id=? AND kind='TEXT'",forward)==1,"FORBIDDEN");
+            require(!n.has("content") && requested==null,"BAD_PAYLOAD"); long source=visibleChat(c,me,forward); require(scalar(c,"SELECT count(*) FROM messages WHERE id=? AND kind IN ('TEXT','FILE','VOICE')",forward)==1,"FORBIDDEN");
             content=string(c,"SELECT content FROM messages WHERE id=?",forward);
+            kind=string(c,"SELECT kind FROM messages WHERE id=?",forward);
+            long shared=scalar(c,"SELECT coalesce(attachment_id,0) FROM messages WHERE id=?",forward);
+            if(shared>0) { require(scalar(c,"SELECT count(*) FROM attachments WHERE id=? AND status='READY'",shared)==1,"FILE_NOT_READY"); attachment=shared; }
+        } else if(requested!=null) {
+            require(!n.has("content"),"BAD_PAYLOAD");
+            var attached=FILES.forSend(c,me,requested); kind=attached.kind(); content=attached.content();
         } else content=text(n,"content",4096);
         require(content!=null && Frame.bytes(content).length<=4096,"BAD_PAYLOAD");
         List<Long> quotes=new ArrayList<>();
@@ -337,7 +347,9 @@ public final class ConversationRepository {
                 require(visibleChat(c,me,v.longValue())==chat,"FORBIDDEN"); quotes.add(v.longValue()); }
         }
         String fingerprint;
-        try { fingerprint=HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(JsonCodec.encode(List.of(chat,content,quotes,forward==null?0L:forward)))); }
+        // Text messages keep the Step 8 fingerprint; only requests with attachmentId add it.
+        List<Object> request=requested==null?List.of(chat,content,quotes,forward==null?0L:forward):List.of(chat,content,quotes,0L,requested);
+        try { fingerprint=HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(JsonCodec.encode(request))); }
         catch(java.security.GeneralSecurityException ex) { throw new IllegalStateException(ex); }
         long old=scalar(c,"SELECT id FROM messages WHERE sender_id=? AND client_message_id=?",me,uuid);
         if(old>0) {
@@ -346,11 +358,12 @@ public final class ConversationRepository {
             visibleChat(c,me,old);
             return reply(accepted(c,old,uuid));
         }
-        long id=scalar(c,"INSERT INTO messages(chat_id,sender_id,kind,content,client_message_id,request_hash) VALUES (?,?,'TEXT',?,?,?) RETURNING id",chat,me,content,uuid,fingerprint);
+        long id=scalar(c,"INSERT INTO messages(chat_id,sender_id,kind,content,client_message_id,request_hash,attachment_id) VALUES (?,?,?,?,?,?,?) RETURNING id",chat,me,kind,content,uuid,fingerprint,attachment);
+        if(attachment!=null) FILES.link(c,id,attachment);
         update(c,"UPDATE chat_settings SET archived=false WHERE chat_id=?",chat);
         for(int i=0;i<quotes.size();i++) update(c,"INSERT INTO message_quotes(message_id,position,quoted_message_id,quoted_excerpt) SELECT ?,?,?,left(content,500) FROM messages WHERE id=?",id,(short)i,quotes.get(i),quotes.get(i));
         if(forward!=null) update(c,"INSERT INTO message_forwards(message_id,original_message_id,original_sender_id,forwarded_by) SELECT ?,id,sender_id,? FROM messages WHERE id=?",id,me,forward);
-        var matcher=MENTION.matcher(content);
+        var matcher=MENTION.matcher("TEXT".equals(kind)?content:"");   // a file name is not a mention
         while(matcher.find()) update(c,"INSERT INTO message_mentions(message_id,user_id) SELECT ?,u.id FROM users u JOIN chat_members cm ON cm.user_id=u.id WHERE cm.chat_id=? AND u.username=? ON CONFLICT DO NOTHING",id,chat,matcher.group(1));
         update(c,"INSERT INTO message_receipts(message_id,user_id) SELECT ?,user_id FROM chat_members WHERE chat_id=? AND user_id<>?",id,chat,me);
         update(c,"INSERT INTO notifications(user_id,type,chat_id,message_id,actor_id) SELECT user_id,'MENTION',?,?,? FROM message_mentions WHERE message_id=? AND user_id<>?",chat,id,me,id,me);
@@ -377,8 +390,10 @@ public final class ConversationRepository {
             return "Awaiting delivery";
         }
     }
+    private static final AttachmentRepository FILES=new AttachmentRepository();
     public static ChatMessage decorate(Connection c,ChatMessage message) throws SQLException {
         long id=message.messageId();
+        if(ChatMessage.FILE.equals(message.kind()) || ChatMessage.VOICE.equals(message.kind())) message=message.withAttachment(FILES.describe(c,id));
         if(scalar(c,"SELECT count(*) FROM messages WHERE id=? AND client_message_id IS NOT NULL",id)==0) return message;
         var quotes=new ArrayList<String>();
         try(var q=query(c,"SELECT quoted_excerpt FROM message_quotes WHERE message_id=? ORDER BY position",id);var rs=q.executeQuery()) {while(rs.next()) quotes.add(Objects.toString(rs.getString(1),""));}

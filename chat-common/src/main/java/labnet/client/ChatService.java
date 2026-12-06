@@ -101,6 +101,10 @@ public final class ChatService implements AutoCloseable {
     private boolean leaving, closed;            // guarded by this
     private volatile int protocol;              // of the current connection: 1 or 2, 0 when offline
     private volatile long generalChatId;
+    private volatile long maxFileBytes;         // Step 9, from HELLO_OK; 0 = the server has no file support
+    private volatile int filePartBytes;
+    /** File transfers share two of the four in-flight slots, so chat requests always find room. */
+    final Semaphore fileSlots = new Semaphore(FileTransfer.MAX_FILE_REQUESTS);
 
     /**
      * Routes the events of one connection. Until the HELLO reply decides the protocol, binary events are
@@ -174,6 +178,9 @@ public final class ChatService implements AutoCloseable {
     /** 2 when the server accepted HELLO, 1 for a protocol-1 server, 0 when not connected. */
     public int protocol() { return protocol; }
     public long generalChatId() { return generalChatId; }
+    /** Step 9: the largest file the server accepts; 0 when it has no file support (demo mode, older server). */
+    public long maxFileBytes() { return maxFileBytes; }
+    public int filePartBytes() { return filePartBytes; }
 
     /** TLS handshake, AUTH and LOGIN on the outbox thread. Never blocks the caller. */
     public boolean realAccount() { return realAccount; }
@@ -257,6 +264,8 @@ public final class ChatService implements AutoCloseable {
         if (!"HELLO_OK".equals(ok.get("type").asText()) || ok.path("protocol").asInt() != 2)
             throw new IOException("Unexpected HELLO reply");
         generalChatId = ok.path("generalChatId").asLong();
+        maxFileBytes = ok.path("maxFileBytes").asLong(0);
+        filePartBytes = ok.path("filePartBytes").asInt(0);
         return 2;
     }
 
@@ -310,6 +319,16 @@ public final class ChatService implements AutoCloseable {
             try { return JsonCodec.parse(frame.body()); }
             catch (IOException invalid) { throw new UncheckedIOException(invalid); }
         }));
+    }
+
+    /** For {@link FileTransfer}: completes on a background thread (not the callbacks executor). */
+    CompletableFuture<Frame> request(int type, byte[] body, int expected) { return send(type, body, expected); }
+
+    CompletableFuture<JsonNode> requestJson(ObjectNode request) {
+        return send(JSON, JsonCodec.encode(request), DATA).thenApply(frame -> {
+            try { return JsonCodec.parse(frame.body()); }
+            catch (IOException invalid) { throw new CompletionException(invalid); }
+        });
     }
 
     /** USERS: a snapshot of the logged-in names. */
@@ -462,7 +481,7 @@ public final class ChatService implements AutoCloseable {
         post(() -> listener.stateChanged(next, cause));
     }
 
-    private <T> CompletableFuture<T> deliver(CompletableFuture<T> source) {
+    <T> CompletableFuture<T> deliver(CompletableFuture<T> source) {
         var target = new CompletableFuture<T>();
         source.whenComplete((value, error) -> post(() -> {
             if (error == null) target.complete(value);
@@ -471,7 +490,7 @@ public final class ChatService implements AutoCloseable {
         return target;
     }
 
-    private void post(Runnable action) {
+    void post(Runnable action) {
         try {
             callbacks.execute(() -> {
                 try { action.run(); }

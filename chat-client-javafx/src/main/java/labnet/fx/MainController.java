@@ -10,9 +10,18 @@ import javafx.scene.control.*;
 import javafx.scene.layout.HBox;
 import javafx.scene.layout.Priority;
 import javafx.scene.layout.Region;
+import javafx.animation.Animation;
+import javafx.animation.KeyFrame;
+import javafx.animation.Timeline;
+import javafx.scene.layout.VBox;
+import javafx.stage.FileChooser;
+import javafx.util.Duration;
 import labnet.client.ChatService.State;
+import labnet.fx.media.VoicePlayer;
+import labnet.fx.media.VoiceRecorder;
 import labnet.fx.model.AccountContext;
 import labnet.fx.model.ChatLine;
+import labnet.fx.model.Transfer;
 import labnet.fx.service.AccountManager;
 
 import java.util.Locale;
@@ -26,7 +35,7 @@ import java.util.stream.Collectors;
  * Main window. Every handler only starts asynchronous work through AccountContext/ChatService;
  * results come back on the JavaFX Application Thread, so nothing here blocks or polls.
  */
-public final class MainController {
+public final class MainController implements AutoCloseable {
     @FXML private ListView<AccountContext> accountList;
     @FXML private ListView<ChatLine> messagesList;
     @FXML private ListView<String> recipientChoice;
@@ -46,6 +55,8 @@ public final class MainController {
     @FXML private Button sendButton;
     @FXML private Button manageButton;
     @FXML private Button mentionButton, historyButton;
+    @FXML private Button attachButton, recordButton, discardButton;   // Step 9
+    @FXML private VBox transfersBox;
 
     private final AccountManager accounts;
     private final InvalidationListener controlsChanged = observable -> updateControls();
@@ -53,6 +64,12 @@ public final class MainController {
     private final ListChangeListener<String> recipientsChanged = change -> keepRecipient();
     private final ListChangeListener<ChatLine> linesChanged = change -> scrollToEnd();
     private final MapChangeListener<String, Integer> unreadChanged = change -> updateUnread();
+    private final ListChangeListener<Transfer> uploadsChanged = change -> renderUploads();
+    private final VoicePlayer player = new VoicePlayer(text -> { if (this.active != null) this.active.notice(text); });
+    private final Timeline recordingClock = new Timeline(new KeyFrame(Duration.millis(200), e -> recordingTick()));
+    private VoiceRecorder recorder;               // non-null while recording
+    private AccountContext recordingAccount;      // the recording goes to the chat that was open when it started
+    private String recordingChat;
     private AccountContext active;
     private ObservableList<ChatLine> shown;
 
@@ -63,6 +80,11 @@ public final class MainController {
     @FXML
     private void initialize() {
         endpointLabel.setText("Server: " + accounts.endpoint());
+        recordingClock.setCycleCount(Animation.INDEFINITE);
+        attachButton.setTooltip(new Tooltip("Send a file (up to the server's size limit)"));
+        recordButton.setTooltip(new Tooltip("Record a voice message; press again to send it"));
+        discardButton.setVisible(false); discardButton.managedProperty().bind(discardButton.visibleProperty());
+        transfersBox.managedProperty().bind(transfersBox.visibleProperty());
         accountList.setItems(accounts.accounts());
         accountList.setCellFactory(list -> new AccountCell());
         messagesList.setCellFactory(list -> {
@@ -136,6 +158,7 @@ public final class MainController {
             active.pendingProperty().removeListener(controlsChanged);
             active.recipients().removeListener(recipientsChanged);
             active.unreadByConversation().removeListener(unreadChanged);
+            active.uploads().removeListener(uploadsChanged);
             statusLabel.textProperty().unbind();
         }
         active = next;
@@ -149,12 +172,14 @@ public final class MainController {
             next.pendingProperty().addListener(controlsChanged);
             next.recipients().addListener(recipientsChanged);
             next.unreadByConversation().addListener(unreadChanged);
+            next.uploads().addListener(uploadsChanged);
             keepRecipient();
             showConversation();
         } else {
             activeAccountLabel.setText("Welcome"); statusLabel.setText("Log in or create an account to start chatting.");
             keepRecipient(); showConversation();
         }
+        renderUploads();
         updateControls();
         updateUnread();
     }
@@ -314,6 +339,105 @@ public final class MainController {
         messageInput.requestFocus();
     }
 
+    // ---------------------------------------------------------------- Step 9: files and voice messages
+
+    @FXML private void attachFile() {
+        if (active == null || !active.filesSupported() || !active.canSend(active.current())) return;
+        var chooser = new FileChooser();
+        chooser.setTitle("Send a file to " + active.title(active.current()));
+        var file = chooser.showOpenDialog(messagesList.getScene().getWindow());
+        if (file == null) return;
+        if (file.length() > active.maxFileBytes()) {
+            active.notice("The file is larger than " + UiText.size(active.maxFileBytes()) + " and cannot be sent.");
+            return;
+        }
+        active.sendFile(active.current(), file.toPath(), false);
+    }
+
+    @FXML private void recordVoice() {
+        if (recorder != null) { finishRecording(false); return; }
+        if (active == null || !active.filesSupported() || !active.canSend(active.current())) return;
+        try {
+            recorder = VoiceRecorder.start();
+        } catch (Exception noMicrophone) {   // LineUnavailableException, IllegalArgumentException, SecurityException
+            active.notice("No microphone available (" + noMicrophone.getClass().getSimpleName() + ")");
+            return;
+        }
+        player.stop();
+        recordingAccount = active;
+        recordingChat = active.current();
+        recordingClock.play();
+        recordingTick();
+        updateControls();
+    }
+
+    @FXML private void discardVoice() { if (recorder != null) finishRecording(true); }
+
+    private void recordingTick() {
+        if (recorder == null) return;
+        if (recorder.finished()) { finishRecording(false); return; }   // the 10-minute limit
+        recordButton.setText("■ Send " + UiText.duration(recorder.elapsedMillis()));
+    }
+
+    private void finishRecording(boolean discard) {
+        var stopped = recorder;
+        var account = recordingAccount;
+        String chat = recordingChat;
+        recorder = null;
+        recordingClock.stop();
+        recordButton.setText("Record voice");
+        updateControls();
+        if (discard) { stopped.discard(); account.notice("Recording discarded"); return; }
+        stopped.stop(AccountContext.recordings()).whenComplete((file, error) -> javafx.application.Platform.runLater(() -> {
+            if (error != null) account.notice("Could not save the recording");
+            else if (file == null) account.notice("The recording was too short");
+            else account.sendFile(chat, file, true);
+        }));
+    }
+
+    /** Running and failed uploads of the active account, above the message box. */
+    private void renderUploads() {
+        transfersBox.getChildren().clear();
+        if (active != null) for (Transfer transfer : active.uploads()) transfersBox.getChildren().add(uploadRow(active, transfer));
+        transfersBox.setVisible(!transfersBox.getChildren().isEmpty());
+    }
+
+    private static HBox uploadRow(AccountContext account, Transfer transfer) {
+        var name = new Label(transfer.fileName());
+        name.getStyleClass().add("transfer-name");
+        name.setMaxWidth(220);
+        var bar = new ProgressBar();
+        bar.progressProperty().bind(transfer.progressProperty());
+        bar.setPrefWidth(180);
+        var detail = new Label();
+        detail.textProperty().bind(transfer.detailProperty());
+        detail.getStyleClass().add("transfer-detail");
+        var action = new Button();
+        action.getStyleClass().add("transfer-action");
+        Runnable draw = () -> {
+            boolean running = transfer.running();
+            bar.setVisible(running); bar.setManaged(running);
+            action.setText(running ? "Cancel" : "Dismiss");
+            detail.getStyleClass().removeAll("transfer-failed");
+            if (transfer.phaseProperty().get() == Transfer.Phase.FAILED) detail.getStyleClass().add("transfer-failed");
+        };
+        transfer.phaseProperty().addListener(observable -> draw.run());
+        draw.run();
+        action.setOnAction(e -> { if (transfer.running()) transfer.cancel(); else account.dismiss(transfer); });
+        var row = new HBox(10, name, bar, detail, new Region(), action);
+        HBox.setHgrow(row.getChildren().get(3), Priority.ALWAYS);
+        row.setAlignment(javafx.geometry.Pos.CENTER_LEFT);
+        row.getStyleClass().add("transfer-row");
+        return row;
+    }
+
+    /** Stops the voice player and a running recording (application exit). */
+    @Override public void close() {
+        recordingClock.stop();
+        if (recorder != null) { recorder.discard(); recorder = null; }
+        player.close();
+    }
+
     @FXML private void manage() {
         if(active!=null && active.online() && active.realAccount()) ConversationActions.contacts(active, accountList.getScene().getWindow());
     }
@@ -342,9 +466,8 @@ public final class MainController {
         if(action.equals("Retry sending")) {
             var ids=new java.util.ArrayList<>(account.failedMessages().keySet());
             if(ids.isEmpty()) return;
-            var failed = account.failedMessages();
             ConversationActions.selectOption(messagesList.getScene().getWindow(), "Retry sending", "Choose a message to resend with its original client ID.", "Retry", ids, id -> {
-                var request = failed.get(id); return request.path("content").asText(request.has("forwardId") ? "Forwarded message" : "Pending message") + "  •  " + id.toString().substring(0,8);
+                return account.describeRequest(id) + "  •  " + id.toString().substring(0,8);
             }).ifPresent(account::retry); return;
         }
         if(selected==null || !selected.stored()) return;
@@ -382,6 +505,10 @@ public final class MainController {
         messageInput.setPromptText(!online ? "Sign in to chat" : !active.canSend(active.current()) ? "Choose a conversation you can message" : "Type a message…");
         String text = messageInput.getText();
         sendButton.setDisable(!online || text == null || text.isBlank() || !active.canSend(active.current()));
+        boolean files = real && active.filesSupported() && active.canSend(active.current());
+        attachButton.setDisable(!files);
+        recordButton.setDisable(recorder == null && !files);
+        discardButton.setVisible(recorder != null);
         int pending = active == null ? 0 : active.pendingProperty().get();
         pendingLabel.setText(pending > 0 ? "Sending… (" + pending + ")" : "");
         connectionStateLabel.setText(UiText.state(state));
@@ -456,8 +583,8 @@ public final class MainController {
         }
     }
 
-    /** Message bubble with receipt metadata separate from user-entered content. */
-    private static final class MessageCell extends ListCell<ChatLine> {
+    /** Message bubble with receipt metadata separate from user-entered content; files and voice as cards. */
+    private final class MessageCell extends ListCell<ChatLine> {
         private final HBox row = new HBox();
         private final javafx.scene.layout.VBox bubble = new javafx.scene.layout.VBox(4);
         private final Label author = new Label();
@@ -466,8 +593,44 @@ public final class MainController {
         private final Label time = new Label();
         private final Label receipt = new Label();
         private final HBox meta = new HBox(7, time, receipt);
+        // Step 9: file card (type badge, name, size, download) and voice card (play, position, time)
+        private final Label fileBadge = new Label(), fileName = new Label(), fileMeta = new Label();
+        private final ProgressBar fileProgress = new ProgressBar();
+        private final Button fileAction = new Button();
+        private final HBox fileCard;
+        private final Button playButton = new Button("▶");
+        private final ProgressBar voiceProgress = new ProgressBar(0);
+        private final Label voiceTime = new Label();
+        private final HBox voiceCard;
+        private final InvalidationListener attachmentChanged = observable -> drawAttachment();
+        private ChatLine line;
+        private Transfer transfer;   // download of this cell's attachment, if one runs or ran
 
         MessageCell() {
+            fileBadge.getStyleClass().add("file-badge");
+            fileName.getStyleClass().add("file-name");
+            fileName.setWrapText(true);
+            fileMeta.getStyleClass().add("file-meta");
+            fileProgress.setMaxWidth(Double.MAX_VALUE);
+            fileAction.getStyleClass().add("file-action");
+            fileAction.setOnAction(e -> fileAction());
+            var fileText = new VBox(3, fileName, fileMeta, fileProgress);
+            HBox.setHgrow(fileText, Priority.ALWAYS);
+            fileCard = new HBox(10, fileBadge, fileText, fileAction);
+            fileCard.setAlignment(javafx.geometry.Pos.CENTER_LEFT);
+            fileCard.getStyleClass().add("file-card");
+            playButton.getStyleClass().add("voice-play");
+            playButton.setOnAction(e -> play());
+            voiceProgress.setMaxWidth(Double.MAX_VALUE);
+            voiceProgress.getStyleClass().add("voice-progress");
+            voiceTime.getStyleClass().add("file-meta");
+            var voiceText = new VBox(4, voiceProgress, voiceTime);
+            HBox.setHgrow(voiceText, Priority.ALWAYS);
+            voiceCard = new HBox(10, playButton, voiceText);
+            voiceCard.setAlignment(javafx.geometry.Pos.CENTER_LEFT);
+            voiceCard.getStyleClass().add("voice-card");
+            for (var property : List.of(player.currentProperty(), player.playingProperty(), player.positionProperty(), player.elapsedMillisProperty()))
+                property.addListener(observable -> { if (line != null && line.hasAttachment() && line.attachment().voice()) drawAttachment(); });
             row.getStyleClass().add("bubble-row");
             row.prefWidthProperty().bind(javafx.beans.binding.Bindings.max(0.0, widthProperty().subtract(20)));
             author.getStyleClass().add("bubble-author");
@@ -478,7 +641,7 @@ public final class MainController {
             time.getStyleClass().add("bubble-time");
             receipt.getStyleClass().add("bubble-receipt");
             meta.setAlignment(javafx.geometry.Pos.CENTER_RIGHT);
-            bubble.getChildren().addAll(author, references, content, meta);
+            bubble.getChildren().addAll(author, references, content, fileCard, voiceCard, meta);
             bubble.setMinWidth(0);
             bubble.setMaxWidth(javafx.scene.layout.Region.USE_PREF_SIZE);
             bubble.prefWidthProperty().bind(javafx.beans.binding.Bindings.max(120.0,
@@ -493,6 +656,8 @@ public final class MainController {
             super.updateItem(line, empty);
             getStyleClass().removeIf(style -> style.startsWith("msg-"));
             setText(null);
+            this.line = empty ? null : line;
+            bindTransfer(this.line == null || !this.line.hasAttachment() || active == null ? null : active.transfer(this.line.attachment().attachmentId()));
             if (empty || line == null) { setGraphic(null); receipt.setTooltip(null); return; }
             boolean own = line.kind() == ChatLine.Kind.OWN || line.kind() == ChatLine.Kind.PRIVATE_OUT;
             boolean notice = line.kind() == ChatLine.Kind.SYSTEM || line.kind() == ChatLine.Kind.ERROR;
@@ -503,6 +668,8 @@ public final class MainController {
             author.setManaged(author.isVisible());
             ConversationActions.renderReferences(references, line);
             content.setText(line.body());
+            content.setVisible(!line.hasAttachment()); content.setManaged(content.isVisible());
+            drawAttachment();
             time.setText(line.timeText());
             String state = own ? line.receipt() : "";
             String glyph = switch (state) {
@@ -519,8 +686,86 @@ public final class MainController {
             receipt.setTooltip(glyph.isEmpty() ? null : new Tooltip(state.equals("Accepted") ? "Accepted by server" : state));
             receipt.setAccessibleText(state);
             getStyleClass().add("msg-" + line.kind().name().toLowerCase(Locale.ROOT).replace('_', '-'));
-            if(line.body().matches("(?s).*@[A-Za-z0-9_-]{1,24}.*")) getStyleClass().add("msg-mention");
+            if(!line.hasAttachment() && line.body().matches("(?s).*@[A-Za-z0-9_-]{1,24}.*")) getStyleClass().add("msg-mention");
             setGraphic(row);
+        }
+
+        private void bindTransfer(Transfer next) {
+            if (transfer != null) {
+                transfer.progressProperty().removeListener(attachmentChanged);
+                transfer.phaseProperty().removeListener(attachmentChanged);
+                transfer.detailProperty().removeListener(attachmentChanged);
+            }
+            transfer = next;
+            if (next != null) {
+                next.progressProperty().addListener(attachmentChanged);
+                next.phaseProperty().addListener(attachmentChanged);
+                next.detailProperty().addListener(attachmentChanged);
+            }
+        }
+
+        private void drawAttachment() {
+            var file = line == null ? null : line.attachment();
+            boolean isVoice = file != null && file.voice();
+            fileCard.setVisible(file != null && !isVoice); fileCard.setManaged(fileCard.isVisible());
+            voiceCard.setVisible(isVoice); voiceCard.setManaged(isVoice);
+            if (file == null) return;
+            boolean running = transfer != null && transfer.running();
+            boolean online = active != null && active.filesSupported();
+            if (isVoice) {
+                boolean mine = player.currentProperty().get() == file.attachmentId();
+                playButton.setText(mine && player.playingProperty().get() ? "❚❚" : running ? "…" : "▶");
+                playButton.setDisable(running || (!mine && !online && !cached(file)));
+                voiceProgress.setProgress(running ? transfer.progressProperty().get() : mine ? player.positionProperty().get() : 0);
+                String length = UiText.duration(file.durationMs());
+                voiceTime.setText(running ? "Loading… " + transfer.detailProperty().get()
+                        : mine ? UiText.duration(player.elapsedMillisProperty().get()) + " / " + length : "Voice message · " + length);
+                playButton.setAccessibleText(mine && player.playingProperty().get() ? "Pause voice message" : "Play voice message");
+                return;
+            }
+            String name = file.fileName();
+            int dot = name.lastIndexOf('.');
+            String extension = dot > 0 && name.length() - dot <= 5 ? name.substring(dot + 1).toUpperCase(Locale.ROOT) : "FILE";
+            fileBadge.setText(extension);
+            fileName.setText(name);
+            String size = UiText.size(file.size());
+            fileMeta.setText(transfer == null ? size : size + " · " + transfer.detailProperty().get());
+            fileMeta.getStyleClass().remove("transfer-failed");
+            if (transfer != null && transfer.phaseProperty().get() == Transfer.Phase.FAILED) fileMeta.getStyleClass().add("transfer-failed");
+            fileProgress.setVisible(running); fileProgress.setManaged(running);
+            if (running) fileProgress.setProgress(transfer.progressProperty().get());
+            fileAction.setText(running ? "Cancel" : transfer != null && transfer.phaseProperty().get() == Transfer.Phase.DONE ? "Save again" : "Download");
+            fileAction.setDisable(!running && !online);
+        }
+
+        private boolean cached(labnet.protocol.ChatMessage.Attachment voice) {
+            try { return active != null && java.nio.file.Files.size(active.voiceCache().resolve(voice.attachmentId() + ".wav")) == voice.size(); }
+            catch (java.io.IOException missing) { return false; }
+        }
+
+        private void fileAction() {
+            if (line == null || !line.hasAttachment() || active == null) return;
+            if (transfer != null && transfer.running()) { transfer.cancel(); return; }
+            var chooser = new FileChooser();
+            chooser.setTitle("Save file");
+            chooser.setInitialFileName(line.attachment().fileName().replaceAll("[<>:\"/\\\\|?*]", "_"));
+            var target = chooser.showSaveDialog(getScene().getWindow());
+            if (target == null) return;
+            bindTransfer(active.download(line, target.toPath()));
+            drawAttachment();
+        }
+
+        private void play() {
+            if (line == null || !line.hasAttachment() || active == null) return;
+            var account = active;
+            long id = line.attachment().attachmentId();
+            var loading = account.voiceFile(line);
+            bindTransfer(account.transfer(id));
+            drawAttachment();
+            loading.whenComplete((file, error) -> {
+                if (error != null) account.notice("Cannot load the voice message: " + UiText.describe(error));
+                else if (active == account) player.toggle(id, file);
+            });
         }
     }
 }

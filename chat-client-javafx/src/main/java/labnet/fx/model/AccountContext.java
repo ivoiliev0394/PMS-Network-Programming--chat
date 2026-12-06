@@ -7,13 +7,19 @@ import javafx.collections.ObservableMap;
 import labnet.blocking.ChatConnection;
 import labnet.client.ChatService;
 import labnet.client.ChatService.State;
+import labnet.client.FileTransfer;
 import labnet.fx.UiText;
 import labnet.protocol.ChatMessage;
 import labnet.protocol.JsonCodec;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.util.*;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.function.Function;
 
@@ -63,6 +69,11 @@ public final class AccountContext implements ChatService.Listener {
     private boolean refreshing, refreshAgain;
     private String requestedChat;
     private int historyRun;   // the history loading of the latest connection; an older one stops
+    // Step 9: uploads are shown above the composer; downloads in their message, keyed by attachment id.
+    private final ObservableList<Transfer> uploads = FXCollections.observableArrayList();
+    private final Map<Long, Transfer> downloads = new HashMap<>();
+    private final Map<Long, CompletableFuture<Path>> voiceLoads = new HashMap<>();
+    private final Map<UUID, String> attachmentLabels = new HashMap<>();
 
     public AccountContext(String name, Function<ChatService.Listener, ChatService> serviceFactory) {
         this.name = name;
@@ -191,6 +202,109 @@ public final class AccountContext implements ChatService.Listener {
     }
 
 
+    // ---------------------------------------------------------------- Step 9: files and voice messages
+
+    /** Downloaded voice messages; under .local (ignored by Git), one folder per account. */
+    public Path voiceCache() { return Path.of(".local", "cache", "voice", name).toAbsolutePath(); }
+    public static Path recordings() { return Path.of(".local", "cache", "recordings").toAbsolutePath(); }
+
+    public boolean filesSupported() { return realAccount() && online() && service.maxFileBytes() > 0; }
+    public long maxFileBytes() { return service.maxFileBytes(); }
+    public ObservableList<Transfer> uploads() { return uploads; }
+    public Transfer transfer(long attachmentId) { return downloads.get(attachmentId); }
+
+    /**
+     * Uploads the file and then sends it to the conversation {@code key} with MESSAGE_SEND, like a text
+     * (same retry with the same client id). A voice recording is a temporary file: after the upload it is
+     * kept as the cached copy of the new attachment, so playing it needs no download.
+     */
+    public void sendFile(String key, Path file, boolean voice) {
+        long chatId = chatId(key);
+        if (!canSend(key) || chatId == 0 || !filesSupported()) {
+            status.set("Select a conversation you can message to send a file.");
+            if (voice) deleteQuietly(file);
+            return;
+        }
+        var transfer = new Transfer(voice ? "Voice message" : file.getFileName().toString(), Transfer.Direction.UPLOAD, 0);
+        var handle = FileTransfer.upload(service, file, null, voice, transfer::progress);
+        transfer.attach(handle);
+        uploads.add(transfer);
+        handle.result().whenComplete((uploaded, error) -> {
+            if (error != null) {
+                if (voice) deleteQuietly(file);
+                if (error instanceof CancellationException) { uploads.remove(transfer); status.set("Upload cancelled"); }
+                else { transfer.fail(UiText.describe(error)); status.set("Upload failed: " + UiText.describe(error)); }
+                return;
+            }
+            uploads.remove(transfer);
+            if (voice) {
+                try {
+                    Files.createDirectories(voiceCache());
+                    Files.move(file, voiceCache().resolve(uploaded.attachmentId() + ".wav"), StandardCopyOption.REPLACE_EXISTING);
+                } catch (IOException failure) { deleteQuietly(file); }
+            }
+            ObjectNode request = JsonCodec.object("MESSAGE_SEND").put("chatId", chatId)
+                    .put("clientMessageId", UUID.randomUUID().toString()).put("attachmentId", uploaded.attachmentId());
+            attachmentLabels.put(UUID.fromString(request.path("clientMessageId").asText()),
+                    voice ? "Voice message" : uploaded.fileName());
+            submitReliable(request);
+        });
+    }
+
+    /** A short note in the status line (for example from the voice player). */
+    public void notice(String text) { status.set(text); }
+
+    /** Removes a failed upload from the list. */
+    public void dismiss(Transfer transfer) { if (!transfer.running()) uploads.remove(transfer); }
+
+    /** Downloads the file of {@code line} to {@code target}; the message shows the progress. */
+    public Transfer download(ChatLine line, Path target) {
+        var file = line.attachment();
+        Transfer running = downloads.get(file.attachmentId());
+        if (running != null && running.running()) return running;
+        var transfer = new Transfer(file.fileName(), Transfer.Direction.DOWNLOAD, file.attachmentId());
+        downloads.put(file.attachmentId(), transfer);
+        var handle = FileTransfer.download(service, file.attachmentId(), target, transfer::progress);
+        transfer.attach(handle);
+        handle.result().whenComplete((saved, error) -> {
+            if (error == null) { transfer.done("Saved to " + saved.getFileName()); status.set("Saved " + saved); }
+            else if (error instanceof CancellationException) downloads.remove(file.attachmentId(), transfer);
+            else { transfer.fail(UiText.describe(error)); status.set("Download failed: " + UiText.describe(error)); }
+        });
+        return transfer;
+    }
+
+    /** The local WAV of a voice message: the cached copy when it is complete, otherwise downloaded once. */
+    public CompletableFuture<Path> voiceFile(ChatLine line) {
+        var voice = line.attachment();
+        Path cached = voiceCache().resolve(voice.attachmentId() + ".wav");
+        try {
+            if (Files.size(cached) == voice.size()) return CompletableFuture.completedFuture(cached);
+        } catch (IOException notCached) { /* download it */ }
+        var loading = voiceLoads.get(voice.attachmentId());
+        if (loading != null && !loading.isDone()) return loading;
+        var transfer = download(line, cached);
+        var result = new CompletableFuture<Path>();
+        voiceLoads.put(voice.attachmentId(), result);
+        transfer.phaseProperty().addListener((observable, before, phase) -> {
+            if (phase == Transfer.Phase.DONE) { downloads.remove(voice.attachmentId(), transfer); result.complete(cached); }
+            else if (phase == Transfer.Phase.FAILED) result.completeExceptionally(new IOException(transfer.detailProperty().get()));
+        });
+        return result;
+    }
+
+    /** What a pending MESSAGE_SEND is about, for the retry list. */
+    public String describeRequest(UUID id) {
+        var request = failed.get(id);
+        if (request == null) return "";
+        if (attachmentLabels.containsKey(id)) return attachmentLabels.get(id);
+        return request.path("content").asText(request.has("forwardId") ? "Forwarded message" : "Pending message");
+    }
+
+    private static void deleteQuietly(Path file) {
+        try { Files.deleteIfExists(file); } catch (IOException ignored) { /* a temporary file */ }
+    }
+
     public void quote(List<Long> ids) { quoteSelection.put(current,List.copyOf(ids)); status.set("Selected quotes: "+ids.size()); }
     public void forward(long id,String destination) {
         if (chatId(destination)==0) return;
@@ -220,13 +334,14 @@ public final class AccountContext implements ChatService.Listener {
                 }
                 status.set(UiText.describe(error));
                 if(cause instanceof ChatService.ServerError) refreshUsers();
-                add("#"+request.path("chatId").asLong(), ChatLine.error(UiText.describe(error)+" — "+preview(request.path("content").asText("Message"))));
+                add("#"+request.path("chatId").asLong(), ChatLine.error(UiText.describe(error)+" — "+preview(attachmentLabels.getOrDefault(id, request.path("content").asText("Message")))));
+                if (!failed.containsKey(id)) attachmentLabels.remove(id);
                 return;
             }
             try {
                 if (!"MESSAGE_ACCEPTED".equals(result.path("type").asText())) throw new java.io.IOException("Unexpected response");
                 store(JsonCodec.read(result.get("message"),ChatMessage.class),true);
-                failed.remove(id); status.set("Accepted and stored by the server");
+                failed.remove(id); attachmentLabels.remove(id); status.set("Accepted and stored by the server");
             } catch(java.io.IOException invalid) { status.set("Invalid acknowledgement — retry with the same ID"); }
         });
     }
@@ -397,7 +512,11 @@ public final class AccountContext implements ChatService.Listener {
         }
     }
 
-    public void close() { service.close(); }
+    public void close() {
+        for (var transfer : uploads) transfer.cancel();
+        for (var transfer : downloads.values()) transfer.cancel();
+        service.close();
+    }
 
     public String name() { return name; }
     public String current() { return current; }

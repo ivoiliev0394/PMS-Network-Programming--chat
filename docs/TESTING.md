@@ -1,4 +1,4 @@
-# Тестове и приемателни резултати — Step 1–8
+# Тестове и приемателни резултати — Step 1–9
 
 [Главен README](../README.md) · [Документация](README.md)
 
@@ -11,6 +11,7 @@
 | 6 | MultiAccountDemo PASS | 3 едновременни акаунта и независими сесии |
 | 7 | UpgradeDemo: 126 assertions PASS | 16/16 |
 | 8 | UpgradeDemo: 130 assertions PASS (преди последните UI/Retry промени) | 12/12; финална компилация SUCCESS |
+| 9 | FileTransferDemo: 13 сценария, 128 assertions PASS (06.12.2026) | Предстоят ([Step 9](steps/STEP_09.md)) |
 
 Step 8 log: `PASS upgrade TLS/PostgreSQL (130 assertions)`, `BUILD SUCCESS`, 6.600 s на 30.11.2026. Финална компилация след премахване на временния Retry код: 6/6 reactor проекта, `BUILD SUCCESS`, 2.903 s на 01.12.2026. `git grep` за временното test marker не връща резултат. Не сумирайте assertions от версиите 126 и 130; много се припокриват. Тези резултати не заменят нова финална регресия след следващите промени.
 
@@ -43,7 +44,7 @@ try {
 
 ## Ръчна проверка
 
-Използвайте реалния server/client от [README](../README.md) и специално създадени тестови акаунти. Сценариите са в [Step 5](steps/STEP_05.md), [Step 6](steps/STEP_06.md), [Step 7](steps/STEP_07.md) и [Step 8](steps/STEP_08.md). При промяна на UI проверявайте реално отваряне на FXML, layout и контекстни менюта. При reconnect проверявайте и получаване на точно едно съобщение, не само Online статус. SQL проверките в основната база са read-only.
+Използвайте реалния server/client от [README](../README.md) и специално създадени тестови акаунти. Сценариите са в [Step 5](steps/STEP_05.md), [Step 6](steps/STEP_06.md), [Step 7](steps/STEP_07.md), [Step 8](steps/STEP_08.md) и [Step 9](steps/STEP_09.md). При промяна на UI проверявайте реално отваряне на FXML, layout и контекстни менюта. При reconnect проверявайте и получаване на точно едно съобщение, не само Online статус. SQL проверките в основната база са read-only.
 
 ## Историческо натоварване
 

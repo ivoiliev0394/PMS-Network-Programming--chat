@@ -1,0 +1,490 @@
+package labnet.demo;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import labnet.ChatServer;
+import labnet.Frame;
+import labnet.blocking.ChatConnection;
+import labnet.client.ChatService;
+import labnet.client.FileTransfer;
+import labnet.db.DbConfig;
+import labnet.files.FileService;
+import labnet.media.Wav;
+import labnet.protocol.JsonCodec;
+import labnet.store.PostgresChatStore;
+import labnet.tls.DemoKeys;
+
+import java.io.ByteArrayOutputStream;
+import java.nio.ByteBuffer;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.security.MessageDigest;
+import java.sql.DriverManager;
+import java.util.*;
+import java.util.concurrent.*;
+import java.util.stream.Stream;
+
+import static labnet.Frame.*;
+
+/**
+ * Step 9 checks: files and voice messages over TLS with PostgreSQL, on the disposable test database and a
+ * temporary file folder. The protocol is driven frame by frame (like a hostile client would) and through the
+ * same ChatService/FileTransfer API that the JavaFX client uses.
+ */
+public final class FileTransferDemo {
+    private static final String PASSWORD = "file-test-password-2026";
+    private static final Random RANDOM = new Random(9);
+    private static int checks;
+
+    private static void check(boolean ok, String reason) {
+        if (!ok) throw new AssertionError(reason);
+        checks++;
+    }
+
+    /** A raw protocol client, as in UpgradeDemo. */
+    private static final class Client implements AutoCloseable {
+        final ChatConnection conn;
+        final String name;
+        final BlockingQueue<JsonNode> events = new LinkedBlockingQueue<>();
+        JsonNode hello;
+
+        Client(int port, String name) throws Exception {
+            this.name = name;
+            conn = new ChatConnection("localhost", port, new DemoKeys().clientContext(true), e -> {}, e -> {
+                try { events.add(JsonCodec.parse(bytes(e))); } catch (Exception bad) { throw new IllegalStateException(bad); }
+            });
+        }
+
+        Client login(boolean create) throws Exception {
+            if (create) check(request(REGISTER, new Named(name, bytes(PASSWORD)).pack()).type() == OK, "register " + name);
+            check(request(PASSWORD_AUTH, new Named(name, bytes(PASSWORD)).pack()).type() == OK, "auth " + name);
+            check(request(LOGIN, bytes(name)).type() == OK, "login " + name);
+            hello = op(JsonCodec.object("HELLO").put("protocol", 2));
+            return this;
+        }
+
+        Frame request(int type, byte[] body) throws Exception { return conn.request(type, body); }
+
+        JsonNode op(ObjectNode n) throws Exception {
+            Frame response = request(JSON, JsonCodec.encode(n));
+            if (response.type() != DATA) throw new AssertionError(n.path("type").asText() + ": " + text(response.body()));
+            return JsonCodec.parse(response.body());
+        }
+
+        void denied(ObjectNode n, String code) throws Exception {
+            Frame response = request(JSON, JsonCodec.encode(n));
+            check(response.type() == ERROR && text(response.body()).equals(code),
+                    n.path("type").asText() + " expected " + code + " got " + describe(response));
+        }
+
+        void refused(int type, byte[] body, String code, String what) throws Exception {
+            Frame response = request(type, body);
+            check(response.type() == ERROR && text(response.body()).equals(code), what + " expected " + code + " got " + describe(response));
+        }
+
+        JsonNode event(String type, java.util.function.Predicate<JsonNode> match) throws Exception {
+            long end = System.nanoTime() + TimeUnit.SECONDS.toNanos(4);
+            while (System.nanoTime() < end) {
+                var e = events.poll(200, TimeUnit.MILLISECONDS);
+                if (e != null && type.equals(e.path("type").asText()) && match.test(e)) return e;
+            }
+            throw new AssertionError("Missing " + type + " event for " + name);
+        }
+
+        boolean noMessage(long id) throws Exception {
+            long end = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(600);
+            while (System.nanoTime() < end) {
+                var e = events.poll(100, TimeUnit.MILLISECONDS);
+                if (e != null && e.path("message").path("messageId").asLong() == id) return false;
+            }
+            return true;
+        }
+
+        // ---- Step 9 helpers
+
+        JsonNode start(String fileName, String type, long size, String sha, boolean voice) throws Exception {
+            var n = JsonCodec.object("FILE_UPLOAD_START").put("fileName", fileName).put("contentType", type).put("size", size).put("sha256", sha);
+            if (voice) n.put("voice", true);
+            return op(n);
+        }
+
+        Frame part(long uploadId, int part, byte[] data, int offset, int length) throws Exception {
+            var body = ByteBuffer.allocate(12 + length).putLong(uploadId).putInt(part).put(data, offset, length).array();
+            return request(FILE_PART, body);
+        }
+
+        void sendPart(long uploadId, byte[] data, int part) throws Exception {
+            int from = part * FileService.PART_BYTES, length = Math.min(FileService.PART_BYTES, data.length - from);
+            Frame ok = part(uploadId, part, data, from, length);
+            check(ok.type() == OK, "part " + part + " got " + describe(ok));
+        }
+
+        JsonNode finish(long uploadId) throws Exception { return op(JsonCodec.object("FILE_UPLOAD_FINISH").put("uploadId", uploadId)); }
+
+        /** START, every part in order, FINISH: the attachment id. */
+        JsonNode upload(String fileName, String type, byte[] data, boolean voice) throws Exception {
+            var ready = start(fileName, type, data.length, sha(data), voice);
+            long uploadId = ready.path("uploadId").asLong();
+            for (int part = 0; part < ready.path("parts").asInt(); part++) sendPart(uploadId, data, part);
+            return finish(uploadId);
+        }
+
+        JsonNode send(long chat, long attachmentId) throws Exception {
+            return op(JsonCodec.object("MESSAGE_SEND").put("chatId", chat).put("clientMessageId", UUID.randomUUID().toString())
+                    .put("attachmentId", attachmentId)).path("message");
+        }
+
+        Frame chunk(long attachmentId, long offset, int length) throws Exception {
+            return request(FILE_CHUNK, ByteBuffer.allocate(20).putLong(attachmentId).putLong(offset).putInt(length).array());
+        }
+
+        /** OPEN and every chunk: the bytes. */
+        byte[] download(long attachmentId) throws Exception {
+            var ready = op(JsonCodec.object("FILE_DOWNLOAD_OPEN").put("attachmentId", attachmentId));
+            check("FILE_DOWNLOAD_READY".equals(ready.path("type").asText()), "download ready");
+            long size = ready.path("size").asLong();
+            var out = new ByteArrayOutputStream();
+            for (long offset = 0; offset < size; offset += FileService.PART_BYTES) {
+                Frame data = chunk(attachmentId, offset, FileService.PART_BYTES);
+                check(data.type() == DATA, "chunk at " + offset + " got " + describe(data));
+                out.write(data.body());
+            }
+            byte[] bytes = out.toByteArray();
+            check(sha(bytes).equals(ready.path("sha256").asText()), "downloaded SHA-256");
+            return bytes;
+        }
+
+        public void close() { conn.close(); }
+    }
+
+    private static String describe(Frame frame) {
+        try { return frame.type() == ERROR ? "ERROR " + text(frame.body()) : "type " + frame.type(); }
+        catch (Exception unreadable) { return "type " + frame.type(); }
+    }
+
+    static byte[] random(int size) { var data = new byte[size]; RANDOM.nextBytes(data); return data; }
+
+    static String sha(byte[] data) throws Exception {
+        return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(data));
+    }
+
+    /** A 16 kHz mono WAV with a quiet tone. */
+    static byte[] wav(int millis) {
+        int samples = Wav.SAMPLE_RATE * millis / 1000;
+        var pcm = ByteBuffer.allocate(samples * 2).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        for (int i = 0; i < samples; i++) pcm.putShort((short) (2000 * Math.sin(2 * Math.PI * 440 * i / Wav.SAMPLE_RATE)));
+        return Wav.pcm16(pcm.array(), Wav.SAMPLE_RATE, 1);
+    }
+
+    private static String status(DbConfig db, long attachmentId) throws Exception {
+        try (var c = DriverManager.getConnection(db.url(), db.user(), db.password());
+             var q = c.prepareStatement("SELECT status FROM attachments WHERE id=?")) {
+            q.setLong(1, attachmentId);
+            try (var rs = q.executeQuery()) { return rs.next() ? rs.getString(1) : "MISSING"; }
+        }
+    }
+
+    private static void sql(DbConfig db, String statement, long id) throws Exception {
+        try (var c = DriverManager.getConnection(db.url(), db.user(), db.password()); var q = c.prepareStatement(statement)) {
+            q.setLong(1, id);
+            q.executeUpdate();
+        }
+    }
+
+    private static long count(Path folder, String glob) throws Exception {
+        try (Stream<Path> files = Files.list(folder)) {
+            var matcher = folder.getFileSystem().getPathMatcher("glob:" + glob);
+            return files.filter(f -> matcher.matches(f.getFileName())).count();
+        }
+    }
+
+    private static void eventually(java.util.concurrent.Callable<Boolean> condition, String reason) throws Exception {
+        long end = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while (!condition.call()) {
+            check(System.nanoTime() < end, reason);
+            Thread.sleep(50);
+        }
+        checks++;
+    }
+
+    public static void main(String[] args) throws Exception {
+        var config = DbConfig.fromEnvironment(DbConfig.TESTS);
+        if (config.isEmpty()) { System.out.println("SKIP file transfer checks: PMS_TEST_DB_* absent"); return; }
+        DbConfig db = config.get();
+        Class.forName("org.postgresql.Driver");
+        if (!"YES".equals(System.getenv("PMS_TEST_DB_RESET")) || db.url().equals(System.getenv("PMS_DB_URL")))
+            throw new IllegalStateException("Disposable database required");
+        try (var c = DriverManager.getConnection(db.url(), db.user(), db.password()); var s = c.createStatement();
+             var rs = s.executeQuery("SELECT current_database()")) {
+            rs.next();
+            if (!"pms_chat_test".equals(rs.getString(1))) throw new IllegalStateException("Wrong test database");
+        }
+        Path folder = Files.createTempDirectory("pms-files-");
+        try {
+            protocol(db, folder);
+            memoryMode();
+            System.out.println("PASS Step 9 files and voice messages (" + checks + " assertions)");
+        } finally {
+            try (Stream<Path> files = Files.list(folder)) { for (Path f : files.toList()) Files.deleteIfExists(f); }
+            Files.deleteIfExists(folder);
+        }
+    }
+
+    private static void protocol(DbConfig db, Path folder) throws Exception {
+        String suffix = UUID.randomUUID().toString().substring(0, 8);
+        String a = "f9a_" + suffix, b = "f9b_" + suffix, c = "f9c_" + suffix;
+        byte[] document = random(3 * FileService.PART_BYTES + 4000);   // 4 parts, the last one short
+        byte[] picture = random(70_000);
+        long chat, group, documentId, documentMessage, offlineId;
+        try (var server = new ChatServer(0, 0, PostgresChatStore.open(db), true, folder);
+             var alice = new Client(server.port(), a).login(true);
+             var bob = new Client(server.port(), b).login(true);
+             var carol = new Client(server.port(), c).login(true)) {
+            check(alice.hello.path("maxFileBytes").asLong() == FileService.MAX_FILE_BYTES, "HELLO_OK maxFileBytes");
+            check(alice.hello.path("filePartBytes").asInt() == FileService.PART_BYTES, "HELLO_OK filePartBytes");
+            alice.op(JsonCodec.object("CONTACT_REQUEST").put("username", b));
+            bob.op(JsonCodec.object("CONTACT_ACCEPT").put("username", a));
+            chat = alice.op(JsonCodec.object("PRIVATE_OPEN").put("username", b)).path("chatId").asLong();
+            group = alice.op(JsonCodec.object("GROUP_CREATE").put("title", "Files")).path("chatId").asLong();
+            alice.op(JsonCodec.object("GROUP_ADD").put("chatId", group).put("username", b));
+
+            // f01 parts out of order, one part twice (idempotent), a hostile file name
+            var ready = alice.start("../../secret/report.pdf", "Application/PDF", document.length, sha(document), false);
+            long uploadId = ready.path("uploadId").asLong();
+            check(ready.path("parts").asInt() == 4 && ready.path("partBytes").asInt() == FileService.PART_BYTES, "f01 READY parts");
+            for (int part : new int[]{3, 0, 2, 0, 1}) alice.sendPart(uploadId, document, part);
+            check(count(folder, "*.part") == 1, "f01 partial file on disk");
+            var done = alice.finish(uploadId);
+            documentId = done.path("attachmentId").asLong();
+            check(documentId == uploadId && done.path("fileName").asText().equals("report.pdf"), "f01 only the last path segment is kept");
+            check(done.path("sha256").asText().equals(sha(document)) && done.path("size").asLong() == document.length, "f01 DONE size and SHA-256");
+            check(count(folder, "*.bin") == 1 && count(folder, "*.part") == 0, "f01 stored under a random name, .part renamed");
+            check(alice.finish(uploadId).path("attachmentId").asLong() == documentId, "f01 a repeated FINISH answers from the database");
+            System.out.println("PASS f01 upload in parts (out of order, repeated part, repeated FINISH)");
+
+            // f02 send, live event, idempotent send, download by the other member
+            var send = JsonCodec.object("MESSAGE_SEND").put("chatId", chat).put("clientMessageId", UUID.randomUUID().toString()).put("attachmentId", documentId);
+            var message = alice.op(send).path("message");
+            documentMessage = message.path("messageId").asLong();
+            check("FILE".equals(message.path("kind").asText()) && "report.pdf".equals(message.path("content").asText()), "f02 FILE message");
+            check(message.path("attachment").path("attachmentId").asLong() == documentId
+                    && "application/pdf".equals(message.path("attachment").path("contentType").asText()), "f02 attachment metadata");
+            check(alice.op(send).path("message").path("messageId").asLong() == documentMessage, "f02 idempotent MESSAGE_SEND");
+            alice.denied(send.deepCopy().put("attachmentId", documentId + 999), "FORBIDDEN");
+            var live = bob.event("MESSAGE", e -> e.path("message").path("messageId").asLong() == documentMessage);
+            check(live.path("message").path("attachment").path("size").asLong() == document.length, "f02 live event carries the attachment");
+            check(Arrays.equals(bob.download(documentId), document), "f02 bob downloads the same bytes");
+            bob.refused(FILE_CHUNK, ByteBuffer.allocate(20).putLong(documentId).putLong(document.length).putInt(10).array(), "BAD_PAYLOAD", "f02 offset past the end");
+            bob.refused(FILE_CHUNK, ByteBuffer.allocate(20).putLong(documentId).putLong(0).putInt(FileService.PART_BYTES + 1).array(), "BAD_PAYLOAD", "f02 chunk too long");
+            System.out.println("PASS f02 FILE message, idempotent send, download with SHA-256");
+
+            // f03 permissions
+            carol.denied(JsonCodec.object("FILE_DOWNLOAD_OPEN").put("attachmentId", documentId), "FORBIDDEN");
+            carol.denied(JsonCodec.object("FILE_DOWNLOAD_OPEN").put("attachmentId", 987654321L), "FORBIDDEN");
+            Frame noGrant = carol.chunk(documentId, 0, 100);
+            check(noGrant.type() == ERROR && text(noGrant.body()).equals("FORBIDDEN"), "f03 chunk without a grant");
+            bob.denied(JsonCodec.object("MESSAGE_SEND").put("chatId", chat).put("clientMessageId", UUID.randomUUID().toString()).put("attachmentId", documentId), "FORBIDDEN");
+            bob.denied(JsonCodec.object("MESSAGE_SEND").put("chatId", chat).put("clientMessageId", UUID.randomUUID().toString())
+                    .put("attachmentId", documentId).put("content", "x"), "BAD_PAYLOAD");
+            System.out.println("PASS f03 non-members, unknown ids and other users' uploads are refused");
+
+            // f04 validation at START
+            alice.denied(JsonCodec.object("FILE_UPLOAD_START").put("fileName", "big.bin").put("contentType", "application/octet-stream")
+                    .put("size", FileService.MAX_FILE_BYTES + 1).put("sha256", sha(document)), "FILE_TOO_LARGE");
+            alice.denied(JsonCodec.object("FILE_UPLOAD_START").put("fileName", "empty.txt").put("contentType", "text/plain")
+                    .put("size", 0).put("sha256", sha(new byte[0])), "BAD_PAYLOAD");
+            alice.denied(JsonCodec.object("FILE_UPLOAD_START").put("fileName", "a.txt").put("contentType", "text/plain")
+                    .put("size", 5).put("sha256", "ABC"), "BAD_PAYLOAD");
+            alice.denied(JsonCodec.object("FILE_UPLOAD_START").put("fileName", "a.txt").put("contentType", "not a type")
+                    .put("size", 5).put("sha256", sha(document)), "BAD_PAYLOAD");
+            alice.denied(JsonCodec.object("FILE_UPLOAD_START").put("fileName", "a.txt").put("contentType", "text/plain")
+                    .put("size", 5).put("sha256", sha(document)).put("path", "C:/"), "BAD_PAYLOAD");
+            alice.denied(JsonCodec.object("FILE_UPLOAD_START").put("fileName", "a.txt").put("contentType", "text/plain")
+                    .put("size", 5).put("sha256", sha(document)).put("voice", true), "BAD_VOICE");
+            System.out.println("PASS f04 size limit, empty file, checksum, type and unknown fields");
+
+            // f05 part errors, incomplete FINISH, upload limit, cancel
+            byte[] two = random(FileService.PART_BYTES + 10);
+            long first = alice.start("two.bin", "application/octet-stream", two.length, sha(two), false).path("uploadId").asLong();
+            alice.refused(FILE_PART, ByteBuffer.allocate(12 + 9).putLong(first).putInt(1).array(), "FILE_PART_INVALID", "f05 wrong last part length");
+            alice.refused(FILE_PART, ByteBuffer.allocate(12 + 10).putLong(first).putInt(2).array(), "FILE_PART_INVALID", "f05 part index out of range");
+            alice.refused(FILE_PART, ByteBuffer.allocate(12 + 10).putLong(first + 777).putInt(0).array(), "UPLOAD_NOT_FOUND", "f05 unknown upload");
+            bob.refused(FILE_PART, ByteBuffer.allocate(12 + 10).putLong(first).putInt(1).array(), "UPLOAD_NOT_FOUND", "f05 another connection's upload");
+            alice.refused(FILE_PART, ByteBuffer.allocate(5).array(), "BAD_PAYLOAD", "f05 truncated part");
+            alice.sendPart(first, two, 1);
+            alice.denied(JsonCodec.object("FILE_UPLOAD_FINISH").put("uploadId", first), "FILE_INCOMPLETE");
+            long second = alice.start("other.bin", "application/octet-stream", two.length, sha(two), false).path("uploadId").asLong();
+            alice.denied(JsonCodec.object("FILE_UPLOAD_START").put("fileName", "third.bin").put("contentType", "application/octet-stream")
+                    .put("size", two.length).put("sha256", sha(two)), "UPLOAD_LIMIT");
+            check(alice.op(JsonCodec.object("FILE_UPLOAD_CANCEL").put("uploadId", second)).path("type").asText().equals("OK"), "f05 cancel");
+            check(alice.op(JsonCodec.object("FILE_UPLOAD_CANCEL").put("uploadId", second)).path("type").asText().equals("OK"), "f05 cancel is idempotent");
+            alice.refused(FILE_PART, ByteBuffer.allocate(12 + 10).putLong(second).putInt(1).array(), "UPLOAD_NOT_FOUND", "f05 part after cancel");
+            eventually(() -> "FAILED".equals(status(db, second)), "f05 cancelled upload marked FAILED");
+            alice.sendPart(first, two, 0);
+            check(alice.finish(first).path("attachmentId").asLong() == first, "f05 the first upload still finishes");
+            alice.denied(send.deepCopy().put("attachmentId", first), "CLIENT_ID_CONFLICT");
+            System.out.println("PASS f05 invalid parts, FILE_INCOMPLETE, UPLOAD_LIMIT, idempotent cancel");
+
+            // f06 wrong checksum: FILE_INTEGRITY, row FAILED, files deleted
+            byte[] corrupt = random(1000);
+            long bad = alice.start("bad.txt", "text/plain", corrupt.length, sha(random(1000)), false).path("uploadId").asLong();
+            alice.sendPart(bad, corrupt, 0);
+            alice.denied(JsonCodec.object("FILE_UPLOAD_FINISH").put("uploadId", bad), "FILE_INTEGRITY");
+            eventually(() -> "FAILED".equals(status(db, bad)), "f06 corrupt upload marked FAILED");
+            alice.denied(JsonCodec.object("MESSAGE_SEND").put("chatId", chat).put("clientMessageId", UUID.randomUUID().toString()).put("attachmentId", bad), "FILE_NOT_READY");
+            System.out.println("PASS f06 SHA-256 mismatch is refused and cleaned up");
+
+            // f07 a closed connection cancels its upload and deletes the partial file
+            long before = count(folder, "*.part");
+            long dropped;
+            try (var leaving = new Client(server.port(), a + "x")) {
+                leaving.login(true);
+                dropped = leaving.start("cut.bin", "application/octet-stream", two.length, sha(two), false).path("uploadId").asLong();
+                leaving.sendPart(dropped, two, 0);
+                check(count(folder, "*.part") == before + 1, "f07 partial file exists");
+            }
+            eventually(() -> "FAILED".equals(status(db, dropped)), "f07 upload of a closed connection marked FAILED");
+            eventually(() -> count(folder, "*.part") == before, "f07 partial file deleted");
+            System.out.println("PASS f07 disconnect cancels the upload");
+
+            // f08 voice: the server reads the WAV itself
+            byte[] voice = wav(1500);
+            var voiceDone = alice.upload("rec.wav", Wav.CONTENT_TYPE, voice, true);
+            check(voiceDone.path("durationMs").asInt() == 1500, "f08 duration from the WAV header");
+            var voiceMessage = alice.send(group, voiceDone.path("attachmentId").asLong());
+            check("VOICE".equals(voiceMessage.path("kind").asText()) && voiceMessage.path("content").asText().equals("Voice message (0:02)"), "f08 VOICE message and label");
+            var attachment = voiceMessage.path("attachment");
+            check(attachment.path("durationMs").asInt() == 1500 && "pcm_s16le".equals(attachment.path("codec").asText())
+                    && attachment.path("sampleRate").asInt() == 16000, "f08 codec and sample rate");
+            long voiceMessageId = voiceMessage.path("messageId").asLong();
+            bob.event("MESSAGE", e -> e.path("message").path("messageId").asLong() == voiceMessageId);
+            check(carol.noMessage(voiceMessageId), "f08 a non-member gets no event");
+            byte[] noise = random(5000);
+            long fake = alice.start("fake.wav", Wav.CONTENT_TYPE, noise.length, sha(noise), true).path("uploadId").asLong();
+            alice.sendPart(fake, noise, 0);
+            alice.denied(JsonCodec.object("FILE_UPLOAD_FINISH").put("uploadId", fake), "BAD_VOICE");
+            System.out.println("PASS f08 voice message: duration, codec and rate from the server's WAV check");
+
+            // f09 forward reuses the file; deleting every message frees it
+            var forwarded = bob.op(JsonCodec.object("MESSAGE_SEND").put("chatId", group).put("clientMessageId", UUID.randomUUID().toString())
+                    .put("forwardId", documentMessage)).path("message");
+            check("FILE".equals(forwarded.path("kind").asText()) && forwarded.path("attachment").path("attachmentId").asLong() == documentId, "f09 forward shares the attachment");
+            alice.op(JsonCodec.object("MESSAGE_DELETE").put("messageId", documentMessage));
+            check(Arrays.equals(alice.download(documentId), document), "f09 still downloadable through the forward");
+            server.files().cleanup().get(5, TimeUnit.SECONDS);
+            check("READY".equals(status(db, documentId)), "f09 kept while a message uses it");
+            bob.op(JsonCodec.object("MESSAGE_DELETE").put("messageId", forwarded.path("messageId").asLong()));
+            bob.denied(JsonCodec.object("FILE_DOWNLOAD_OPEN").put("attachmentId", documentId), "FORBIDDEN");
+            long bins = count(folder, "*.bin");
+            server.files().cleanup().get(5, TimeUnit.SECONDS);
+            check("DELETED".equals(status(db, documentId)) && count(folder, "*.bin") == bins - 1, "f09 deleted with its last message");
+            System.out.println("PASS f09 forward, then delete: file removed only after the last message");
+
+            // f10 an upload that is never sent expires
+            long unsent = alice.upload("unsent.txt", "text/plain", random(300), false).path("attachmentId").asLong();
+            sql(db, "UPDATE attachments SET created_at = now() - interval '2 hours' WHERE id=?", unsent);
+            server.files().cleanup().get(5, TimeUnit.SECONDS);
+            check("DELETED".equals(status(db, unsent)), "f10 unsent upload expired");
+            alice.denied(JsonCodec.object("MESSAGE_SEND").put("chatId", chat).put("clientMessageId", UUID.randomUUID().toString()).put("attachmentId", unsent), "FILE_NOT_READY");
+            System.out.println("PASS f10 unsent uploads expire after " + FileService.UNSENT_MINUTES + " minutes");
+
+            // f11 offline recipient: sent while bob is away
+            check(bob.request(QUIT, EMPTY).type() == OK, "f11 bob leaves");
+            offlineId = alice.upload("photo.png", "image/png", picture, false).path("attachmentId").asLong();
+            alice.send(chat, offlineId);
+        }
+        // f11 after a restart bob finds it in the history and downloads it
+        try (var server = new ChatServer(0, 0, PostgresChatStore.open(db), true, folder)) {
+            try (var bob = new Client(server.port(), b).login(false)) {
+                var history = bob.op(JsonCodec.object("HISTORY").put("limit", 100)).path("messages");
+                boolean found = false;
+                for (var m : history) found |= m.path("attachment").path("attachmentId").asLong() == offlineId;
+                check(found, "f11 history after restart has the attachment");
+                check(Arrays.equals(bob.download(offlineId), picture), "f11 download after restart");
+            }
+            System.out.println("PASS f11 offline recipient and server restart");
+            clientApi(server, a, b, folder);   // the raw clients are closed: an account signs in only once
+        }
+    }
+
+    /** f12 the API of the JavaFX client: progress, window, SHA-256 check, cancel. */
+    private static void clientApi(ChatServer server, String a, String b, Path folder) throws Exception {
+        var ui = Executors.newSingleThreadExecutor(r -> new Thread(r, "fake-fx"));
+        var tls = new DemoKeys().clientContext(true);
+        ChatService alice = new ChatService("localhost", server.port(), a, () -> tls, () -> { throw new AssertionError(); }, ui, new ChatService.Listener() {}, true);
+        ChatService bob = new ChatService("localhost", server.port(), b, () -> tls, () -> { throw new AssertionError(); }, ui, new ChatService.Listener() {}, true);
+        Path work = Files.createTempDirectory("pms-client-");
+        try {
+            // A service in another session than the raw client above: log in again.
+            alice.connect(bytes(PASSWORD), false).get(10, TimeUnit.SECONDS);
+            bob.connect(bytes(PASSWORD), false).get(10, TimeUnit.SECONDS);
+            check(alice.maxFileBytes() == FileService.MAX_FILE_BYTES && alice.filePartBytes() == FileService.PART_BYTES, "f12 limits from HELLO_OK");
+            long chat = alice.operation(JsonCodec.object("PRIVATE_OPEN").put("username", b)).get(5, TimeUnit.SECONDS).path("chatId").asLong();
+            byte[] data = random(1_000_000);
+            Path source = work.resolve("archive.zip");
+            Files.write(source, data);
+            var updates = new CopyOnWriteArrayList<long[]>();
+            var uploaded = FileTransfer.upload(alice, source, null, false, (done, total) -> updates.add(new long[]{done, total}))
+                    .result().get(30, TimeUnit.SECONDS);
+            check(uploaded.size() == data.length && uploaded.fileName().equals("archive.zip"), "f12 upload result");
+            check(!updates.isEmpty() && updates.getLast()[0] == data.length && updates.getLast()[1] == data.length, "f12 progress ends at 100%");
+            long message = alice.operation(JsonCodec.object("MESSAGE_SEND").put("chatId", chat).put("clientMessageId", UUID.randomUUID().toString())
+                    .put("attachmentId", uploaded.attachmentId())).get(5, TimeUnit.SECONDS).path("message").path("messageId").asLong();
+            check(message > 0, "f12 message sent");
+            var remote = FileTransfer.describe(bob, uploaded.attachmentId()).get(5, TimeUnit.SECONDS);
+            check(remote.contentType().equals("application/zip") && remote.size() == data.length, "f12 describe");
+            Path target = work.resolve("saved.zip");
+            check(FileTransfer.download(bob, uploaded.attachmentId(), target, null).result().get(30, TimeUnit.SECONDS).equals(target), "f12 download");
+            check(Arrays.equals(Files.readAllBytes(target), data), "f12 same bytes after download");
+            try (Stream<Path> left = Files.list(work)) { check(left.noneMatch(p -> p.getFileName().toString().endsWith(".part")), "f12 no temporary file left"); }
+
+            // cancel: the server cancels the upload too
+            Path big = work.resolve("big.bin");
+            Files.write(big, random(20_000_000));
+            var started = new CountDownLatch(1);
+            var transfer = FileTransfer.upload(alice, big, null, false, (done, total) -> { if (done > 0 && done < total) started.countDown(); });
+            check(started.await(10, TimeUnit.SECONDS), "f12 the big upload started");
+            transfer.cancel();   // in the middle of the parts
+            try {
+                transfer.result().get(10, TimeUnit.SECONDS);
+                check(false, "f12 cancelled upload must not succeed");
+            } catch (CancellationException expected) {   // CompletableFuture.get() throws it unwrapped
+                checks++;
+            }
+            eventually(() -> server.files().activeUploads() == 0, "f12 server cancelled the upload");
+            eventually(() -> count(folder, "*.part") == 0, "f12 partial file deleted");
+
+            // voice through the API
+            Path recording = work.resolve("voice.wav");
+            Files.write(recording, wav(2300));
+            var voice = FileTransfer.upload(alice, recording, null, true, null).result().get(10, TimeUnit.SECONDS);
+            check(voice.durationMs() != null && voice.durationMs() == 2300, "f12 voice duration");
+            System.out.println("PASS f12 client API: progress, download check, cancel, voice");
+        } finally {
+            alice.close();
+            bob.close();
+            ui.shutdownNow();
+            try (Stream<Path> files = Files.list(work)) { for (Path f : files.toList()) Files.deleteIfExists(f); }
+            Files.deleteIfExists(work);
+        }
+    }
+
+    /** f13 demo mode (memory store): no file support at all. */
+    private static void memoryMode() throws Exception {
+        var keys = new DemoKeys();
+        try (var server = new ChatServer(0, 0);
+             var conn = new ChatConnection("localhost", server.port(), keys.clientContext(true), e -> {}, e -> {})) {
+            check(server.files() == null, "f13 no FileService in memory mode");
+            check(conn.request(AUTH, new Named("ana", keys.token("ana")).pack()).type() == OK, "f13 auth");
+            check(conn.request(LOGIN, bytes("ana")).type() == OK, "f13 login");
+            var hello = JsonCodec.parse(conn.request(JSON, JsonCodec.encode(JsonCodec.object("HELLO").put("protocol", 2))).body());
+            check(!hello.has("maxFileBytes"), "f13 HELLO_OK without file limits");
+            Frame start = conn.request(JSON, JsonCodec.encode(JsonCodec.object("FILE_UPLOAD_START").put("fileName", "a.txt")
+                    .put("contentType", "text/plain").put("size", 1).put("sha256", sha(new byte[1]))));
+            check(start.type() == ERROR && text(start.body()).equals("BAD_TYPE"), "f13 FILE_UPLOAD_START refused");
+            Frame part = conn.request(FILE_PART, new byte[20]);
+            check(part.type() == ERROR && text(part.body()).equals("BAD_TYPE"), "f13 FILE_PART refused");
+        }
+        System.out.println("PASS f13 memory mode has no file transfer");
+    }
+}
