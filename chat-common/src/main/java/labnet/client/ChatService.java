@@ -7,6 +7,8 @@ import labnet.blocking.ChatConnection;
 import labnet.protocol.ChatMessage;
 import labnet.protocol.HistoryPage;
 import labnet.protocol.JsonCodec;
+import labnet.protocol.Notification;
+import labnet.protocol.Presence;
 
 import javax.net.ssl.SSLContext;
 import java.io.IOException;
@@ -53,6 +55,10 @@ public final class ChatService implements AutoCloseable {
         default void messageDeleted(long messageId) {}
         default void chatCleared(long chatId,long cutoff) {}
         default void receiptChanged(long messageId,String state) {}
+        /** Step 10: a PRESENCE event, for this user or for somebody this user may see. */
+        default void presenceChanged(Presence presence) {}
+        /** Step 10: a NOTIFICATION event; the server already applied the settings, muting and DO_NOT_DISTURB. */
+        default void notification(Notification notification, boolean sound, boolean visual) {}
     }
 
     /** The server answered with ERROR and this code (for example NO_SUCH_USER). */
@@ -83,6 +89,12 @@ public final class ChatService implements AutoCloseable {
 
     public static final int MAX_IN_FLIGHT = 4, OUTBOX = 32, MAX_TEXT = 4096, MAX_HISTORY = 100, MAX_EARLY_EVENTS = 1000;
     public static final long REPLY_TIMEOUT_MS = 10_000, QUIT_WAIT_MS = 3_000;
+    /**
+     * Step 10 heartbeat: after this long without sending anything, a protocol-2 connection sends PING (at most a
+     * third of the server's heartbeatTimeoutMs from HELLO_OK). A PING without a reply within REPLY_TIMEOUT_MS
+     * means the connection is dead: it is closed and the state becomes FAILED (CONNECTION_LOST).
+     */
+    public static final long HEARTBEAT_MS = 15_000;
     private static final int QUEUED = 0, SENT = 1, ABANDONED = 2;
     private static final String NOT_SENT = "Connection closed; request was not sent";
 
@@ -105,6 +117,10 @@ public final class ChatService implements AutoCloseable {
     private volatile int filePartBytes;
     /** File transfers share two of the four in-flight slots, so chat requests always find room. */
     final Semaphore fileSlots = new Semaphore(FileTransfer.MAX_FILE_REQUESTS);
+    private volatile long lastSent = System.nanoTime();   // Step 10: last frame written, for the heartbeat
+    private volatile long pingEveryMs = HEARTBEAT_MS;
+    private final java.util.concurrent.atomic.AtomicBoolean pinging = new java.util.concurrent.atomic.AtomicBoolean();
+    private ScheduledFuture<?> heartbeat;                 // guarded by this
 
     /**
      * Routes the events of one connection. Until the HELLO reply decides the protocol, binary events are
@@ -134,6 +150,15 @@ public final class ChatService implements AutoCloseable {
                 if ("CHAT_CHANGED".equals(event.path("type").asText())) { post(listener::chatChanged); return; }
                 if ("RECEIPT".equals(event.path("type").asText())) {
                     post(() -> listener.receiptChanged(event.path("messageId").asLong(),event.path("state").asText())); return;
+                }
+                if ("PRESENCE".equals(event.path("type").asText())) {   // Step 10
+                    Presence presence = JsonCodec.read(event.get("presence"), Presence.class);
+                    post(() -> listener.presenceChanged(presence)); return;
+                }
+                if ("NOTIFICATION".equals(event.path("type").asText())) {   // Step 10
+                    Notification notification = JsonCodec.read(event.get("notification"), Notification.class);
+                    boolean sound = event.path("sound").asBoolean(), visual = event.path("visual").asBoolean();
+                    post(() -> listener.notification(notification, sound, visual)); return;
                 }
                 if (!"MESSAGE".equals(event.get("type").asText())) return;   // newer event types: ignore
                 ChatMessage message = JsonCodec.read(event.get("message"), ChatMessage.class);
@@ -248,6 +273,7 @@ public final class ChatService implements AutoCloseable {
             connection = opened;
             protocol = version;
             setState(State.ONLINE, null);
+            if (version == 2) startHeartbeat(opened);
         }
         ChatConnection current = opened;
         opened.ended().thenRun(() -> onEnded(current));
@@ -266,7 +292,33 @@ public final class ChatService implements AutoCloseable {
         generalChatId = ok.path("generalChatId").asLong();
         maxFileBytes = ok.path("maxFileBytes").asLong(0);
         filePartBytes = ok.path("filePartBytes").asInt(0);
+        long serverTimeout = ok.path("heartbeatTimeoutMs").asLong(0);
+        pingEveryMs = serverTimeout > 0 ? Math.max(100, Math.min(HEARTBEAT_MS, serverTimeout / 3)) : HEARTBEAT_MS;
         return 2;
+    }
+
+    /** Step 10: the PING interval of the current connection (from HELLO_OK). */
+    public long heartbeatMillis() { return pingEveryMs; }
+
+    private void startHeartbeat(ChatConnection target) {   // caller holds the lock
+        if (heartbeat != null) heartbeat.cancel(false);
+        long check = Math.max(50, pingEveryMs / 3);
+        lastSent = System.nanoTime();
+        try {
+            heartbeat = timers.scheduleWithFixedDelay(() -> beat(target), check, check, TimeUnit.MILLISECONDS);
+        } catch (RejectedExecutionException closedService) {
+            heartbeat = null;
+        }
+    }
+
+    /** One PING when nothing was sent for a while; an unanswered PING closes the connection (it is dead). */
+    private void beat(ChatConnection target) {
+        if (!isCurrent(target) || System.nanoTime() - lastSent < TimeUnit.MILLISECONDS.toNanos(pingEveryMs)) return;
+        if (!pinging.compareAndSet(false, true)) return;
+        send(PING, EMPTY, OK).whenComplete((frame, error) -> {
+            pinging.set(false);
+            if (error instanceof UnknownOutcome && isCurrent(target)) target.close();   // onEnded reports CONNECTION_LOST
+        });
     }
 
     /**
@@ -435,6 +487,7 @@ public final class ChatService implements AutoCloseable {
         CompletableFuture<Frame> reply;
         try {
             reply = target.submit(type, body);
+            lastSent = System.nanoTime();
         } catch (ChatConnection.WriteOutcomeUnknown failure) {
             inFlight.release();
             result.completeExceptionally(new UnknownOutcome(failure));
@@ -471,6 +524,7 @@ public final class ChatService implements AutoCloseable {
             if (connection != ended) return;
             connection = null;
             protocol = 0;
+            if (heartbeat != null) { heartbeat.cancel(false); heartbeat = null; }
             if (leaving || closed) setState(State.DISCONNECTED, null);
             else setState(State.FAILED, new ConnectionLost());
         }

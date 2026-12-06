@@ -74,6 +74,20 @@ public final class PostgresChatStore implements ChatStore {
     public AttachmentRepository.Download download(String user, long id) throws SQLException {
         return database.inTransaction(c -> attachments.download(c, user, id));
     }
+    // Step 10: presence and status messages, one transaction per call, always on the store writer (PresenceService).
+    private final PresenceRepository presence = new PresenceRepository();
+    public ConversationRepository.Result presence(String user, com.fasterxml.jackson.databind.JsonNode request, java.util.Set<String> live) throws SQLException {
+        return database.inTransaction(c -> presence.execute(c, user, request, live));
+    }
+    public java.util.List<ConversationRepository.Directed> presenceConnected(String user) throws SQLException {
+        return database.inTransaction(c -> presence.connected(c, user));
+    }
+    public java.util.List<ConversationRepository.Directed> presenceDisconnected(String user) throws SQLException {
+        return database.inTransaction(c -> presence.disconnected(c, user));
+    }
+    public java.util.List<ConversationRepository.Directed> presenceSweep(java.util.Set<String> live) throws SQLException {
+        return database.inTransaction(c -> presence.sweep(c, live));
+    }
     private final AccountRepository accounts = new AccountRepository();
 
     public boolean registerAccount(String username, String hash) throws SQLException {

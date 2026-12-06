@@ -1,4 +1,4 @@
-# PostgreSQL — схема и работа (стъпки 1–9)
+# PostgreSQL — схема и работа (стъпки 1–10)
 
 [Главен README](../README.md) · [Step 4](steps/STEP_04.md) · [Тестове](TESTING.md)
 
@@ -34,8 +34,9 @@ CREATE DATABASE pms_chat_test OWNER pms_test;
 | V4 | Message request hash — fingerprint за надеждно изпращане |
 | V5 | Personal chat deletion — `chat_settings.cleared_through_id` и `message_hidden` |
 | V6 | Message attachments — `messages.attachment_id`, `voice_messages` с ключ по attachment (Step 9) |
+| V7 | Presence and settings — `user_presence.preferred_state`, таблица `user_settings`, индекси за известията и изтичащите статуси (Step 10) |
 
-V1–V2 са запазени, V3–V6 надграждат. Стъпка 8 използва съществуващата схема; стъпка 9 добавя V6 без нови таблици. Не редактирайте вече приложени миграции. Следващите промени се правят с нова миграция при необходимост.
+V1–V2 са запазени, V3–V7 надграждат. Стъпка 8 използва съществуващата схема; стъпка 9 добавя V6 без нови таблици; стъпка 10 добавя V7 с една нова таблица (`user_settings`). Не редактирайте вече приложени миграции. Следващите промени се правят с нова миграция при необходимост.
 
 ## Таблици и използване
 
@@ -47,9 +48,9 @@ V1–V2 са запазени, V3–V6 надграждат. Стъпка 8 из
 | Контакти | `contacts`, `contact_categories`, `contact_blocks` |
 | Разговори | `chats`, `chat_members`, `chat_settings` |
 | Съобщения | `messages`, `message_quotes`, `message_forwards`, `message_mentions`, `message_receipts`, `message_hidden` |
-| Известия | `notifications`, `notification_settings` |
+| Присъствие, известия и настройки (Step 10) | `user_presence`, `user_status_messages`, `notifications`, `notification_settings`, `user_settings`, `chat_settings.muted_until` |
 | Файлове и глас (Step 9) | `attachments`, `voice_messages` |
-| Предвидени функции | `calls`, `call_participants`, `user_presence`, `user_status_messages` |
+| Предвидени функции | `calls`, `call_participants` |
 | Миграции | `flyway_schema_history` |
 
 Наличието на таблица не означава, че съответната функция е реализирана. Известия за mention се записват, но отделен пълен център за известия и настройки предстоят.

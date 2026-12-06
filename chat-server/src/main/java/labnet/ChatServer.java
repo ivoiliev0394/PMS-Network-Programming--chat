@@ -116,8 +116,14 @@ public final class ChatServer implements AutoCloseable {
         }
     }
     private void run() {
+        long heartbeatCheck = System.nanoTime();
         try {
             while (running) {
+                // Step 10: about once a second, close the protocol-2 sessions that missed their heartbeat.
+                if (System.nanoTime() - heartbeatCheck >= TimeUnit.SECONDS.toNanos(1)) {
+                    heartbeatCheck = System.nanoTime();
+                    room.checkHeartbeats();
+                }
                 selector.select(150);
                 var ready = selector.selectedKeys().iterator();
                 while (ready.hasNext()) {
@@ -192,6 +198,10 @@ public final class ChatServer implements AutoCloseable {
     public String storage() { return room.store().describe(); }
     /** Step 9 file service, or null without real accounts. */
     public FileService files() { return room.files(); }
+    /** Step 10: presence service, or null without real accounts. */
+    public labnet.presence.PresenceService presence() { return room.presence(); }
+    /** Step 10: a shorter heartbeat timeout (the checks use about a second). */
+    public void heartbeatTimeout(long millis) { room.heartbeatTimeout(millis); }
 
     public static void main(String[] args) throws Exception {
         var opts = new Options(args);

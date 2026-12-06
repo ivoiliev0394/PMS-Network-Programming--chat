@@ -65,6 +65,7 @@ public abstract class Session extends Room.Peer {
         item.done.complete(true);
     }
     protected void dispatch(Frame frame) {
+        heard();   // Step 10: every frame is a sign of life for the heartbeat check
         if (frame.id() <= lastId || Frame.isEvent(frame.type())) { close(); return; }
         lastId = frame.id();
         int outstanding = inFlight.incrementAndGet();

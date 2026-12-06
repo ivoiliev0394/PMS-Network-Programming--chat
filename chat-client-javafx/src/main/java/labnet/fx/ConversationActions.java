@@ -32,7 +32,7 @@ final class ConversationActions {
         boolean busy;
         View(AccountContext a,Window owner,String title,String subtitle) {
             account=a; dialog.setTitle(title+" | PMS Chat"); dialog.initOwner(owner); dialog.setResizable(true);
-            var pane=dialog.getDialogPane(); pane.getStyleClass().addAll("auth-dialog","management-dialog"); pane.getStylesheets().add(ConversationActions.class.getResource("style.css").toExternalForm());
+            var pane=dialog.getDialogPane(); pane.getStyleClass().addAll("auth-dialog","management-dialog"); FontScale.style(pane);
             pane.setPrefWidth(650); body.setPadding(new Insets(0));
             var heading=label(title); heading.getStyleClass().add("auth-title"); var sub=label(subtitle+"  •  "+a.name()); sub.getStyleClass().add("auth-subtitle");
             status.getStyleClass().add("muted-label"); status.setMinHeight(28);
@@ -83,12 +83,12 @@ final class ConversationActions {
     }
     private static TextField field(String prompt){var t=new TextField();t.setPromptText(prompt);return t;}
     private static void input(View v,String title,String initial,Consumer<String> done){
-        var d=new Dialog<String>(); d.initOwner(v.window());d.setTitle(title);d.setResizable(true);var p=d.getDialogPane();p.getStyleClass().addAll("auth-dialog","management-dialog");p.getStylesheets().add(ConversationActions.class.getResource("style.css").toExternalForm());
+        var d=new Dialog<String>(); d.initOwner(v.window());d.setTitle(title);d.setResizable(true);var p=d.getDialogPane();p.getStyleClass().addAll("auth-dialog","management-dialog");FontScale.style(p);
         var t=field(title);t.setText(initial);var form=new VBox(10,label(title),t);form.getStyleClass().add("management-form");p.setContent(form);p.setPrefWidth(430);var save=new ButtonType("Save",ButtonBar.ButtonData.OK_DONE);p.getButtonTypes().addAll(save,ButtonType.CANCEL);styleDialogButtons(p);p.lookupButton(save).disableProperty().bind(t.textProperty().isEmpty());d.setResultConverter(b->b==save?t.getText().strip():null);d.showAndWait().ifPresent(done);
     }
     static boolean confirm(Window owner,String title,String explanation,String action){
         var d=new Dialog<ButtonType>(); d.initOwner(owner);d.setTitle(title+" | PMS Chat");
-        var p=d.getDialogPane();p.getStyleClass().addAll("auth-dialog","management-dialog");p.getStylesheets().add(ConversationActions.class.getResource("style.css").toExternalForm());
+        var p=d.getDialogPane();p.getStyleClass().addAll("auth-dialog","management-dialog");FontScale.style(p);
         var h=label(title);h.getStyleClass().add("auth-title");var content=new VBox(12,h,label(explanation));content.getStyleClass().add("management-form");p.setContent(content);p.setPrefWidth(440);
         var yes=new ButtonType(action,ButtonBar.ButtonData.OK_DONE);p.getButtonTypes().addAll(ButtonType.CANCEL,yes);styleDialogButtons(p);
         p.lookupButton(yes).getStyleClass().remove("management-primary");p.lookupButton(yes).getStyleClass().add("management-danger");
@@ -97,7 +97,7 @@ final class ConversationActions {
     }
     private static void choose(View v,String title,List<JsonNode> options,Function<JsonNode,String> render,Consumer<JsonNode> done){
         if(options.isEmpty()){v.status.setText("No eligible items.");return;}
-        var d=new Dialog<JsonNode>();d.initOwner(v.window());d.setTitle(title);d.setResizable(true);var p=d.getDialogPane();p.getStyleClass().addAll("auth-dialog","management-dialog");p.getStylesheets().add(ConversationActions.class.getResource("style.css").toExternalForm());
+        var d=new Dialog<JsonNode>();d.initOwner(v.window());d.setTitle(title);d.setResizable(true);var p=d.getDialogPane();p.getStyleClass().addAll("auth-dialog","management-dialog");FontScale.style(p);
         var l=list(render);l.getItems().setAll(options);p.setContent(l);p.setPrefWidth(450);var ok=new ButtonType("Select",ButtonBar.ButtonData.OK_DONE);p.getButtonTypes().addAll(ok,ButtonType.CANCEL);styleDialogButtons(p);p.lookupButton(ok).disableProperty().bind(l.getSelectionModel().selectedItemProperty().isNull());d.setResultConverter(b->b==ok?l.getSelectionModel().getSelectedItem():null);d.showAndWait().ifPresent(done);
     }
     private static List<JsonNode> items(JsonNode r){var a=new ArrayList<JsonNode>();r.path("items").forEach(a::add);return a;}
@@ -151,7 +151,7 @@ final class ConversationActions {
         v.body.getChildren().addAll(l,section("Conversations",button("New group",()->groupForm(v,null,refresh)),button("Open chat",()->selected(v,l,n->{a.openChat(n.path("id").asLong());v.dialog.close();}))),section("Manage group",button("Members and roles",()->selected(v,l,n->members(a,v.window(),n))),button("Edit group",()->selected(v,l,n->groupForm(v,n,refresh))),button("Leave group",()->selected(v,l,n->{if(confirm(v.window(),"Leave group?","You will lose access to this group.","Leave group"))v.mutate(req("GROUP_LEAVE").put("chatId",n.path("id").asLong()),refresh);})),button("Refresh",refresh)),section("Owner actions",remove));v.show(refresh);
     }
     private static void groupForm(View v,JsonNode group,Runnable refresh){
-        var d=new Dialog<ObjectNode>();d.initOwner(v.window());d.setTitle(group==null?"New group":"Edit group");d.setResizable(true);var p=d.getDialogPane();p.getStyleClass().addAll("auth-dialog","management-dialog");p.getStylesheets().add(ConversationActions.class.getResource("style.css").toExternalForm());
+        var d=new Dialog<ObjectNode>();d.initOwner(v.window());d.setTitle(group==null?"New group":"Edit group");d.setResizable(true);var p=d.getDialogPane();p.getStyleClass().addAll("auth-dialog","management-dialog");FontScale.style(p);
         var name=field("Group name");var desc=new TextArea();desc.setPromptText("Description (optional)");desc.setPrefRowCount(3);if(group!=null){name.setText(text(group,"title"));desc.setText(text(group,"description"));}var form=new VBox(10,label("Group name"),name,label("Description"),desc);form.getStyleClass().add("management-form");p.setContent(form);p.setPrefWidth(460);var save=new ButtonType("Save",ButtonBar.ButtonData.OK_DONE);p.getButtonTypes().addAll(save,ButtonType.CANCEL);styleDialogButtons(p);p.lookupButton(save).disableProperty().bind(name.textProperty().isEmpty());
         d.setResultConverter(b->{if(b!=save)return null;var n=req(group==null?"GROUP_CREATE":"GROUP_EDIT").put("title",name.getText().strip());if(!desc.getText().isBlank())n.put("description",desc.getText().strip());if(group!=null)n.put("chatId",group.path("id").asLong());return n;});d.showAndWait().ifPresent(n->v.call(n,r->{v.account.refreshUsers();if(group==null){v.account.openChat(r.path("chatId").asLong());v.dialog.close();}else refresh.run();}));
     }
@@ -210,15 +210,14 @@ final class ConversationActions {
     }
     static void styleMenu(ContextMenu menu) {
         if (!menu.getStyleClass().contains("pms-menu")) menu.getStyleClass().add("pms-menu");
-        var css = ConversationActions.class.getResource("style.css").toExternalForm();
-        if (!menu.getScene().getStylesheets().contains(css)) menu.getScene().getStylesheets().add(css);
+        FontScale.style(menu.getScene());   // Step 10: with the font size of the shown account
     }
     private static DialogPane messagingPane(Dialog<?> dialog, Window owner, String title, double width) {
         if (owner != null) dialog.initOwner(owner);
         dialog.setTitle(title + " | PMS Chat"); dialog.setResizable(true);
         var pane = dialog.getDialogPane();
         pane.getStyleClass().addAll("auth-dialog", "management-dialog", "messaging-dialog");
-        pane.getStylesheets().add(ConversationActions.class.getResource("style.css").toExternalForm());
+        FontScale.style(pane);
         pane.setPrefWidth(width); return pane;
     }
     private static VBox messagingBody(String title, String subtitle) {
@@ -337,12 +336,14 @@ final class ConversationActions {
         older.setOnAction(e->{pageNumber[0]++;load.run();});newest.setOnAction(e->{cursor[0]=Long.MAX_VALUE;pageNumber[0]=1;load.run();});
         dialog.setOnShown(e->load.run());dialog.show();
     }
-    static void error(Throwable failure) {
-        var dialog=new Dialog<Void>(); dialog.setTitle("Unable to continue | PMS Chat");
+    static void error(Throwable failure) { error("Unable to continue", UiText.describe(failure)); }
+    /** A refused action, in the same dialog as the errors: {@code heading} says what happened, {@code text} why. */
+    static void error(String heading, String text) {
+        var dialog=new Dialog<Void>(); dialog.setTitle(heading+" | PMS Chat");
         var owner=javafx.stage.Window.getWindows().stream().filter(javafx.stage.Window::isFocused).findFirst().orElse(null);
         if(owner!=null)dialog.initOwner(owner);
-        var pane=dialog.getDialogPane(); pane.getStyleClass().addAll("auth-dialog","management-dialog"); pane.getStylesheets().add(ConversationActions.class.getResource("style.css").toExternalForm());
-        var title=label("Unable to continue"); title.getStyleClass().add("auth-title");
-        var body=new VBox(12,title,label(UiText.describe(failure))); body.setPadding(new Insets(20)); pane.setContent(body); pane.setPrefWidth(460); pane.getButtonTypes().add(ButtonType.CLOSE);styleDialogButtons(pane);dialog.show();
+        var pane=dialog.getDialogPane(); pane.getStyleClass().addAll("auth-dialog","management-dialog"); FontScale.style(pane);
+        var title=label(heading); title.getStyleClass().add("auth-title");
+        var body=new VBox(12,title,label(text)); body.setPadding(new Insets(20)); pane.setContent(body); pane.setPrefWidth(460); pane.getButtonTypes().add(ButtonType.CLOSE);styleDialogButtons(pane);dialog.show();
     }
 }

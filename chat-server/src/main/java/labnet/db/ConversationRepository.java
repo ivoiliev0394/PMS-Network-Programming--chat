@@ -12,15 +12,30 @@ import java.util.regex.Pattern;
 
 /** Real-account operations. Called only on the serialized StoreGateway writer, one transaction per request. */
 public final class ConversationRepository {
-    public record Result(ObjectNode reply, ChatMessage message, List<String> recipients, ObjectNode event, List<String> eventRecipients) {
+    /**
+     * What one request produced: the reply, a stored message for {@code recipients}, one event for
+     * {@code eventRecipients} and (Step 10) events for one recipient each, such as notifications.
+     */
+    public record Result(ObjectNode reply, ChatMessage message, List<String> recipients, ObjectNode event, List<String> eventRecipients,
+                         List<Directed> directed) {
+        public Result(ObjectNode reply,ChatMessage message,List<String> recipients,ObjectNode event,List<String> eventRecipients) { this(reply,message,recipients,event,eventRecipients,List.of()); }
         public Result(ObjectNode reply,ChatMessage message,List<String> recipients) { this(reply,message,recipients,null,List.of()); }
+        /** Step 10: a reply plus events for single recipients. */
+        public static Result of(ObjectNode reply,List<Directed> directed) { return new Result(reply,null,List.of(),null,List.of(),List.copyOf(directed)); }
+        public Result with(List<Directed> more) {
+            var all=new ArrayList<>(directed); all.addAll(more);
+            return new Result(reply,message,recipients,event,eventRecipients,List.copyOf(all));
+        }
     }
+    /** Step 10: an EVENT_JSON body for one user; sent only if that user has a live protocol-2 session. */
+    public record Directed(String recipient, ObjectNode event) {}
     public static final class Rejected extends RuntimeException {
         public final String code;
         public Rejected(String code) { super(code, null, false, false); this.code=code; }
     }
-    private static void require(boolean ok, String code) { if (!ok) throw new Rejected(code); }
-    private static String text(JsonNode n, String field, int max) {
+    // Package-private: the Step 10 repositories validate and query the same way.
+    static void require(boolean ok, String code) { if (!ok) throw new Rejected(code); }
+    static String text(JsonNode n, String field, int max) {
         var v=n.get(field); require(v!=null && v.isTextual(),"BAD_PAYLOAD");
         String s=v.asText(); require(!s.isBlank() && s.length()<=max && s.indexOf(0)<0,"BAD_PAYLOAD"); return s;
     }
@@ -29,27 +44,27 @@ public final class ConversationRepository {
         require(v.isTextual() && v.asText().length()<=max && v.asText().indexOf(0)<0,"BAD_PAYLOAD");
         return v.asText().isBlank()?null:v.asText().strip();
     }
-    private static long number(JsonNode n,String field) {
+    static long number(JsonNode n,String field) {
         var v=n.get(field); require(v!=null && v.isIntegralNumber() && v.canConvertToLong() && v.longValue()>0,"BAD_PAYLOAD"); return v.longValue();
     }
-    private static void fields(JsonNode n,String... fields) {
+    static void fields(JsonNode n,String... fields) {
         var allowed=new HashSet<>(List.of(fields)); allowed.add("type"); require(JsonCodec.onlyFields(n,allowed),"BAD_PAYLOAD");
     }
-    private static PreparedStatement query(Connection c,String sql,Object... args) throws SQLException {
+    static PreparedStatement query(Connection c,String sql,Object... args) throws SQLException {
         var p=c.prepareStatement(sql);
         try { for(int i=0;i<args.length;i++) p.setObject(i+1,args[i]); return p; }
         catch(SQLException ex) { p.close(); throw ex; }
     }
-    private static int update(Connection c,String sql,Object... args) throws SQLException {
+    static int update(Connection c,String sql,Object... args) throws SQLException {
         try(var p=query(c,sql,args)) { return p.executeUpdate(); }
     }
-    private static long scalar(Connection c,String sql,Object... args) throws SQLException {
+    static long scalar(Connection c,String sql,Object... args) throws SQLException {
         try(var p=query(c,sql,args);var rs=p.executeQuery()) { return rs.next()?rs.getLong(1):0; }
     }
-    private static String string(Connection c,String sql,Object... args) throws SQLException {
+    static String string(Connection c,String sql,Object... args) throws SQLException {
         try(var p=query(c,sql,args);var rs=p.executeQuery()) { return rs.next()?rs.getString(1):null; }
     }
-    private static long user(Connection c,String name) throws SQLException {
+    static long user(Connection c,String name) throws SQLException {
         require(Frame.validName(name),"BAD_PAYLOAD");
         long id=scalar(c,"SELECT id FROM users WHERE username=? AND password_hash IS NOT NULL AND disabled_at IS NULL",name);
         require(id>0,"NO_SUCH_USER"); return id;
@@ -118,7 +133,7 @@ public final class ConversationRepository {
     }
     private static Result reply(ObjectNode n) { return new Result(n,null,List.of()); }
     private static ObjectNode ok() { return JsonCodec.object("OK"); }
-    private static List<Map<String,Object>> rows(Connection c,String sql,Object... args) throws SQLException {
+    static List<Map<String,Object>> rows(Connection c,String sql,Object... args) throws SQLException {
         List<Map<String,Object>> list=new ArrayList<>();
         try(var p=query(c,sql,args);var rs=p.executeQuery()) {
             var md=rs.getMetaData();
@@ -164,6 +179,7 @@ public final class ConversationRepository {
                 if(date!=null) try { var parsed=java.time.LocalDate.parse(date); require(!parsed.isAfter(java.time.LocalDate.now()),"BAD_PAYLOAD"); birth=java.sql.Date.valueOf(parsed); } catch(java.time.DateTimeException invalid){throw new Rejected("BAD_PAYLOAD");}
                 String visibility=text(n,"visibility",10); require(Set.of("EVERYONE","CONTACTS","NOBODY").contains(visibility),"BAD_PAYLOAD");
                 require(email==null || scalar(c,"SELECT count(*) FROM user_profiles WHERE lower(email)=lower(?) AND user_id<>?",email,me)==0,"EMAIL_EXISTS");
+                var seen=PRESENCE.audiences(c,me);   // Step 10: the visibility also decides who sees the presence
                 require(update(c,"""
                     INSERT INTO user_profiles(user_id,first_name,last_name,email,birth_date,about,profile_visibility)
                     VALUES (?,?,?,?,?,?,?) ON CONFLICT(user_id) DO UPDATE SET first_name=excluded.first_name,
@@ -172,7 +188,7 @@ public final class ConversationRepository {
                 var peers=new ArrayList<String>();
                 try(var q=query(c,"SELECT DISTINCT u.username FROM chats pc JOIN users u ON u.id=CASE WHEN pc.private_low=? THEN pc.private_high ELSE pc.private_low END WHERE pc.type='PRIVATE' AND (pc.private_low=? OR pc.private_high=?)",me,me,me);var rs=q.executeQuery()) {while(rs.next())peers.add(rs.getString(1));}
                 var saved=JsonCodec.object("PROFILE"); saved.set("items",JsonCodec.tree(rows(c,PROFILE_ROW,me)));
-                return new Result(saved,null,List.of(),JsonCodec.object("CHAT_CHANGED"),List.copyOf(peers));
+                return new Result(saved,null,List.of(),JsonCodec.object("CHAT_CHANGED"),List.copyOf(peers)).with(PRESENCE.revealed(c,seen));
             }
             case "SEARCH_USERS" -> {
                 fields(n,"prefix"); String prefix=text(n,"prefix",24); require(Frame.validName(prefix),"BAD_PAYLOAD");
@@ -185,6 +201,7 @@ public final class ConversationRepository {
                 WHERE co.owner_id=? ORDER BY u.username LIMIT 200""",me); }
             case "CONTACT_REQUEST", "CONTACT_ACCEPT", "CONTACT_DECLINE", "CONTACT_REMOVE", "BLOCK", "UNBLOCK" -> {
                 fields(n,"username"); long them=other(c,n,me);
+                var seen=PRESENCE.audiences(c,me,them);   // Step 10: who could see whom before the change
                 if(op.equals("BLOCK")) {
                     update(c,"INSERT INTO contact_blocks(blocker_id,blocked_id) VALUES (?,?) ON CONFLICT DO NOTHING",me,them);
                     update(c,"DELETE FROM contacts WHERE (owner_id=? AND contact_id=?) OR (owner_id=? AND contact_id=?)",me,them,them,me);
@@ -201,7 +218,12 @@ public final class ConversationRepository {
                         if(op.equals("CONTACT_ACCEPT")) {long chat=new ChatRepository().findOrCreatePrivate(c,me,them);update(c,"UPDATE chat_settings SET archived=false WHERE chat_id=? AND user_id IN (?,?)",chat,me,them);}
                     }
                 }
-                return new Result(ok(),null,List.of(),JsonCodec.object("CHAT_CHANGED"),List.of(username,n.path("username").asText()));
+                var result=new Result(ok(),null,List.of(),JsonCodec.object("CHAT_CHANGED"),List.of(username,n.path("username").asText()))
+                        .with(PRESENCE.revealed(c,seen));
+                // Step 10: a new request and an accepted one notify the other user (CONTACT_REQUEST).
+                if(op.equals("CONTACT_REQUEST")) return result.with(NOTIFY.forContact(c,me,username,them,username+" sent you a contact request"));
+                if(op.equals("CONTACT_ACCEPT")) return result.with(NOTIFY.forContact(c,me,username,them,username+" accepted your contact request"));
+                return result;
             }
             case "BLOCKS" -> { fields(n); return list(c,"BLOCKS","SELECT u.username FROM contact_blocks b JOIN users u ON u.id=b.blocked_id WHERE b.blocker_id=? ORDER BY u.username LIMIT 200",me); }
             case "CATEGORIES" -> { fields(n); return list(c,"CATEGORIES","SELECT id,name FROM contact_categories WHERE owner_id=? ORDER BY name LIMIT 200",me); }
@@ -213,16 +235,26 @@ public final class ConversationRepository {
                 require(cat==null || scalar(c,"SELECT count(*) FROM contact_categories WHERE id=? AND owner_id=?",cat,me)==1,"FORBIDDEN");
                 require(update(c,"UPDATE contacts SET category_id=? WHERE owner_id=? AND contact_id=? AND status='ACCEPTED'",cat,me,them)==1,"FORBIDDEN"); return reply(ok());
             }
+            // Step 10: also the other user of a private chat (peer), the unread counter and muting
+            // ("forever", an ISO time, or null). Unread = my receipts without read_at among the messages I can see.
             case "CHAT_LIST" -> { fields(n); return list(c,"CHAT_LIST","""
                 SELECT c.id,c.type,coalesce(c.title,u.username) AS title,cm.role,c.description,(c.system_key IS NOT NULL) AS is_system,
-                       CASE WHEN c.type<>'PRIVATE' THEN true ELSE %s END AS can_send
+                       CASE WHEN c.type<>'PRIVATE' THEN true ELSE %s END AS can_send,
+                       CASE WHEN c.type='PRIVATE' THEN u.username END AS peer,
+                       (SELECT count(*) FROM message_receipts r JOIN messages m ON m.id=r.message_id
+                         WHERE r.user_id=cm.user_id AND r.read_at IS NULL AND m.chat_id=c.id AND m.deleted_at IS NULL
+                           AND m.id>coalesce(cs.cleared_through_id,0)
+                           AND NOT EXISTS (SELECT 1 FROM message_hidden h WHERE h.message_id=m.id AND h.user_id=cm.user_id)) AS unread,
+                       CASE WHEN cs.muted_until='infinity' THEN 'forever'
+                            WHEN cs.muted_until>now() THEN to_char(cs.muted_until AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS"Z"') END AS muted_until
                 FROM chats c JOIN chat_members cm ON cm.chat_id=c.id
                 LEFT JOIN users u ON u.id=CASE WHEN c.private_low=cm.user_id THEN c.private_high ELSE c.private_low END
                 LEFT JOIN chat_settings cs ON cs.chat_id=c.id AND cs.user_id=cm.user_id
                 WHERE cm.user_id=? AND (c.type<>'PRIVATE' OR NOT coalesce(cs.archived,false)) ORDER BY c.id DESC LIMIT 200""".formatted(privatePermission("cm.user_id","u.id")),me); }
             case "PRIVATE_OPEN" -> {
                 fields(n,"username"); long them=other(c,n,me); privateAccess(c,me,them);
-                long chat=new ChatRepository().findOrCreatePrivate(c,me,them); update(c,"UPDATE chat_settings SET archived=false WHERE chat_id=? AND user_id=?",chat,me); return new Result(ok().put("chatId",chat),null,List.of(),JsonCodec.object("CHAT_CHANGED"),List.of(username,n.path("username").asText()));
+                var seen=PRESENCE.audiences(c,me,them);   // Step 10: a new private chat can show presence
+                long chat=new ChatRepository().findOrCreatePrivate(c,me,them); update(c,"UPDATE chat_settings SET archived=false WHERE chat_id=? AND user_id=?",chat,me); return new Result(ok().put("chatId",chat),null,List.of(),JsonCodec.object("CHAT_CHANGED"),List.of(username,n.path("username").asText())).with(PRESENCE.revealed(c,seen));
             }
             case "GROUP_CREATE" -> {
                 fields(n,"title","description"); String title=text(n,"title",100); String description=n.has("description")?text(n,"description",500):null;
@@ -232,13 +264,16 @@ public final class ConversationRepository {
             case "GROUP_DELETE" -> {
                 fields(n,"chatId"); long chat=number(n,"chatId"); require(group(c,chat,me).equals("OWNER"),"FORBIDDEN");
                 var recipients=members(c,chat);
+                String title=string(c,"SELECT title FROM chats WHERE id=?",chat);
                 require(update(c,"DELETE FROM chats WHERE id=? AND type='GROUP' AND system_key IS NULL",chat)==1,"FORBIDDEN");
-                return new Result(ok(),null,List.of(),JsonCodec.object("CHAT_CHANGED"),recipients);
+                // Step 10: the chat is gone, so this GROUP_CHANGE notification has no chat id.
+                return new Result(ok(),null,List.of(),JsonCodec.object("CHAT_CHANGED"),recipients)
+                        .with(NOTIFY.forGroup(c,null,me,username+" deleted the group “"+title+"”",recipients));
             }
             case "GROUP_MEMBERS" -> { fields(n,"chatId"); long chat=number(n,"chatId"); role(c,chat,me); return list(c,"GROUP_MEMBERS","SELECT u.username,cm.role FROM chat_members cm JOIN users u ON u.id=cm.user_id WHERE cm.chat_id=? ORDER BY u.username LIMIT 200",chat); }
             case "GROUP_EDIT" -> {
                 fields(n,"chatId","title","description"); long chat=number(n,"chatId"); require(!group(c,chat,me).equals("MEMBER"),"FORBIDDEN");
-                update(c,"UPDATE chats SET title=?,description=? WHERE id=?",text(n,"title",100),n.has("description")?text(n,"description",500):null,chat); return groupNotice(c,chat,username+" edited the group",List.of());
+                update(c,"UPDATE chats SET title=?,description=? WHERE id=?",text(n,"title",100),n.has("description")?text(n,"description",500):null,chat); return groupNotice(c,chat,me,username+" edited the group",List.of());
             }
             case "GROUP_ADD", "GROUP_REMOVE", "GROUP_ROLE", "GROUP_TRANSFER", "GROUP_LEAVE" -> {
                 fields(n,op.equals("GROUP_LEAVE")?new String[]{"chatId"}:op.equals("GROUP_ROLE")?new String[]{"chatId","username","role"}:new String[]{"chatId","username"});
@@ -268,18 +303,20 @@ public final class ConversationRepository {
                     case "GROUP_TRANSFER" -> username+" transferred ownership to "+target;
                     default -> username+" changed the role of "+target;
                 };
-                return groupNotice(c,chat,notice,List.of(target));
+                return groupNotice(c,chat,me,notice,List.of(target));
             }
             case "CHAT_CLEAR" -> {
                 fields(n,"chatId"); long chat=number(n,"chatId"); role(c,chat,me);
                 require(scalar(c,"SELECT count(*) FROM chats WHERE id=? AND type='PRIVATE'",chat)==1,"FORBIDDEN");
                 long cutoff=scalar(c,"SELECT coalesce(max(id),0) FROM messages WHERE chat_id=?",chat);
                 update(c,"INSERT INTO chat_settings(chat_id,user_id,archived,cleared_through_id) VALUES (?,?,true,?) ON CONFLICT(chat_id,user_id) DO UPDATE SET archived=true,cleared_through_id=greatest(chat_settings.cleared_through_id,excluded.cleared_through_id),updated_at=now()",chat,me,cutoff);
+                update(c,"DELETE FROM notifications WHERE user_id=? AND chat_id=? AND message_id<=?",me,chat,cutoff);   // Step 10
                 return new Result(ok().put("cutoff",cutoff),null,List.of(),JsonCodec.object("CHAT_CLEARED").put("chatId",chat).put("cutoff",cutoff),List.of(username));
             }
             case "MESSAGE_HIDE" -> {
                 fields(n,"messageId");long id=number(n,"messageId");long chat=scalar(c,"SELECT chat_id FROM messages WHERE id=? AND deleted_at IS NULL AND kind<>'SYSTEM'",id);role(c,chat,me);
                 update(c,"INSERT INTO message_hidden(user_id,message_id) VALUES (?,?) ON CONFLICT DO NOTHING",me,id);
+                update(c,"DELETE FROM notifications WHERE message_id=? AND user_id=?",id,me);   // Step 10: my mention of it goes too
                 return new Result(ok(),null,List.of(),JsonCodec.object("MESSAGE_DELETED").put("messageId",id),List.of(username));
             }
             case "CHAT_HISTORY" -> {
@@ -300,6 +337,8 @@ public final class ConversationRepository {
                 fields(n,"messageId"); long id=number(n,"messageId");
                 long chat=scalar(c,"SELECT chat_id FROM messages WHERE id=? AND sender_id=? AND kind IN ('TEXT','FILE','VOICE')",id,me); role(c,chat,me);
                 update(c,"UPDATE messages SET deleted_at=coalesce(deleted_at,now()) WHERE id=? AND sender_id=?",id,me);
+                // Step 10: the row stays (soft delete), so the stored mentions with its text are removed here.
+                update(c,"DELETE FROM notifications WHERE message_id=?",id);
                 return new Result(ok(),null,List.of(),JsonCodec.object("MESSAGE_DELETED").put("messageId",id),members(c,chat));
             }
             case "MESSAGE_ACK" -> {
@@ -317,9 +356,12 @@ public final class ConversationRepository {
                 out.set("mentions",JsonCodec.tree(rows(c,"SELECT u.username FROM message_mentions mm JOIN users u ON u.id=mm.user_id WHERE mm.message_id=?",id)));
                 out.put("forwarded",scalar(c,"SELECT count(*) FROM message_forwards WHERE message_id=?",id)>0); return reply(out);
             }
-            default -> throw new Rejected("BAD_TYPE");
+            // Step 10: settings, the notification list and chat muting.
+            default -> { return NOTIFY.execute(c,me,n); }
         }
     }
+    private static final NotificationRepository NOTIFY=new NotificationRepository();
+    private static final PresenceRepository PRESENCE=new PresenceRepository();
     private static final Pattern MENTION=Pattern.compile("(?<![A-Za-z0-9_@-])@([A-Za-z0-9_-]{1,24})(?![A-Za-z0-9_-])");
     private Result send(Connection c,long me,String username,JsonNode n) throws SQLException {
         fields(n,"chatId","clientMessageId","content","quotes","forwardId","attachmentId");
@@ -366,18 +408,20 @@ public final class ConversationRepository {
         var matcher=MENTION.matcher("TEXT".equals(kind)?content:"");   // a file name is not a mention
         while(matcher.find()) update(c,"INSERT INTO message_mentions(message_id,user_id) SELECT ?,u.id FROM users u JOIN chat_members cm ON cm.user_id=u.id WHERE cm.chat_id=? AND u.username=? ON CONFLICT DO NOTHING",id,chat,matcher.group(1));
         update(c,"INSERT INTO message_receipts(message_id,user_id) SELECT ?,user_id FROM chat_members WHERE chat_id=? AND user_id<>?",id,chat,me);
-        update(c,"INSERT INTO notifications(user_id,type,chat_id,message_id,actor_id) SELECT user_id,'MENTION',?,?,? FROM message_mentions WHERE message_id=? AND user_id<>?",chat,id,me,id,me);
-        return new Result(accepted(c,id,uuid),message(c,id),members(c,chat));
+        // Step 10: the notifications (a stored one for each mention) follow the members' settings and muting.
+        ChatMessage saved=message(c,id);
+        return new Result(accepted(c,id,uuid),saved,members(c,chat),null,List.of(),NOTIFY.forMessage(c,saved,me));
     }
-    private static List<String> members(Connection c,long chat) throws SQLException {
+    static List<String> members(Connection c,long chat) throws SQLException {
         List<String> recipients=new ArrayList<>();
         try(var p=query(c,"SELECT u.username FROM chat_members cm JOIN users u ON u.id=cm.user_id WHERE cm.chat_id=?",chat);var rs=p.executeQuery()) {while(rs.next()) recipients.add(rs.getString(1));}
         return List.copyOf(recipients);
     }
-    private static Result groupNotice(Connection c,long chat,String text,List<String> extra) throws SQLException {
+    private static Result groupNotice(Connection c,long chat,long actor,String text,List<String> extra) throws SQLException {
         long id=scalar(c,"INSERT INTO messages(chat_id,kind,content) VALUES (?,'SYSTEM',?) RETURNING id",chat,text);
         var recipients=members(c,chat); var eventRecipients=new LinkedHashSet<>(recipients); eventRecipients.addAll(extra);
-        return new Result(ok(),message(c,id),recipients,JsonCodec.object("CHAT_CHANGED"),List.copyOf(eventRecipients));
+        return new Result(ok(),message(c,id),recipients,JsonCodec.object("CHAT_CHANGED"),List.copyOf(eventRecipients))
+                .with(NOTIFY.forGroup(c,chat,actor,text,eventRecipients));   // Step 10: GROUP_CHANGE
     }
     private static String receiptState(Connection c,long id) throws SQLException {
         try(var q=query(c,"SELECT count(*),count(delivered_at),count(read_at) FROM message_receipts WHERE message_id=?",id);var rs=q.executeQuery()) {

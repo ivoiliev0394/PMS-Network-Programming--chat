@@ -353,3 +353,56 @@
 .voice-play:disabled { -fx-opacity: 0.45; }
 .file-card .progress-bar, .voice-card .progress-bar, .transfer-row .progress-bar { -fx-accent: #2f9c63; -fx-pref-height: 8; }
 .voice-progress > .track { -fx-background-color: #e1efe6; }
+
+/* Step 10: presence, notifications and settings */
+.presence-button { -fx-background-color: #f6fbf8; -fx-border-color: #9cc8ad; -fx-background-radius: 14; -fx-border-radius: 14; -fx-padding: 3 10; -fx-font-size: 12px; -fx-font-weight: bold; -fx-cursor: hand; -fx-max-width: 280; }
+.presence-button { -fx-text-fill: #24543c; -fx-graphic-text-gap: 6; }
+.presence-button:hover { -fx-background-color: #e6f3eb; }
+.presence-button:disabled { -fx-opacity: 0.45; }
+.presence-dot { -fx-font-size: 12px; -fx-text-fill: #9aa9a0; }
+.presence-online { -fx-text-fill: #2fae66; }
+.presence-away { -fx-text-fill: #e3a21a; }
+.presence-busy { -fx-text-fill: #d9772b; }
+.presence-do-not-disturb { -fx-text-fill: #d2483f; }
+.presence-invisible, .presence-offline { -fx-text-fill: #9aa9a0; }
+.account-list .presence-online { -fx-text-fill: #7be3a4; }
+.account-list .presence-away { -fx-text-fill: #f2cc5b; }
+.account-list .presence-busy { -fx-text-fill: #f5a35f; }
+.account-list .presence-do-not-disturb { -fx-text-fill: #ff8a7f; }
+.account-list .presence-invisible { -fx-text-fill: #b9cfc2; }
+.notify-active { -fx-background-color: #fff4dc; -fx-border-color: #e5b552; -fx-text-fill: #6b4600; }
+.notify-active:hover { -fx-background-color: #ffeac0; }
+.conversation-heading { -fx-background-color: #f2f8f4; -fx-padding: 11 18; -fx-spacing: 1; -fx-border-color: #c0d8c8; -fx-border-width: 0 0 1 0; }
+.conversation-heading .conversation-name { -fx-background-color: transparent; -fx-padding: 0; -fx-border-width: 0; }
+.conversation-presence { -fx-font-size: 12px; -fx-text-fill: #536f5f; }
+.chat-cell { -fx-alignment: center-left; -fx-spacing: 7; }
+.chat-cell-title { -fx-text-fill: #173b2c; }
+.chat-muted { -fx-font-size: 10px; -fx-font-weight: bold; -fx-text-fill: #6b7d72; -fx-background-color: #dde8e1; -fx-background-radius: 8; -fx-padding: 1 6; }
+.chat-unread { -fx-background-color: #2f9c63; -fx-text-fill: #ffffff; -fx-font-size: 11px; -fx-font-weight: bold; -fx-background-radius: 9; -fx-padding: 1 7; }
+.chat-unread-muted { -fx-background-color: #9fb7a8; }
+.toast-layer { -fx-padding: 0 22 96 0; }
+.toast { -fx-background-color: #ffffff; -fx-background-radius: 11; -fx-border-color: #b5d6c1; -fx-border-radius: 11; -fx-border-width: 1 1 1 5; -fx-padding: 9 12 11 12; -fx-effect: dropshadow(gaussian, #193c2e40, 16, 0.15, 0, 4); -fx-cursor: hand; }
+.toast-mention, .toast-contact-request { -fx-border-color: #e5b552; }
+.toast-contact-online, .toast-contact-offline, .toast-group-change { -fx-border-color: #b5d6c1 #b5d6c1 #b5d6c1 #9fb7a8; }
+.toast-account { -fx-font-size: 11px; -fx-font-weight: bold; -fx-text-fill: #ffffff; -fx-background-color: #42996a; -fx-background-radius: 7; -fx-padding: 1 7; }
+.toast-close { -fx-background-color: transparent; -fx-text-fill: #6b7d72; -fx-font-size: 14px; -fx-padding: 0 4; -fx-cursor: hand; }
+.toast-close:hover { -fx-text-fill: #173b2c; }
+.toast-title { -fx-font-size: 13px; -fx-font-weight: bold; -fx-text-fill: #173b2c; }
+.toast-text { -fx-font-size: 13px; -fx-text-fill: #365646; }
+.settings-grid .settings-column { -fx-font-size: 12px; -fx-font-weight: bold; -fx-text-fill: #536f5f; }
+.management-dialog .check-box:selected .box { -fx-background-color: #2f9560; }
+.management-dialog .check-box:selected .mark { -fx-background-color: #ffffff; }
+.notification-list .list-cell:filled { -fx-padding: 9 10; }
+.notification-unread .notification-title { -fx-font-weight: bold; -fx-text-fill: #173b2c; }
+.notification-read .notification-title { -fx-text-fill: #365646; }
+.notification-title { -fx-font-size: 13px; }
+.notification-text { -fx-font-size: 12px; -fx-text-fill: #536f5f; }
+
+/* Step 9 extension: images in the chat */
+.image-preview { -fx-background-radius: 9; -fx-padding: 4 0 2 0; }
+.image-preview-shown { -fx-cursor: hand; }
+.image-preview-empty { -fx-background-color: #e5f0e9; -fx-padding: 10 12; -fx-min-width: 230; -fx-min-height: 48; }
+.image-note { -fx-font-size: 12px; -fx-font-weight: normal; -fx-text-fill: #536f5f; }
+.image-viewer { -fx-background-color: #1d2a23; }
+.image-viewer-bar { -fx-background-color: #eef5f0; -fx-border-color: #cfe1d6 transparent transparent transparent; }
+.image-viewer-info { -fx-font-size: 13px; -fx-text-fill: #24453a; }

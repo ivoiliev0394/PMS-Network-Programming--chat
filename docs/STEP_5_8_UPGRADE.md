@@ -26,7 +26,7 @@ mvn -version
 
 ## Основни действия в JavaFX
 
-**Register / Login** — реален акаунт. **Logout** излиза от избрания акаунт, **Forget account** премахва локално запомненото име (не изтрива сървърния профил). **Find people**, **Contacts**, **Groups**, **My profile** управляват разговори, роли и поверителност. **History** зарежда страници; **Mention** добавя @име. Десен бутон върху съобщение: **Quote selected**, **Forward**, **Message details**, **Retry sending**, **Delete for me**, **Delete for everyone** според правата. **Reconnect** възстановява връзката при спрян сървър; всяка сесия остава отделна.
+**Register / Login** — реален акаунт; при отказ формата се отваря отново с причината и името. **Logout** излиза от избрания акаунт, **Forget account** премахва локално запомненото име (не изтрива сървърния профил). **Find people**, **Contacts**, **Groups**, **My profile** управляват разговори, роли и поверителност. **History** зарежда страници; **Mention** добавя @име. Десен бутон върху съобщение: **Quote selected**, **Forward**, **Message details**, **Retry sending**, **Delete for me**, **Delete for everyone** според правата. **Reconnect** възстановява връзката при спрян сървър; всяка сесия остава отделна.
 
 ## За съществуващи legacy акаунти
 

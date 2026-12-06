@@ -19,6 +19,7 @@ public final class AccountManager implements AutoCloseable {
     private final Executor ui;
     private final boolean real;
     private SSLContext tls;
+    private AccountContext.Notifier notifier = (account, notification, sound, popup) -> {};
 
     public AccountManager(String host, int port, List<String> names, Executor ui) {
         this(host,port,names,ui,false);
@@ -33,7 +34,13 @@ public final class AccountManager implements AutoCloseable {
         if (accounts.size() >= 20) throw new IllegalArgumentException("Maximum 20 local accounts");
         var result = new AccountContext(name, listener -> new ChatService(host, port, name, this::tls,
                 () -> { if (real) throw new IllegalStateException("Enter a password"); return keys.token(name); }, ui, listener, real));
+        result.setNotifier(notifier);
         accounts.add(result); return result;
+    }
+    /** Step 10: where every account (present and future) sends its notifications. */
+    public void setNotifier(AccountContext.Notifier value) {
+        notifier = java.util.Objects.requireNonNull(value);
+        accounts.forEach(account -> account.setNotifier(value));
     }
     public void remove(AccountContext account) { if (accounts.remove(account)) account.close(); }
     private synchronized SSLContext tls() throws Exception {

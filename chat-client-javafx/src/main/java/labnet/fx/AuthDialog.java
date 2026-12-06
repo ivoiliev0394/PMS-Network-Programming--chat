@@ -4,6 +4,8 @@ import javafx.application.Platform;
 import javafx.event.ActionEvent;
 import javafx.geometry.Insets;
 import javafx.scene.control.*;
+import javafx.scene.input.KeyCode;
+import javafx.scene.input.KeyEvent;
 import javafx.scene.layout.VBox;
 import javafx.stage.Modality;
 import javafx.stage.Window;
@@ -18,21 +20,30 @@ final class AuthDialog {
     private AuthDialog() {}
 
     static Optional<Credentials> login(Window owner, String username, boolean fixedName) {
-        return show(owner, false, username, fixedName);
+        return login(owner, username, fixedName, null);
+    }
+
+    /** {@code problem}: why the previous attempt failed (shown in the form), or null. */
+    static Optional<Credentials> login(Window owner, String username, boolean fixedName, String problem) {
+        return show(owner, false, username, fixedName, problem);
     }
 
     static Optional<Credentials> register(Window owner) {
-        return show(owner, true, "", false);
+        return register(owner, "", null);
     }
 
-    private static Optional<Credentials> show(Window owner, boolean register, String initial, boolean fixedName) {
+    static Optional<Credentials> register(Window owner, String username, String problem) {
+        return show(owner, true, username, false, problem);
+    }
+
+    private static Optional<Credentials> show(Window owner, boolean register, String initial, boolean fixedName, String failed) {
         Dialog<Credentials> dialog = new Dialog<>();
         dialog.initOwner(owner);
         dialog.initModality(Modality.WINDOW_MODAL);
         dialog.setTitle(register ? "Create account | PMS Chat" : "Login | PMS Chat");
         var pane = dialog.getDialogPane();
         pane.getStyleClass().add("auth-dialog");
-        pane.getStylesheets().add(AuthDialog.class.getResource("style.css").toExternalForm());
+        FontScale.style(pane);
         pane.setPrefWidth(480);
         dialog.setResizable(true);
 
@@ -48,8 +59,22 @@ final class AuthDialog {
         error.setMinHeight(44);
         error.setPrefHeight(44);
         error.setMaxWidth(Double.MAX_VALUE);
-        error.setVisible(false);
         error.setManaged(true);
+        // The reason of the last refusal (the server's or the form's own) and a Caps Lock warning share this line.
+        String[] problem = {failed};
+        Runnable showProblem = () -> {
+            boolean caps = (password.isFocused() || confirm.isFocused())
+                    && Platform.isKeyLocked(KeyCode.CAPS).orElse(false);
+            String text = problem[0] == null ? "" : problem[0];
+            if (caps) text = text.isEmpty() ? "Caps Lock is on." : text + (text.endsWith(".") ? " " : ". ") + "Caps Lock is on.";
+            error.setText(text);
+            error.setVisible(!text.isEmpty());
+        };
+        showProblem.run();
+        for (var field : new PasswordField[] {password, confirm}) {
+            field.addEventHandler(KeyEvent.KEY_RELEASED, e -> showProblem.run());
+            field.focusedProperty().addListener((observable, before, now) -> showProblem.run());
+        }
         var fields = new VBox(12, title, subtitle, field("Username", username));
         if (register) {
             var hint = new Label("1–24 English letters, digits, underscores or hyphens.");
@@ -70,12 +95,12 @@ final class AuthDialog {
         pane.lookupButton(submit).addEventFilter(ActionEvent.ACTION, e -> {
             String name = username.getText().strip();
             String secret = password.getText();
-            String problem = null;
-            if (!Frame.validName(name) || "server".equals(name)) problem = "Enter a valid username (1–24 letters, digits, _ or -).";
-            else if (secret.length() < 12 || secret.length() > 128) problem = "Password must contain 12–128 characters.";
-            else if (register && !secret.equals(confirm.getText())) problem = "Passwords do not match.";
-            if (problem != null) {
-                error.setText(problem); error.setManaged(true); error.setVisible(true); e.consume();
+            String invalid = null;
+            if (!Frame.validName(name) || "server".equals(name)) invalid = "Enter a valid username (1–24 letters, digits, _ or -).";
+            else if (secret.length() < 12 || secret.length() > 128) invalid = "Password must contain 12–128 characters.";
+            else if (register && !secret.equals(confirm.getText())) invalid = "Passwords do not match.";
+            if (invalid != null) {
+                problem[0] = invalid; showProblem.run(); e.consume();
             }
         });
         dialog.setResultConverter(button -> button == submit

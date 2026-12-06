@@ -92,6 +92,10 @@
             <id>file-transfer-checks</id><phase>test</phase><goals><goal>java</goal></goals>
             <configuration><mainClass>labnet.demo.FileTransferDemo</mainClass></configuration>
           </execution>
+          <execution>
+            <id>presence-notification-checks</id><phase>test</phase><goals><goal>java</goal></goals>
+            <configuration><mainClass>labnet.demo.PresenceDemo</mainClass></configuration>
+          </execution>
         </executions>
       </plugin>
     </plugins>

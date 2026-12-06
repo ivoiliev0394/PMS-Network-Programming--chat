@@ -34,25 +34,39 @@ public final class Room implements AutoCloseable {
         private String retireReason; // guarded by Room monitor
         private UUID session;            // guarded by the Room monitor
         private volatile boolean json;   // after HELLO: MESSAGE events as EVENT_JSON instead of binary EVENT
+        private boolean present;         // guarded by the Room monitor; Step 10: announced to PresenceService
+        private volatile long lastHeard = System.nanoTime();
         public abstract CompletableFuture<Boolean> send(Frame frame);
         public abstract void close();
+        /** Protocol 2 (after HELLO): JSON events, and the heartbeat applies. */
+        public boolean json() { return json; }
+        /** Step 10: the transport received a frame from this peer (any frame counts as a heartbeat). */
+        public void heard() { lastHeard = System.nanoTime(); }
     }
 
     /** Protocol v2 limits: a JSON reply stays well below the 65 528-byte body of a frame. */
     public static final int MAX_JSON_REPLY = 60_000, MAX_HISTORY = 100, DEFAULT_HISTORY = 50;
+    /**
+     * Step 10 heartbeat (NEP 4.1.22): a protocol-2 session that sends no frame for this long is closed with reason
+     * HEARTBEAT_TIMEOUT. ChatService sends PING after 15 s without traffic, so three PINGs in a row must be lost.
+     */
+    public static final long HEARTBEAT_TIMEOUT_MS = 45_000;
     private static final Set<String> HELLO_FIELDS = Set.of("type", "protocol"),
             HISTORY_FIELDS = Set.of("type", "beforeMessageId", "limit");
 
     private final Map<String, Peer> members = new TreeMap<>();
     private final Map<String, byte[]> tokens;
     private final Set<Peer> connected = new HashSet<>();
-    private final LongAdder requests = new LongAdder(), errors = new LongAdder(), rejected = new LongAdder();
+    private final LongAdder requests = new LongAdder(), errors = new LongAdder(), rejected = new LongAdder(),
+            heartbeatTimeouts = new LongAdder();
+    private volatile long heartbeatTimeoutMs = HEARTBEAT_TIMEOUT_MS;
     private final ThreadPoolExecutor workers = new ThreadPoolExecutor(4, 4, 0, TimeUnit.SECONDS, new ArrayBlockingQueue<>(64));
     private final StoreGateway store;
     private volatile boolean stopping;
     private final boolean realAccounts;
     private final labnet.store.PostgresChatStore accountStore;
     private final FileService files;   // Step 9: only with real accounts (PostgreSQL)
+    private final labnet.presence.PresenceService presence;   // Step 10: only with real accounts
 
     public Room(Map<String, byte[]> tokens) {
         this(tokens, new StoreGateway(new MemoryChatStore()));
@@ -70,6 +84,7 @@ public final class Room implements AutoCloseable {
         this.tokens = new ConcurrentHashMap<>(tokens);
         this.store = store;
         this.files = accountStore == null || filesDir == null ? null : new FileService(filesDir, store, accountStore);
+        this.presence = accountStore == null ? null : new labnet.presence.PresenceService(store, accountStore, this::lookup);
         JsonCodec.encode(JsonCodec.object("READY"));   // load Jackson now, not inside the first message (~0.3 s)
     }
     public StoreGateway store() { return store; }
@@ -81,15 +96,41 @@ public final class Room implements AutoCloseable {
     public synchronized String stats() {
         return "active=" + connected.size() + ";loggedIn=" + members.size() + ";requests=" + requests.sum()
                 + ";errors=" + errors.sum() + ";rejected=" + rejected.sum() + ";workQueued=" + workers.getQueue().size()
-                + ";" + store.stats() + (files == null ? "" : ";uploads=" + files.activeUploads());
+                + ";" + store.stats() + (files == null ? "" : ";uploads=" + files.activeUploads())
+                + (presence == null ? "" : ";live=" + presence.liveCount()) + ";heartbeatTimeouts=" + heartbeatTimeouts.sum();
     }
     /** The server is shutting down: sessions closed from now on end with reason SERVER_STOP. */
     public void stopping() { stopping = true; }
     public void close() {
         if (files != null) files.close();   // before the store: no disk task is left to write to it
+        if (presence != null) presence.close();
         workers.shutdownNow();
         store.close();
     }
+
+    /** Step 10: a shorter heartbeat timeout for the checks; 0.1 s to 10 min. */
+    public void heartbeatTimeout(long millis) {
+        if (millis < 100 || millis > 600_000) throw new IllegalArgumentException("Heartbeat timeout must be 100..600000 ms");
+        heartbeatTimeoutMs = millis;
+    }
+
+    /**
+     * Step 10: closes every protocol-2 session that sent no frame within the heartbeat timeout (a half-open
+     * connection: the other side is gone but no FIN or RST arrived). Called about once a second by the server loop.
+     */
+    public void checkHeartbeats() {
+        long now = System.nanoTime(), limit = TimeUnit.MILLISECONDS.toNanos(heartbeatTimeoutMs);
+        var silent = new ArrayList<Peer>();
+        synchronized (this) { for (Peer peer : connected) if (peer.json && now - peer.lastHeard > limit) silent.add(peer); }
+        for (Peer peer : silent) {
+            heartbeatTimeouts.increment();
+            leave(peer, "HEARTBEAT_TIMEOUT");
+            peer.close();
+        }
+    }
+
+    /** Step 10: null without real accounts. */
+    public labnet.presence.PresenceService presence() { return presence; }
 
     public void leave(Peer peer) { leave(peer, stopping ? "SERVER_STOP" : "DISCONNECTED"); }
     private void leave(Peer peer, String reason) {
@@ -101,10 +142,20 @@ public final class Room implements AutoCloseable {
             if (peer.name != null) members.remove(peer.name, peer);
             session = peer.session;
             peer.session = null;
+            // Step 10: inside the monitor, so a new login of the same name is announced only after this.
+            // disconnected() only queues a store write; it never waits.
+            if (peer.present && presence != null) presence.disconnected(peer.name);
+            peer.present = false;
         }
         // Only a committed open is published here; cleanup is idempotent and retried independently.
         if (session != null) store.endSession(session, reason);
         if (files != null) files.disconnected(peer);   // its unfinished uploads are cancelled
+    }
+    /** Step 10: after HELLO the session is live for PresenceService, once, unless it already ended. */
+    private synchronized void announce(Peer peer) {
+        if (presence == null || peer.retired || peer.present || peer.name == null) return;
+        peer.present = true;
+        presence.connected(peer.name);   // only queues a store write
     }
     private synchronized String login(Peer peer, String name) {
         if (peer.retired) return "SESSION_CLOSED";
@@ -261,7 +312,14 @@ public final class Room implements AutoCloseable {
                 ObjectNode reply = JsonCodec.object("HELLO_OK").put("protocol", 2).put("user", peer.name)
                         .put("generalChatId", store.generalChatId()).put("serverTime", Instant.now().toString());
                 if (files != null) files.describeLimits(reply);
-                return peer.send(new Frame(DATA, id, JsonCodec.encode(reply)));
+                reply.put("heartbeatTimeoutMs", heartbeatTimeoutMs);   // Step 10: the client pings well before this
+                var sent = peer.send(new Frame(DATA, id, JsonCodec.encode(reply)));
+                announce(peer);
+                return sent;
+            }
+            case "PRESENCE_SET", "STATUS_SET", "STATUS_CLEAR", "PRESENCE_LIST" -> {   // Step 10, see PresenceService
+                if (presence == null || !peer.json) return error(peer, id, "BAD_TYPE");
+                return presence.json(peer, id, request);
             }
             case "HISTORY" -> {
                 JsonNode before = request.get("beforeMessageId"), limit = request.get("limit");
@@ -295,6 +353,11 @@ public final class Room implements AutoCloseable {
                         for(String recipient:result.eventRecipients()) {
                             Peer target=lookup(recipient); if(target!=null && target.json) target.send(event);
                         }
+                    }
+                    // Step 10: notifications, one recipient each, after the message they are about.
+                    for (var directed : result.directed()) {
+                        Peer target = lookup(directed.recipient());
+                        if (target != null && target.json) target.send(new Frame(EVENT_JSON, 0, JsonCodec.encode(directed.event())));
                     }
                     return result.reply();
                 }), result -> {

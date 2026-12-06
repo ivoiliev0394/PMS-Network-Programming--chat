@@ -1,7 +1,8 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <?import javafx.scene.control.*?>
 <?import javafx.scene.layout.*?>
-<BorderPane xmlns="http://javafx.com/javafx/21" xmlns:fx="http://javafx.com/fxml/1" fx:controller="labnet.fx.MainController" styleClass="app-root">
+<StackPane xmlns="http://javafx.com/javafx/21" xmlns:fx="http://javafx.com/fxml/1" fx:controller="labnet.fx.MainController" styleClass="app-root">
+<BorderPane>
     <left>
         <VBox spacing="12" prefWidth="222" minWidth="205" styleClass="sidebar">
             <Label text="PMS CHAT" styleClass="brand-title"/>
@@ -20,6 +21,7 @@
                     <HBox spacing="10" alignment="CENTER_LEFT">
                         <Label fx:id="activeAccountLabel" text="Welcome" styleClass="chat-title"/>
                         <Label fx:id="connectionStateLabel" text="Disconnected" styleClass="state-badge"/>
+                        <Button fx:id="presenceButton" text="Offline" onAction="#presenceMenu" styleClass="presence-button"/>
                         <Region HBox.hgrow="ALWAYS"/>
                         <Button fx:id="connectButton" text="Reconnect" onAction="#connect" styleClass="primary-button"/>
                         <Button fx:id="disconnectButton" text="Logout" onAction="#disconnect" styleClass="secondary-button"/>
@@ -29,6 +31,8 @@
                         <Button fx:id="manageButton" text="Contacts" onAction="#manage" styleClass="secondary-button"/>
                         <Button fx:id="groupsButton" text="Groups" onAction="#groups" styleClass="secondary-button"/>
                         <Button fx:id="profileButton" text="My profile" onAction="#profile" styleClass="secondary-button"/>
+                        <Button fx:id="settingsButton" text="Settings" onAction="#settings" styleClass="secondary-button"/>
+                        <Button fx:id="notificationsButton" text="Notifications" onAction="#notifications" styleClass="secondary-button"/>
                         <Button fx:id="refreshButton" text="Refresh" onAction="#refreshUsers" styleClass="secondary-button"/>
                     </FlowPane>
                     <Label fx:id="statusLabel" styleClass="muted-label" wrapText="true"/>
@@ -42,7 +46,10 @@
             </left>
             <center>
                 <VBox spacing="0">
-                    <Label fx:id="conversationTitle" text="Select a conversation" maxWidth="Infinity" styleClass="conversation-name"/>
+                    <VBox styleClass="conversation-heading">
+                        <Label fx:id="conversationTitle" text="Select a conversation" maxWidth="Infinity" styleClass="conversation-name"/>
+                        <Label fx:id="conversationPresence" maxWidth="Infinity" styleClass="conversation-presence"/>
+                    </VBox>
                     <ListView fx:id="messagesList" VBox.vgrow="ALWAYS" styleClass="messages-list"/>
                     <VBox spacing="7" styleClass="composer">
                         <Label fx:id="unreadLabel" styleClass="warning-label" wrapText="true"/>
@@ -65,3 +72,7 @@
         </BorderPane>
     </center>
 </BorderPane>
+    <!-- Step 10: pop-up notifications in the bottom-right corner; empty space lets clicks through -->
+    <VBox fx:id="toastLayer" spacing="10" pickOnBounds="false" maxWidth="-Infinity" maxHeight="-Infinity"
+          StackPane.alignment="BOTTOM_RIGHT" styleClass="toast-layer"/>
+</StackPane>

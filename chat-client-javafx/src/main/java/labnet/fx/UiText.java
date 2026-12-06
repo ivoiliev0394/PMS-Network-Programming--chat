@@ -67,7 +67,7 @@ public final class UiText {
         return switch (state) {
             case DISCONNECTED -> "Disconnected";
             case CONNECTING -> "Connecting…";
-            case ONLINE -> "Online";
+            case ONLINE -> "Connected"; // not "Online": that word is the presence state next to it
             case FAILED -> "Error";
         };
     }
@@ -86,6 +86,7 @@ public final class UiText {
             return CODES.getOrDefault(server.code(), "Server error: " + server.code());
         if (e instanceof ChatService.UnknownOutcome) return "No confirmation — outcome unknown";
         if (e instanceof ChatService.LocalReject local) return local.getMessage();
+        if (e instanceof labnet.fx.model.AccountContext.NotPreviewable refused) return refused.getMessage();
         if (e instanceof ChatService.ConnectionLost) return "Connection lost";
         if (e instanceof ConnectException) return "Server unavailable";
         if (e instanceof SocketTimeoutException) return "Connection timed out";
@@ -111,6 +112,89 @@ public final class UiText {
     public static String duration(long millis) {
         long seconds = Math.max(0, millis) / 1000;
         return seconds / 60 + ":" + String.format(java.util.Locale.ROOT, "%02d", seconds % 60);
+    }
+
+    // ---------------------------------------------------------------- Step 10: presence and notifications
+
+    /** ONLINE → "Online", DO_NOT_DISTURB → "Do not disturb". */
+    public static String presence(String state) {
+        return switch (state == null ? labnet.protocol.Presence.OFFLINE : state) {
+            case labnet.protocol.Presence.ONLINE -> "Online";
+            case labnet.protocol.Presence.AWAY -> "Away";
+            case labnet.protocol.Presence.BUSY -> "Busy";
+            case labnet.protocol.Presence.DO_NOT_DISTURB -> "Do not disturb";
+            case labnet.protocol.Presence.INVISIBLE -> "Invisible";
+            default -> "Offline";
+        };
+    }
+
+    /** What others read under a name: "Away · In a meeting", "Last seen today at 14:05", "Offline". */
+    public static String presenceLine(labnet.protocol.Presence presence) {
+        if (presence == null) return "";
+        String state = presence.offline() ? lastSeen(presence.lastSeenAt()) : presence(presence.state());
+        return presence.statusText() == null || presence.statusText().isBlank() ? state : state + " · " + presence.statusText();
+    }
+
+    private static String lastSeen(java.time.Instant at) {
+        if (at == null) return "Offline";
+        var time = java.time.LocalDateTime.ofInstant(at, java.time.ZoneId.systemDefault());
+        var today = java.time.LocalDate.now();
+        String clock = time.toLocalTime().format(java.time.format.DateTimeFormatter.ofPattern("HH:mm"));
+        if (time.toLocalDate().equals(today)) return "Last seen today at " + clock;
+        if (time.toLocalDate().equals(today.minusDays(1))) return "Last seen yesterday at " + clock;
+        return "Last seen " + time.toLocalDate().format(java.time.format.DateTimeFormatter.ofPattern("d MMM yyyy", java.util.Locale.ENGLISH));
+    }
+
+    /** The style class of a presence dot: presence-online, presence-away, … */
+    public static String presenceStyle(String state) {
+        return "presence-" + (state == null ? "offline" : state.toLowerCase(java.util.Locale.ROOT).replace('_', '-'));
+    }
+
+    /** The name of a notification type in the settings: MESSAGE → "Messages". */
+    public static String notificationType(String type) {
+        return switch (type) {
+            case labnet.protocol.Notification.CONTACT_ONLINE -> "Contact comes online";
+            case labnet.protocol.Notification.CONTACT_OFFLINE -> "Contact goes offline";
+            case labnet.protocol.Notification.MESSAGE -> "Messages";
+            case labnet.protocol.Notification.VOICE_MESSAGE -> "Voice messages";
+            case labnet.protocol.Notification.FILE -> "Files";
+            case labnet.protocol.Notification.MENTION -> "Mentions (even in muted chats)";
+            case labnet.protocol.Notification.CONTACT_REQUEST -> "Contact requests";
+            case labnet.protocol.Notification.CALL_INVITE -> "Call invitations";
+            case labnet.protocol.Notification.GROUP_CHANGE -> "Group changes";
+            default -> type;
+        };
+    }
+
+    /** Headline of a pop-up: "boris", "boris mentioned you", "Contact request". */
+    public static String notificationTitle(labnet.protocol.Notification n, String chatTitle) {
+        String actor = n.actor() == null ? "Someone" : n.actor();
+        boolean group = chatTitle != null && !chatTitle.isBlank() && !chatTitle.equals(actor);
+        return switch (n.type()) {
+            case labnet.protocol.Notification.MENTION -> actor + " mentioned you" + (group ? " in " + chatTitle : "");
+            case labnet.protocol.Notification.MESSAGE, labnet.protocol.Notification.FILE, labnet.protocol.Notification.VOICE_MESSAGE ->
+                    group ? actor + " in " + chatTitle : actor;
+            case labnet.protocol.Notification.CONTACT_ONLINE, labnet.protocol.Notification.CONTACT_OFFLINE -> "Contacts";
+            case labnet.protocol.Notification.CONTACT_REQUEST -> "Contact request";
+            case labnet.protocol.Notification.CALL_INVITE -> "Call";
+            case labnet.protocol.Notification.GROUP_CHANGE -> group ? chatTitle : "Group";
+            default -> "Notification";
+        };
+    }
+
+    /** Body of a pop-up; without the message text (preview off) only what kind of message arrived. */
+    public static String notificationText(labnet.protocol.Notification n) {
+        String actor = n.actor() == null ? "Someone" : n.actor();
+        String text = n.text() == null || n.text().isBlank() ? null : n.text();
+        return switch (n.type()) {
+            case labnet.protocol.Notification.MESSAGE, labnet.protocol.Notification.MENTION -> text != null ? text : "New message";
+            case labnet.protocol.Notification.FILE -> text != null ? "Sent a file: " + text : "Sent a file";
+            case labnet.protocol.Notification.VOICE_MESSAGE -> "Sent a voice message";
+            case labnet.protocol.Notification.CONTACT_ONLINE -> actor + " is online";
+            case labnet.protocol.Notification.CONTACT_OFFLINE -> actor + " went offline";
+            case labnet.protocol.Notification.CALL_INVITE -> actor + " is calling";
+            default -> text != null ? text : actor;
+        };
     }
 
     /** {@code delivered=3;failed=0} → “Delivered to 3, failed: 0”. */

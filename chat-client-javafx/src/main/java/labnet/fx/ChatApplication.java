@@ -52,8 +52,7 @@ public final class ChatApplication extends Application {
         });
         Parent content = loader.load();
         Scene scene = new Scene(content, 1100, 720);
-        scene.getStylesheets().add(Objects.requireNonNull(
-                ChatApplication.class.getResource("style.css")).toExternalForm());
+        FontScale.style(scene);   // the theme; the account's font size is added when it is shown
 
         stage.setTitle("PMS Chat");
         stage.setMinWidth(940);
