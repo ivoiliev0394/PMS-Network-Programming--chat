@@ -62,7 +62,7 @@ final class ConversationActions {
         list.setCellFactory(v->new ListCell<>() { @Override protected void updateItem(JsonNode n,boolean empty){super.updateItem(n,empty);setText(empty||n==null?null:renderer.apply(n));} });
         return list;
     }
-    private static void fill(ListView<JsonNode> list,JsonNode reply){var rows=new ArrayList<JsonNode>();reply.path("items").forEach(rows::add);list.getItems().setAll(rows);}
+    private static void fill(ListView<JsonNode> list,JsonNode reply){var rows=new ArrayList<JsonNode>();reply.path("items").forEach(rows::add);var selected=list.getSelectionModel().getSelectedItem(); list.getItems().setAll(rows); if(selected!=null) for(var item:rows) if((selected.has("id")&&selected.path("id").equals(item.path("id")))||(selected.has("username")&&selected.path("username").equals(item.path("username")))) {list.getSelectionModel().select(item);break;}}
     private static void selected(View v,ListView<JsonNode> list,Consumer<JsonNode> action){var n=list.getSelectionModel().getSelectedItem();if(n==null)v.status.setText("Select an item first.");else action.accept(n);}
     private static VBox section(String title,Button... bs){
         var heading=label(title); heading.getStyleClass().add("management-section-title");
@@ -111,9 +111,10 @@ final class ConversationActions {
         var request=button("Send contact request",()->selected(v,l,n->v.mutate(user("CONTACT_REQUEST",text(n,"username")),search)));
         var view=button("View profile",()->selected(v,l,n->profile(a,v.window(),text(n,"username"),false)));
         open.disableProperty().bind(Bindings.createBooleanBinding(()->{var n=l.getSelectionModel().getSelectedItem();return n==null||!n.path("can_open").asBoolean();},l.getSelectionModel().selectedItemProperty()));
-        selectionRequired(l,request,view);
+        selectionRequired(l,view);
+        request.disableProperty().bind(Bindings.createBooleanBinding(()->{var n=l.getSelectionModel().getSelectedItem();return n==null||!n.path("can_request").asBoolean();},l.getSelectionModel().selectedItemProperty()));
         l.setOnMouseClicked(e->{if(e.getClickCount()==2&&!open.isDisabled())open.fire();});
-        var hint=label("Public profiles can receive messages without a contact request.");hint.getStyleClass().add("auth-hint");
+        var hint=label("Private chats require mutually accepted contacts.");hint.getStyleClass().add("auth-hint");
         v.body.getChildren().addAll(bar,l,hint,section("Conversation",open,view),section("Connect",request));v.show(q::requestFocus);
     }
     static void contacts(AccountContext a,Window owner){
@@ -128,7 +129,8 @@ final class ConversationActions {
         var block=button("Block",()->selected(v,l,n->{if(confirm(v.window(),"Block user?","This removes the contact and prevents private messaging in both directions.","Block"))v.mutate(user("BLOCK",text(n,"username")),refresh);}));
         var cancel=button("Cancel request",()->selected(v,l,n->{if(confirm(v.window(),"Cancel request?","The outgoing request will be removed.","Cancel request"))v.mutate(user("CONTACT_REMOVE",text(n,"username")),refresh);}));
         var move=button("Move to category",()->selected(v,l,n->v.call(req("CATEGORIES"),r->{var options=items(r);options.addFirst(req("OPTION").put("id",0).put("name","No category"));options.add(req("OPTION").put("id",-1).put("name","+ New category"));choose(v,"Choose category",options,x->text(x,"name"),cat->{long id=cat.path("id").asLong();if(id==-1){input(v,"New category","",name->v.call(req("CATEGORY_CREATE").put("name",name),created->moveCategory(v,n,created.path("categoryId").asLong(),refresh)));}else moveCategory(v,n,id,refresh);});})));
-        selectionRequired(l,open,view,remove,block);
+        selectionRequired(l,view,remove,block);
+        open.disableProperty().bind(Bindings.createBooleanBinding(()->{var n=l.getSelectionModel().getSelectedItem();return n==null||!text(n,"status").equals("ACCEPTED");},l.getSelectionModel().selectedItemProperty()));
         var incoming=Bindings.createBooleanBinding(()->{var n=l.getSelectionModel().getSelectedItem();return n!=null&&text(n,"status").equals("PENDING")&&!n.path("outgoing").asBoolean();},l.getSelectionModel().selectedItemProperty());
         accept.disableProperty().bind(incoming.not());decline.disableProperty().bind(incoming.not());
         move.disableProperty().bind(Bindings.createBooleanBinding(()->{var n=l.getSelectionModel().getSelectedItem();return n==null||!text(n,"status").equals("ACCEPTED");},l.getSelectionModel().selectedItemProperty()));
@@ -148,7 +150,14 @@ final class ConversationActions {
         Runnable refresh=()->v.call(req("CHAT_LIST"),r->{l.getItems().setAll(items(r).stream().filter(n->text(n,"type").equals("GROUP")&&!n.path("is_system").asBoolean()).toList());});
         var remove=button("Delete group",()->selected(v,l,n->{if(confirm(v.window(),"Delete group?","This permanently deletes the group and its message history for all members.","Delete group"))v.mutate(req("GROUP_DELETE").put("chatId",n.path("id").asLong()),refresh);}));
         remove.disableProperty().bind(Bindings.createBooleanBinding(()->{var n=l.getSelectionModel().getSelectedItem();return n==null||!text(n,"role").equals("OWNER");},l.getSelectionModel().selectedItemProperty()));
-        v.body.getChildren().addAll(l,section("Conversations",button("New group",()->groupForm(v,null,refresh)),button("Open chat",()->selected(v,l,n->{a.openChat(n.path("id").asLong());v.dialog.close();}))),section("Manage group",button("Members and roles",()->selected(v,l,n->members(a,v.window(),n))),button("Edit group",()->selected(v,l,n->groupForm(v,n,refresh))),button("Leave group",()->selected(v,l,n->{if(confirm(v.window(),"Leave group?","You will lose access to this group.","Leave group"))v.mutate(req("GROUP_LEAVE").put("chatId",n.path("id").asLong()),refresh);})),button("Refresh",refresh)),section("Owner actions",remove));v.show(refresh);
+        var open=button("Open chat",()->selected(v,l,n->{a.openChat(n.path("id").asLong());v.dialog.close();}));
+        var membersButton=button("Members and roles",()->selected(v,l,n->members(a,v.window(),n)));
+        var photo=button("Group photo",()->selected(v,l,n->ChatPhotoDialog.show(a,v.window(),null,n.path("id").asLong(),!text(n,"role").equals("MEMBER"))));
+        var edit=button("Edit group",()->selected(v,l,n->groupForm(v,n,refresh)));
+        var leave=button("Leave group",()->selected(v,l,n->{if(confirm(v.window(),"Leave group?","You will lose access to this group.","Leave group"))v.mutate(req("GROUP_LEAVE").put("chatId",n.path("id").asLong()),refresh);}));
+        selectionRequired(l,open,membersButton,photo,leave);
+        edit.disableProperty().bind(Bindings.createBooleanBinding(()->{var n=l.getSelectionModel().getSelectedItem();return n==null||text(n,"role").equals("MEMBER");},l.getSelectionModel().selectedItemProperty()));
+        v.body.getChildren().addAll(l,section("Conversations",button("New group",()->groupForm(v,null,refresh)),open),section("Manage group",membersButton,photo,edit,leave,button("Refresh",refresh)),section("Owner actions",remove));v.show(refresh);
     }
     private static void groupForm(View v,JsonNode group,Runnable refresh){
         var d=new Dialog<ObjectNode>();d.initOwner(v.window());d.setTitle(group==null?"New group":"Edit group");d.setResizable(true);var p=d.getDialogPane();p.getStyleClass().addAll("auth-dialog","management-dialog");FontScale.style(p);
@@ -156,9 +165,34 @@ final class ConversationActions {
         d.setResultConverter(b->{if(b!=save)return null;var n=req(group==null?"GROUP_CREATE":"GROUP_EDIT").put("title",name.getText().strip());if(!desc.getText().isBlank())n.put("description",desc.getText().strip());if(group!=null)n.put("chatId",group.path("id").asLong());return n;});d.showAndWait().ifPresent(n->v.call(n,r->{v.account.refreshUsers();if(group==null){v.account.openChat(r.path("chatId").asLong());v.dialog.close();}else refresh.run();}));
     }
     private static void members(AccountContext a,Window owner,JsonNode group){
-        long id=group.path("id").asLong();var v=new View(a,owner,"Group members",text(group,"title"));var l=list(n->text(n,"username")+"   ·   "+human(text(n,"role")));Runnable refresh=()->v.call(req("GROUP_MEMBERS").put("chatId",id),r->fill(l,r));
-        Consumer<String> action=op->selected(v,l,n->v.mutate(user(op,text(n,"username")).put("chatId",id),refresh));
-        v.body.getChildren().addAll(l,section("Membership",button("Add member",()->v.call(req("CONTACTS"),r->choose(v,"Choose contact",items(r).stream().filter(n->text(n,"status").equals("ACCEPTED")).toList(),n->text(n,"username"),n->v.mutate(user("GROUP_ADD",text(n,"username")).put("chatId",id),refresh)))),button("Remove",()->selected(v,l,n->{if(confirm(v.window(),"Remove member?","The selected member will lose access to the group.","Remove"))v.mutate(user("GROUP_REMOVE",text(n,"username")).put("chatId",id),refresh);}))),section("Roles and ownership",button("Make admin",()->selected(v,l,n->v.mutate(user("GROUP_ROLE",text(n,"username")).put("chatId",id).put("role","ADMIN"),refresh))),button("Make member",()->selected(v,l,n->v.mutate(user("GROUP_ROLE",text(n,"username")).put("chatId",id).put("role","MEMBER"),refresh))),button("Transfer ownership",()->action.accept("GROUP_TRANSFER")),button("Refresh",refresh)));v.show(refresh);
+        long id=group.path("id").asLong(); var v=new View(a,owner,"Group members",text(group,"title"));
+        var l=list(n->text(n,"username")+"   ·   "+human(text(n,"role")));
+        Runnable refresh=()->v.call(req("GROUP_MEMBERS").put("chatId",id),r->fill(l,r));
+        Supplier<String> myRole=()->l.getItems().stream().filter(n->a.name().equals(text(n,"username"))).map(n->text(n,"role")).findFirst().orElse("");
+        var add=button("Add member",()->v.call(req("CONTACTS"),r->choose(v,"Choose contact",items(r).stream().filter(n->text(n,"status").equals("ACCEPTED")&&l.getItems().stream().noneMatch(m->text(m,"username").equals(text(n,"username")))).toList(),n->text(n,"username"),n->v.mutate(user("GROUP_ADD",text(n,"username")).put("chatId",id),refresh))));
+        var remove=button("Remove",()->selected(v,l,n->{if(confirm(v.window(),"Remove member?","The selected member will lose access to the group.","Remove"))v.mutate(user("GROUP_REMOVE",text(n,"username")).put("chatId",id),refresh);}));
+        var ownerButton=button("Make owner",()->selected(v,l,n->v.mutate(user("GROUP_ROLE",text(n,"username")).put("chatId",id).put("role","OWNER"),refresh)));
+        var adminButton=button("Make admin",()->selected(v,l,n->v.mutate(user("GROUP_ROLE",text(n,"username")).put("chatId",id).put("role","ADMIN"),refresh)));
+        var memberButton=button("Make member",()->selected(v,l,n->v.mutate(user("GROUP_ROLE",text(n,"username")).put("chatId",id).put("role","MEMBER"),refresh)));
+        var transfer=button("Transfer ownership",()->selected(v,l,n->{if(confirm(v.window(),"Transfer ownership?","You will become a member. The selected user becomes an owner.","Transfer ownership"))v.mutate(user("GROUP_TRANSFER",text(n,"username")).put("chatId",id),refresh);}));
+        var selected=l.getSelectionModel().selectedItemProperty();
+        add.disableProperty().bind(Bindings.createBooleanBinding(()->!Set.of("OWNER","ADMIN").contains(myRole.get()),l.getItems()));
+        remove.disableProperty().bind(Bindings.createBooleanBinding(()->{
+            var n=selected.get(); if(n==null)return true;
+            String role=text(n,"role"), me=myRole.get();
+            if(a.name().equals(text(n,"username")))return true; // use Leave group for yourself
+            if(role.equals("OWNER")&&l.getItems().stream().filter(m->text(m,"role").equals("OWNER")).count()<=1)return true;
+            return !me.equals("OWNER")&&!(me.equals("ADMIN")&&role.equals("MEMBER"));
+        },selected,l.getItems()));
+        for(var pair:Map.of(ownerButton,"OWNER",adminButton,"ADMIN",memberButton,"MEMBER").entrySet()){
+            String wanted=pair.getValue();
+            pair.getKey().disableProperty().bind(Bindings.createBooleanBinding(()->{
+                var n=selected.get();if(n==null||!myRole.get().equals("OWNER")||text(n,"role").equals(wanted))return true;
+                return text(n,"role").equals("OWNER")&&l.getItems().stream().filter(m->text(m,"role").equals("OWNER")).count()<=1;
+            },selected,l.getItems()));
+        }
+        transfer.disableProperty().bind(Bindings.createBooleanBinding(()->selected.get()==null||!myRole.get().equals("OWNER")||a.name().equals(text(selected.get(),"username")),selected,l.getItems()));
+        v.body.getChildren().addAll(l,section("Membership",add,remove),section("Roles and ownership",ownerButton,adminButton,memberButton,transfer,button("Refresh",refresh)));v.show(refresh);
     }
     private static VBox profileValue(String title,String value){
         var key=label(title);key.getStyleClass().add("auth-hint");var data=label(value.isBlank()?"Not provided":value);data.getStyleClass().add("profile-value");return new VBox(4,key,data);
@@ -170,7 +204,7 @@ final class ConversationActions {
                 v.body.getChildren().clear();
                 if(r.path("can_view").asBoolean()){
                     var n=r.path("profile");var h=label("Personal information");h.getStyleClass().add("management-section-title");
-                    var info=new VBox(12,h,profileValue("Name",(text(n,"first_name")+" "+text(n,"last_name")).strip()),profileValue("Email",text(n,"email")),profileValue("Birth date",text(n,"birth_date")),profileValue("About me",text(n,"about")));info.getStyleClass().add("management-section");v.body.getChildren().add(info);
+                    var info=new VBox(12,h,profileValue("Name",(text(n,"first_name")+" "+text(n,"last_name")).strip()),profileValue("Email",text(n,"email")),profileValue("Birth date",text(n,"birth_date")),profileValue("About me",text(n,"about")));info.getStyleClass().add("management-section");v.body.getChildren().addAll(info,button("View profile photo",()->ChatPhotoDialog.show(a,v.window(),username,0,false)));
                 }else{var restricted=new VBox(8,label("Profile details are private"),label("This user has not shared personal information with you."));restricted.getStyleClass().add("management-section");v.body.getChildren().add(restricted);}
                 var open=button("Open chat",()->v.open(username));open.setDisable(!r.path("can_open").asBoolean());
                 var request=button("Send contact request",()->v.mutate(user("CONTACT_REQUEST",username),()->{v.dialog.close();}));request.setDisable(!r.path("can_request").asBoolean());
@@ -186,9 +220,9 @@ final class ConversationActions {
         var info=new VBox(8,heading,fields,label("About me"),about);info.getStyleClass().add("management-section");
         var visibility=new ToggleGroup();var privacyTitle=label("Profile visibility and messaging");privacyTitle.getStyleClass().add("management-section-title");var privacy=new VBox(8,privacyTitle);privacy.getStyleClass().add("management-section");
         var options=new LinkedHashMap<String,RadioButton>();
-        String[][] settings={{"EVERYONE","Everyone","Anyone can see your details and start a chat."},{"CONTACTS","Contacts only","Accepted contacts can see your details and start a chat."},{"NOBODY","Only me","Nobody else can see your details. Accepted contacts can still message you."}};
+        String[][] settings={{"EVERYONE","Everyone","Anyone can see your details. Only accepted contacts can start a chat."},{"CONTACTS","Contacts only","Accepted contacts can see your details and start a chat."},{"NOBODY","Only me","Nobody else can see your details. Accepted contacts can still message you."}};
         for(var setting:settings){var radio=new RadioButton(setting[1]);radio.setUserData(setting[0]);radio.setToggleGroup(visibility);radio.getStyleClass().add("privacy-radio");options.put(setting[0],radio);var hint=label(setting[2]);hint.getStyleClass().add("auth-hint");var option=new VBox(4,radio,hint);option.getStyleClass().add("privacy-option");option.setOnMouseClicked(e->radio.setSelected(true));privacy.getChildren().add(option);}
-        privacy.getChildren().add(label("Blocking always prevents private messaging. A public user you contact may reply while public."));
+        privacy.getChildren().add(label("Private messaging requires accepted contacts. Blocking always prevents private messaging."));
         Consumer<JsonNode> read=n->{first.setText(text(n,"first_name"));last.setText(text(n,"last_name"));email.setText(text(n,"email"));String date=text(n,"birth_date");birth.setValue(date.isBlank()?null:java.time.LocalDate.parse(date));about.setText(text(n,"about"));var choice=options.get(text(n,"profile_visibility"));if(choice!=null)choice.setSelected(true);};
         var saveType=new ButtonType("Save profile",ButtonBar.ButtonData.OK_DONE);var pane=v.dialog.getDialogPane();pane.getButtonTypes().addFirst(saveType);styleDialogButtons(pane);
         var save=(Button)pane.lookupButton(saveType);save.setDisable(true);
@@ -203,7 +237,7 @@ final class ConversationActions {
         // Keep the dialog open on Save and show the persisted values returned by the server.
         save.addEventFilter(javafx.event.ActionEvent.ACTION,e->{e.consume();if(!v.busy)persist.run();});
         var clear=button("Clear profile data",()->{if(confirm(v.window(),"Clear personal information?","All optional profile fields will be cleared when you save. Your account, visibility and chats stay unchanged.","Clear data")){first.clear();last.clear();email.clear();birth.setValue(null);about.clear();v.status.setText("Personal fields cleared. Save profile to apply.");}});
-        v.body.getChildren().addAll(info,privacy,section("Personal data",clear));
+        v.body.getChildren().addAll(info,privacy,section("Profile photo",button("View / change photo",()->ChatPhotoDialog.show(a,v.window(),a.name(),0,true))),section("Personal data",clear));
         // Disable saving during network requests, including initial load and failed saves.
         v.body.disableProperty().addListener((o,old,disabled)->save.setDisable(disabled||visibility.getSelectedToggle()==null));
         v.show(()->v.call(req("PROFILE_GET"),r->{var n=r.path("items").path(0);if(n.isMissingNode()){v.status.setText("Profile unavailable.");return;}read.accept(n);save.setDisable(visibility.getSelectedToggle()==null);}));
@@ -259,13 +293,29 @@ final class ConversationActions {
         var heading = label(title); heading.getStyleClass().add("management-section-title");
         var section = new VBox(8, heading); section.getStyleClass().add("management-section"); return section;
     }
+    static void configureSaveChooser(javafx.stage.FileChooser chooser, String safeName) {
+        chooser.setInitialFileName(safeName);
+        int dot = safeName.lastIndexOf('.');
+        if (dot > 0) {
+            String extension = safeName.substring(dot+1);
+            if (extension.matches("[A-Za-z0-9]{1,12}")) chooser.getExtensionFilters().add(new javafx.stage.FileChooser.ExtensionFilter(extension.toUpperCase(java.util.Locale.ROOT)+" file", "*."+extension));
+        }
+        chooser.getExtensionFilters().add(new javafx.stage.FileChooser.ExtensionFilter("All files", "*.*"));
+    }
+    private static String receiptTime(String value) {
+        try { return java.time.OffsetDateTime.parse(value.replace(' ', 'T')).atZoneSameInstant(java.time.ZoneId.systemDefault()).format(java.time.format.DateTimeFormatter.ofPattern("dd.MM.yyyy HH:mm:ss")); }
+        catch (java.time.DateTimeException invalid) { return value; }
+    }
     private static HBox receiptRow(JsonNode n) {
         String read = text(n,"read_at"), delivered = text(n,"delivered_at");
         String state = !read.isBlank() ? "Read" : !delivered.isBlank() ? "Delivered" : "Awaiting delivery";
         var name = label(text(n,"username")); name.getStyleClass().add("detail-person");
         var spacer = new Region(); HBox.setHgrow(spacer,Priority.ALWAYS);
         var badge = label(state); badge.getStyleClass().addAll("receipt-pill", !read.isBlank()?"pill-read":!delivered.isBlank()?"pill-delivered":"pill-waiting");
-        var row = new HBox(10,name,spacer,badge); row.setAlignment(Pos.CENTER_LEFT); row.getStyleClass().add("detail-row"); return row;
+        var row = new HBox(10,name,spacer,badge); row.setAlignment(Pos.CENTER_LEFT); row.getStyleClass().add("detail-row");
+        var dates = label((delivered.isBlank()?"":"Delivered: "+receiptTime(delivered))+(read.isBlank()?"":"\nRead: "+receiptTime(read)));
+        dates.getStyleClass().add("auth-hint"); dates.setVisible(!delivered.isBlank()||!read.isBlank()); dates.setManaged(dates.isVisible());
+        var box=new VBox(3,row,dates); var container=new HBox(box); HBox.setHgrow(box,Priority.ALWAYS); return container;
     }
     static void show(AccountContext a,ObjectNode request) {
         var owner=Window.getWindows().stream().filter(Window::isFocused).findFirst().orElse(null);

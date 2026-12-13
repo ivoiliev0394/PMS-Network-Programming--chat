@@ -92,13 +92,14 @@ final class ImageViewer {
     private static void saveCopy(Stage stage, ChatMessage.Attachment file, Path cached) {
         var chooser = new FileChooser();
         chooser.setTitle("Save image");
-        chooser.setInitialFileName(file.fileName().replaceAll("[<>:\"/\\\\|?*]", "_"));
+        ConversationActions.configureSaveChooser(chooser, file.fileName().replaceAll("[<>:\"/\\\\|?*]", "_"));
         var target = chooser.showSaveDialog(stage);
         if (target == null) return;
-        try {
-            Files.copy(cached, target.toPath(), StandardCopyOption.REPLACE_EXISTING);
-        } catch (IOException failure) {
-            ConversationActions.error("Image not saved", UiText.describe(failure));
-        }
+        java.util.concurrent.CompletableFuture.runAsync(()-> {
+            try { labnet.media.VerifiedFile.copy(cached, target.toPath(), file.size(), file.sha256()); }
+            catch (IOException failure) { throw new java.util.concurrent.CompletionException(failure); }
+        }).whenComplete((ignored,error)->javafx.application.Platform.runLater(()-> {
+            if (error != null) ConversationActions.error("Image not saved", UiText.describe(error.getCause()));
+        }));
     }
 }

@@ -32,7 +32,7 @@ public final class UiText {
             entry("NAME_IN_USE", "Username is already registered or this account is signed in elsewhere"),
             entry("FORBIDDEN", "You do not have permission for this action"),
             entry("NO_SUCH_USER", "User not found or account unavailable"),
-            entry("CONTACT_REQUIRED", "This action requires an accepted contact or permission from a public profile. A block prevents messaging."),
+            entry("CONTACT_REQUIRED", "This action requires a mutually accepted contact. A block prevents messaging."),
             entry("CONTACT_EXISTS", "A contact or request already exists"),
             entry("CATEGORY_EXISTS", "A category with this name already exists"),
             entry("ALREADY_MEMBER", "This user is already a member"),

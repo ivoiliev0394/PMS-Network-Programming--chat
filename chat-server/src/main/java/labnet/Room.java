@@ -27,6 +27,7 @@ public final class Room implements AutoCloseable {
         public volatile String name;
         public String model;
         public volatile String remote;
+        public volatile String remoteIp;
         private volatile String principal;
         private boolean authenticating; // guarded by Room monitor
         private int authFailures;
@@ -54,6 +55,7 @@ public final class Room implements AutoCloseable {
     private static final Set<String> HELLO_FIELDS = Set.of("type", "protocol"),
             HISTORY_FIELDS = Set.of("type", "beforeMessageId", "limit");
 
+    private final labnet.security.LoginLimiter loginLimiter = new labnet.security.LoginLimiter();
     private final Map<String, Peer> members = new TreeMap<>();
     private final Map<String, byte[]> tokens;
     private final Set<Peer> connected = new HashSet<>();
@@ -417,6 +419,10 @@ public final class Room implements AutoCloseable {
             if (++peer.authFailures > 3) {
                 Arrays.fill(password, '\0');
                 return error(peer, id, "AUTH_LIMIT").whenComplete((ok, ex) -> peer.close());
+            }
+            if (!register && !loginLimiter.allow(user,Objects.toString(peer.remoteIp,"unknown"))) {
+                Arrays.fill(password,'\0');
+                return error(peer,id,"AUTH_LIMIT").whenComplete((ok,ex)->peer.close());
             }
             peer.authenticating = true;
         }

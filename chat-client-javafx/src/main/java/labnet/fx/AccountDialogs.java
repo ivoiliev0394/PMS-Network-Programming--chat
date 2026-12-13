@@ -165,6 +165,31 @@ final class AccountDialogs {
     }
 
     /** Half-hour steps; an unusual saved time (for example 22:15) is added to the list. */
+    /** The server accepts integer minutes in [1, 366 days]. No local clock conversion. */
+    static void customMute(AccountContext account, Window owner, String key) {
+        var dialog = new Dialog<Integer>();
+        var pane = pane(dialog, owner, "Custom mute duration", 470);
+        var value = new TextField("30");
+        value.setPromptText("Minutes");
+        var unit = new ComboBox<String>(); unit.getItems().addAll("Minutes", "Hours", "Days"); unit.setValue("Minutes");
+        var hint = hint("Choose a positive whole number, up to 366 days. Mentions follow their own settings.");
+        var body = new VBox(12, heading("Mute notifications"), subtitle(account.title(key) + "  •  " + account.name()), value, unit, hint);
+        body.getStyleClass().add("messaging-body"); pane.setContent(body);
+        var ok = new ButtonType("Mute", ButtonBar.ButtonData.OK_DONE);
+        pane.getButtonTypes().addAll(ButtonType.CANCEL, ok); styleButtons(pane);
+        java.util.function.Supplier<Integer> minutes = () -> {
+            try {
+                long n = Long.parseLong(value.getText().strip());
+                long factor = "Days".equals(unit.getValue()) ? 1440 : "Hours".equals(unit.getValue()) ? 60 : 1;
+                long total = Math.multiplyExact(n, factor);
+                return total >= 1 && total <= 366L * 1440 ? (int) total : null;
+            } catch (NumberFormatException | ArithmeticException invalid) { return null; }
+        };
+        pane.lookupButton(ok).disableProperty().bind(Bindings.createBooleanBinding(() -> minutes.get() == null, value.textProperty(), unit.valueProperty()));
+        dialog.setResultConverter(button -> button == ok ? minutes.get() : null);
+        dialog.showAndWait().ifPresent(n -> account.mute(key, n));
+    }
+
     private static ComboBox<String> timeChoice() {
         var choice = new ComboBox<String>();
         for (int minutes = 0; minutes < 24 * 60; minutes += 30) choice.getItems().add(LocalTime.MIN.plusMinutes(minutes).format(CLOCK));
@@ -264,7 +289,9 @@ final class AccountDialogs {
         });
         var summary = label("");
         summary.getStyleClass().add("muted-label");
-        var content = new VBox(10, heading("Notifications"), subtitle("Mentions, contact requests and group changes  •  " + account.name()), summary, list);
+        var newest = new Button("Newest / refresh"); var older = new Button("Older"); older.setDisable(true);
+        var pages = new HBox(8, newest, older);
+        var content = new VBox(10, heading("Notifications"), subtitle("Mentions, contact requests and group changes  •  " + account.name()), summary, pages, list);
         content.getStyleClass().add("messaging-body");
         VBox.setVgrow(list, Priority.ALWAYS);
         pane.setContent(content);
@@ -274,23 +301,32 @@ final class AccountDialogs {
         var openButton = (Button) pane.lookupButton(openType);
         openButton.disableProperty().bind(Bindings.createBooleanBinding(() -> {
             var n = list.getSelectionModel().getSelectedItem();
-            return n == null || n.chatId() == null;
+            return n == null || (n.chatId() == null && !Notification.CONTACT_REQUEST.equals(n.type()));
         }, list.getSelectionModel().selectedItemProperty()));
+        list.getSelectionModel().selectedItemProperty().addListener((o,old,n) -> openButton.setText(n != null && Notification.CONTACT_REQUEST.equals(n.type()) ? "Open contacts" : "Open chat"));
         dialog.setResultConverter(button -> {
             var selected = list.getSelectionModel().getSelectedItem();
             if (button == openType && selected != null) open.accept(selected);
             return null;
         });
         list.setOnMouseClicked(e -> { if (e.getClickCount() == 2 && !openButton.isDisabled()) openButton.fire(); });
-        dialog.setOnShown(e -> account.notifications().whenComplete((items, error) -> {
+        java.util.function.Consumer<Long> load = before -> {
+            newest.setDisable(true); older.setDisable(true);
+            account.notifications(before).whenComplete((page, error) -> {
             if (!dialog.isShowing()) return;
+            newest.setDisable(false);
             if (error != null) { summary.setText(UiText.describe(error)); list.setPlaceholder(label("Not available")); return; }
+            var items = page.items(); older.setDisable(!page.hasMore() || items.isEmpty());
             list.setPlaceholder(label("No notifications yet"));
             list.getItems().setAll(items);
             long unread = items.stream().filter(n -> !n.read()).count();
             summary.setText(items.isEmpty() ? "" : items.size() + " shown" + (unread > 0 ? "  •  " + unread + " new" : ""));
-            account.markNotificationsRead();
-        }));
+            account.markNotificationsRead(items.stream().filter(n -> !n.read()).map(Notification::id).toList());
+            });
+        };
+        newest.setOnAction(e -> load.accept(null));
+        older.setOnAction(e -> { if (!list.getItems().isEmpty()) load.accept(list.getItems().getLast().id()); });
+        dialog.setOnShown(e -> load.accept(null));
         dialog.show();
     }
 

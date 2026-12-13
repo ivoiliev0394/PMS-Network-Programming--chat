@@ -52,6 +52,7 @@ public final class ChatService implements AutoCloseable {
         /** Protocol 2: a stored message with its id, chat, sender and recipient. */
         default void chatMessage(ChatMessage message) {}
         default void chatChanged() {}
+        default void groupPhotoChanged(long chatId) {}
         default void messageDeleted(long messageId) {}
         default void chatCleared(long chatId,long cutoff) {}
         default void receiptChanged(long messageId,String state) {}
@@ -148,6 +149,11 @@ public final class ChatService implements AutoCloseable {
                 if ("CHAT_CLEARED".equals(event.path("type").asText())) { post(() -> listener.chatCleared(event.path("chatId").asLong(),event.path("cutoff").asLong())); return; }
                 if ("MESSAGE_DELETED".equals(event.path("type").asText())) { post(() -> listener.messageDeleted(event.path("messageId").asLong())); return; }
                 if ("CHAT_CHANGED".equals(event.path("type").asText())) { post(listener::chatChanged); return; }
+                if ("GROUP_PHOTO_CHANGED".equals(event.path("type").asText())) {
+                    long chatId=event.path("chatId").asLong();
+                    if(chatId>0) post(()->listener.groupPhotoChanged(chatId));
+                    return;
+                }
                 if ("RECEIPT".equals(event.path("type").asText())) {
                     post(() -> listener.receiptChanged(event.path("messageId").asLong(),event.path("state").asText())); return;
                 }

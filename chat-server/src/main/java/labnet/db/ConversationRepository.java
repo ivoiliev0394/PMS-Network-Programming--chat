@@ -78,23 +78,14 @@ public final class ConversationRepository {
     private static void contact(Connection c,long a,long b) throws SQLException {
         require(a!=b && !blocked(c,a,b) && scalar(c,"SELECT count(*) FROM contacts WHERE status='ACCEPTED' AND ((owner_id=? AND contact_id=?) OR (owner_id=? AND contact_id=?))",a,b,b,a)==2,"CONTACT_REQUIRED");
     }
-    // A public recipient accepts new conversations. A public account may also reply
-    // to a private account that has already sent it a message. Blocking always wins.
-    // The same predicate is used for opening, sending, search and the chat list.
+    // Profile visibility and private messaging are separate permissions (NEP 4.1.6).
     private static String privatePermission(String sender, String recipient) {
         return """
             (%1$s <> %2$s
              AND EXISTS (SELECT 1 FROM users dst WHERE dst.id=%2$s AND dst.password_hash IS NOT NULL AND dst.disabled_at IS NULL)
              AND NOT EXISTS (SELECT 1 FROM contact_blocks b WHERE (b.blocker_id=%1$s AND b.blocked_id=%2$s) OR (b.blocker_id=%2$s AND b.blocked_id=%1$s))
-             AND (
-               (EXISTS (SELECT 1 FROM contacts co WHERE co.owner_id=%1$s AND co.contact_id=%2$s AND co.status='ACCEPTED')
-                AND EXISTS (SELECT 1 FROM contacts co WHERE co.owner_id=%2$s AND co.contact_id=%1$s AND co.status='ACCEPTED'))
-               OR EXISTS (SELECT 1 FROM user_profiles p WHERE p.user_id=%2$s AND p.profile_visibility='EVERYONE')
-               OR (EXISTS (SELECT 1 FROM user_profiles p WHERE p.user_id=%1$s AND p.profile_visibility='EVERYONE')
-                   AND EXISTS (SELECT 1 FROM chats pc JOIN messages m ON m.chat_id=pc.id
-                       WHERE pc.type='PRIVATE' AND pc.private_low=least(%1$s,%2$s) AND pc.private_high=greatest(%1$s,%2$s)
-                       AND m.sender_id=%2$s AND m.deleted_at IS NULL))
-             ))
+             AND EXISTS (SELECT 1 FROM contacts co WHERE co.owner_id=%1$s AND co.contact_id=%2$s AND co.status='ACCEPTED')
+             AND EXISTS (SELECT 1 FROM contacts co WHERE co.owner_id=%2$s AND co.contact_id=%1$s AND co.status='ACCEPTED'))
             """.formatted(sender, recipient);
     }
     private static boolean profileAllowed(Connection c,long me,long target) throws SQLException {
@@ -152,6 +143,43 @@ public final class ConversationRepository {
         long me=user(c,username);
         String op=n.path("type").asText();
         switch(op) {
+            case "OUTBOX_SCOPE" -> {
+                fields(n);
+                return reply(JsonCodec.object("OUTBOX_SCOPE").put("scope",string(c,"SELECT retry_scope::text FROM users WHERE id=?",me)));
+            }
+            case "PROFILE_PHOTO_GET", "PROFILE_PHOTO_SET", "GROUP_PHOTO_GET", "GROUP_PHOTO_SET" -> {
+                boolean groupPhoto=op.startsWith("GROUP_"), set=op.endsWith("_SET");
+                long target;
+                if (groupPhoto) {
+                    fields(n,set?new String[]{"chatId","photo"}:new String[]{"chatId"});
+                    target=number(n,"chatId");
+                    String memberRole=group(c,target,me);
+                    if(set) require(!memberRole.equals("MEMBER"),"FORBIDDEN");
+                } else {
+                    fields(n,set?new String[]{"photo"}:new String[]{"username"});
+                    target=set||!n.has("username")?me:user(c,text(n,"username",24));
+                    require(profileAllowed(c,me,target),"FORBIDDEN");
+                }
+                String table=groupPhoto?"chats":"user_profiles", key=groupPhoto?"id":"user_id";
+                if(set) {
+                    var photo=n.get("photo"); require(photo!=null&&(photo.isNull()||photo.isTextual()),"BAD_PAYLOAD");
+                    String value=null;
+                    if(!photo.isNull()) {
+                        try { value=labnet.media.ChatPhoto.validate(photo.asText()); }
+                        catch(java.io.IOException|IllegalArgumentException ex) { throw new Rejected("BAD_PAYLOAD"); }
+                    }
+                    if(!groupPhoto) update(c,"INSERT INTO user_profiles(user_id) VALUES (?) ON CONFLICT(user_id) DO NOTHING",me);
+                    require(update(c,"UPDATE "+table+" SET photo_data=? WHERE "+key+"=?",value,target)==1,"FAILED");
+                }
+                String value=string(c,"SELECT photo_data FROM "+table+" WHERE "+key+"=?",target);
+                var result=JsonCodec.object("PHOTO");
+                if(value==null) result.putNull("photo"); else result.put("photo",value);
+                // Send only an invalidation, never the photo bytes, to current members.
+                // Each client retrieves the photo through the existing membership-checked GET.
+                if(groupPhoto && set) return new Result(result,null,List.of(),
+                        JsonCodec.object("GROUP_PHOTO_CHANGED").put("chatId",target),members(c,target));
+                return reply(result);
+            }
             case "PROFILE_GET" -> {
                 fields(n,"username"); long target=n.has("username")?user(c,text(n,"username",24)):me;
                 if(target!=me) {
@@ -193,7 +221,7 @@ public final class ConversationRepository {
             case "SEARCH_USERS" -> {
                 fields(n,"prefix"); String prefix=text(n,"prefix",24); require(Frame.validName(prefix),"BAD_PAYLOAD");
                 return list(c,"USERS", "SELECT u.username, "+privatePermission("actor.sender_id","u.id")+
-                        " AS can_open FROM users u CROSS JOIN (SELECT cast(? AS bigint) AS sender_id) actor WHERE u.id<>actor.sender_id AND u.password_hash IS NOT NULL AND u.disabled_at IS NULL AND left(lower(u.username),length(?))=lower(?) ORDER BY u.username LIMIT 100",me,prefix,prefix);
+                        " AS can_open, (NOT EXISTS (SELECT 1 FROM contacts co WHERE co.owner_id=actor.sender_id AND co.contact_id=u.id AND co.status IN ('PENDING','ACCEPTED')) AND NOT EXISTS (SELECT 1 FROM contact_blocks cb WHERE (cb.blocker_id=actor.sender_id AND cb.blocked_id=u.id) OR (cb.blocker_id=u.id AND cb.blocked_id=actor.sender_id))) AS can_request FROM users u CROSS JOIN (SELECT cast(? AS bigint) AS sender_id) actor WHERE u.id<>actor.sender_id AND u.password_hash IS NOT NULL AND u.disabled_at IS NULL AND left(lower(u.username),length(?))=lower(?) ORDER BY u.username LIMIT 100",me,prefix,prefix);
             }
             case "CONTACTS" -> { fields(n); return list(c,"CONTACTS","""
                 SELECT u.username, co.status, (co.requested_by=co.owner_id) AS outgoing, co.category_id, cat.name AS category
@@ -286,8 +314,11 @@ public final class ConversationRepository {
                     require(scalar(c,"SELECT count(*) FROM chat_members WHERE chat_id=?",chat)<64,"GROUP_FULL"); new ChatRepository().join(c,chat,them,"MEMBER");
                 } else if(op.equals("GROUP_ROLE") || op.equals("GROUP_TRANSFER")) {
                     require(myRole.equals("OWNER") && theirRole!=null,"FORBIDDEN");
+                    if(op.equals("GROUP_TRANSFER")) require(them!=me,"BAD_PAYLOAD");
                     String next=op.equals("GROUP_TRANSFER")?"OWNER":text(n,"role",8);
                     require(Set.of("OWNER","ADMIN","MEMBER").contains(next),"BAD_PAYLOAD");
+                    if (theirRole.equals("OWNER") && !next.equals("OWNER"))
+                        require(scalar(c,"SELECT count(*) FROM chat_members WHERE chat_id=? AND role='OWNER'",chat)>1,"LAST_OWNER");
                     update(c,"UPDATE chat_members SET role=? WHERE chat_id=? AND user_id=?",next,chat,them);
                     if(op.equals("GROUP_TRANSFER")) update(c,"UPDATE chat_members SET role='MEMBER' WHERE chat_id=? AND user_id=?",chat,me);
                 } else {
@@ -440,7 +471,7 @@ public final class ConversationRepository {
         if(ChatMessage.FILE.equals(message.kind()) || ChatMessage.VOICE.equals(message.kind())) message=message.withAttachment(FILES.describe(c,id));
         if(scalar(c,"SELECT count(*) FROM messages WHERE id=? AND client_message_id IS NOT NULL",id)==0) return message;
         var quotes=new ArrayList<String>();
-        try(var q=query(c,"SELECT quoted_excerpt FROM message_quotes WHERE message_id=? ORDER BY position",id);var rs=q.executeQuery()) {while(rs.next()) quotes.add(Objects.toString(rs.getString(1),""));}
+        try(var q=query(c,"SELECT CASE WHEN u.username IS NULL THEN q.quoted_excerpt ELSE u.username || ' — ' || q.quoted_excerpt END FROM message_quotes q LEFT JOIN messages m ON m.id=q.quoted_message_id LEFT JOIN users u ON u.id=m.sender_id WHERE q.message_id=? ORDER BY q.position",id);var rs=q.executeQuery()) {while(rs.next()) quotes.add(Objects.toString(rs.getString(1),""));}
         var mentions=new ArrayList<String>();
         try(var q=query(c,"SELECT u.username FROM message_mentions mm JOIN users u ON u.id=mm.user_id WHERE mm.message_id=? ORDER BY u.username",id);var rs=q.executeQuery()) {while(rs.next()) mentions.add(rs.getString(1));}
         boolean forwarded=scalar(c,"SELECT count(*) FROM message_forwards WHERE message_id=?",id)>0;

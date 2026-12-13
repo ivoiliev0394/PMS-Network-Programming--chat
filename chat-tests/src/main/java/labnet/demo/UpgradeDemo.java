@@ -98,6 +98,9 @@ public final class UpgradeDemo {
             alice.op(alice.user("GROUP_ADD",b).put("chatId",group)); alice.op(alice.user("GROUP_ADD",d).put("chatId",group));
             bob.denied(bob.user("GROUP_REMOVE",d).put("chatId",group),"FORBIDDEN");
             alice.denied(JsonCodec.object("GROUP_LEAVE").put("chatId",group),"LAST_OWNER");
+            alice.op(alice.user("GROUP_ROLE",b).put("chatId",group).put("role","OWNER"));
+            check(alice.op(JsonCodec.object("GROUP_MEMBERS").put("chatId",group)).path("items").findValuesAsText("role").stream().filter("OWNER"::equals).count()==2,"two owners");
+            bob.op(bob.user("GROUP_ROLE",d).put("chatId",group).put("role","MEMBER"));
             alice.op(alice.user("GROUP_ROLE",b).put("chatId",group).put("role","ADMIN"));
             bob.op(bob.user("GROUP_REMOVE",d).put("chatId",group));
             carol.denied(JsonCodec.object("GROUP_MEMBERS").put("chatId",group),"FORBIDDEN");
@@ -119,6 +122,9 @@ public final class UpgradeDemo {
         offlineMessaging(db,suffix);
         publicMessaging(db,suffix);
         profileAndDeletion(db,suffix);
+        photos(db,suffix);
+        loginBudget(db,suffix);
+        twentyClients(db,suffix);
         System.out.println("PASS upgrade TLS/PostgreSQL ("+checks+" assertions)");
     }
 
@@ -156,37 +162,25 @@ public final class UpgradeDemo {
             alice.denied(alice.user("PRIVATE_OPEN",b),"CONTACT_REQUIRED");
             bob.op(JsonCodec.object("PROFILE_UPDATE").put("visibility","EVERYONE"));
             check(alice.op(alice.user("PROFILE_GET",b)).path("items").path(0).path("profile_visibility").asText().equals("EVERYONE"),"public profile visible");
-            check(alice.op(JsonCodec.object("SEARCH_USERS").put("prefix",b)).path("items").path(0).path("can_open").asBoolean(),"public search allows chat");
-            check(alice.op(JsonCodec.object("CONTACTS")).path("items").isEmpty(),"no contact request required");
-            long chat=alice.op(alice.user("PRIVATE_OPEN",b)).path("chatId").asLong();check(chat>0,"public private chat created");
-            check(chatSendable(alice,chat),"public recipient chat list allows send");
-            check(!chatSendable(bob,chat),"private initiator protected before sending");
-            check(bob.request(QUIT,EMPTY).type()==OK,"public recipient logout");
-            var send=JsonCodec.object("MESSAGE_SEND").put("chatId",chat).put("clientMessageId",UUID.randomUUID().toString()).put("content","Public offline message");
-            long id=alice.op(send).path("message").path("messageId").asLong();check(id>0,"public offline accepted");
-            try(var again=new Client(server.port(),b)) {
-                again.login(false);check(chatSendable(again,chat),"public recipient can reply");
-                var history=again.op(JsonCodec.object("CHAT_HISTORY").put("chatId",chat));
-                check(java.util.stream.StreamSupport.stream(history.path("messages").spliterator(),false).anyMatch(m->m.path("messageId").asLong()==id),"public offline history");
-                long reply=again.op(send.deepCopy().put("clientMessageId",UUID.randomUUID().toString()).put("content","Public reply")).path("message").path("messageId").asLong();alice.message(reply);check(reply>0,"public reply delivered");
-                carol.denied(JsonCodec.object("CHAT_HISTORY").put("chatId",chat),"FORBIDDEN");
-                again.op(JsonCodec.object("PROFILE_UPDATE").put("visibility","CONTACTS"));
-                carol.denied(carol.user("PRIVATE_OPEN",b),"CONTACT_REQUIRED");
-                check(!chatSendable(alice,chat),"privacy change revokes noncontact sending");
-                alice.denied(send.deepCopy().put("clientMessageId",UUID.randomUUID().toString()),"CONTACT_REQUIRED");
-                again.op(JsonCodec.object("PROFILE_UPDATE").put("visibility","EVERYONE"));
-                again.op(again.user("BLOCK",a));
-                alice.denied(alice.user("PRIVATE_OPEN",b),"CONTACT_REQUIRED");
-                alice.denied(send.deepCopy().put("clientMessageId",UUID.randomUUID().toString()),"CONTACT_REQUIRED");
-                again.denied(send.deepCopy().put("clientMessageId",UUID.randomUUID().toString()),"CONTACT_REQUIRED");
-                check(!chatSendable(alice,chat),"block overrides public visibility");
-                again.op(again.user("UNBLOCK",a));
-                again.op(JsonCodec.object("PROFILE_UPDATE").put("visibility","NOBODY"));
-                carol.denied(carol.user("PROFILE_GET",b),"FORBIDDEN");
-                carol.denied(carol.user("PRIVATE_OPEN",b),"CONTACT_REQUIRED");
-            }
+            check(!alice.op(JsonCodec.object("SEARCH_USERS").put("prefix",b)).path("items").path(0).path("can_open").asBoolean(),"public search still requires contact");
+            alice.denied(alice.user("PRIVATE_OPEN",b),"CONTACT_REQUIRED");
+            alice.op(alice.user("CONTACT_REQUEST",b)); bob.op(bob.user("CONTACT_ACCEPT",a));
+            long chat=alice.op(alice.user("PRIVATE_OPEN",b)).path("chatId").asLong();
+            check(chatSendable(alice,chat)&&chatSendable(bob,chat),"mutual contacts can chat");
+            var send=JsonCodec.object("MESSAGE_SEND").put("chatId",chat).put("clientMessageId",UUID.randomUUID().toString()).put("content","Contact message");
+            check(alice.op(send).path("message").path("messageId").asLong()>0,"accepted message");
+            bob.op(bob.user("CONTACT_REMOVE",a));
+            alice.denied(send.deepCopy().put("clientMessageId",UUID.randomUUID().toString()),"CONTACT_REQUIRED");
+            bob.denied(send.deepCopy().put("clientMessageId",UUID.randomUUID().toString()),"CONTACT_REQUIRED");
+            alice.denied(alice.user("PRIVATE_OPEN",b),"CONTACT_REQUIRED");
+            bob.op(bob.user("BLOCK",a));
+            alice.denied(alice.user("PRIVATE_OPEN",b),"CONTACT_REQUIRED");
+            bob.op(bob.user("UNBLOCK",a));
+            bob.op(JsonCodec.object("PROFILE_UPDATE").put("visibility","NOBODY"));
+            carol.denied(carol.user("PROFILE_GET",b),"FORBIDDEN");
+            carol.denied(carol.user("PRIVATE_OPEN",b),"CONTACT_REQUIRED");
         }
-        System.out.println("PASS public profiles, offline messages, replies and privacy restrictions");
+        System.out.println("PASS public profile visibility separated from mutual-contact messaging");
     }
     private static void profileAndDeletion(DbConfig db,String suffix) throws Exception {
         String a="prfa_"+suffix,b="prfb_"+suffix;long savedChat=0, hiddenId=0, clearedId=0, reopenedId=0;
@@ -223,6 +217,111 @@ public final class UpgradeDemo {
         }
         System.out.println("PASS profile persistence, privacy, category/contact/group/message deletion");
     }
+    private static void photos(DbConfig db,String suffix)throws Exception {
+        String a="photoa_"+suffix,b="photob_"+suffix;
+        var png=new java.awt.image.BufferedImage(16,16,java.awt.image.BufferedImage.TYPE_INT_RGB);
+        var out=new java.io.ByteArrayOutputStream(); javax.imageio.ImageIO.write(png,"png",out);
+        String photo=Base64.getEncoder().encodeToString(out.toByteArray());
+        long chat;
+        String scope;
+        try(var server=new ChatServer(0,0,PostgresChatStore.open(db),true);var alice=new Client(server.port(),a);var bob=new Client(server.port(),b)) {
+            alice.login(true);bob.login(true);
+            scope=alice.op(JsonCodec.object("OUTBOX_SCOPE")).path("scope").asText();
+            check(!scope.equals(bob.op(JsonCodec.object("OUTBOX_SCOPE")).path("scope").asText()),"different database accounts have separate scopes");
+            UUID.fromString(scope);
+            alice.op(JsonCodec.object("PROFILE_PHOTO_SET").put("photo",photo));
+            bob.denied(bob.user("PROFILE_PHOTO_GET",a),"FORBIDDEN");
+            alice.op(JsonCodec.object("PROFILE_UPDATE").put("visibility","EVERYONE"));
+            check(bob.op(bob.user("PROFILE_PHOTO_GET",a)).path("photo").asText().equals(photo),"public photo readable");
+            alice.denied(JsonCodec.object("PROFILE_PHOTO_SET").put("photo","bad"),"BAD_PAYLOAD");
+            chat=alice.op(JsonCodec.object("GROUP_CREATE").put("title","Photo group")).path("chatId").asLong();
+            alice.op(JsonCodec.object("GROUP_PHOTO_SET").put("chatId",chat).put("photo",photo));
+            bob.denied(JsonCodec.object("GROUP_PHOTO_GET").put("chatId",chat),"FORBIDDEN");
+            alice.op(alice.user("GROUP_ADD",b).put("chatId",chat));
+            bob.denied(JsonCodec.object("GROUP_PHOTO_SET").put("chatId",chat).putNull("photo"),"FORBIDDEN");
+            check(bob.op(JsonCodec.object("GROUP_PHOTO_GET").put("chatId",chat)).path("photo").asText().equals(photo),"member sees group photo");
+            // The sidebar listens to a small invalidation, and retrieves the photo using GET.
+            bob.events.clear(); alice.events.clear();
+            png.setRGB(0,0,0x00ff00); out.reset(); javax.imageio.ImageIO.write(png,"png",out);
+            String replacement=Base64.getEncoder().encodeToString(out.toByteArray());
+            check(!replacement.equals(photo),"different group photo");
+            alice.op(JsonCodec.object("GROUP_PHOTO_SET").put("chatId",chat).put("photo",replacement));
+            alice.awaitEvent("GROUP_PHOTO_CHANGED","chatId",chat);
+            bob.awaitEvent("GROUP_PHOTO_CHANGED","chatId",chat);
+            check(bob.op(JsonCodec.object("GROUP_PHOTO_GET").put("chatId",chat)).path("photo").asText().equals(replacement),"member reloads replacement");
+            alice.op(JsonCodec.object("GROUP_PHOTO_SET").put("chatId",chat).putNull("photo"));
+            bob.awaitEvent("GROUP_PHOTO_CHANGED","chatId",chat);
+            check(bob.op(JsonCodec.object("GROUP_PHOTO_GET").put("chatId",chat)).path("photo").isNull(),"member reloads removal");
+            alice.op(JsonCodec.object("GROUP_PHOTO_SET").put("chatId",chat).put("photo",photo));
+            bob.awaitEvent("GROUP_PHOTO_CHANGED","chatId",chat);
+            alice.op(alice.user("GROUP_REMOVE",b).put("chatId",chat));
+            bob.denied(JsonCodec.object("GROUP_PHOTO_GET").put("chatId",chat),"FORBIDDEN");
+            check(!chatListed(bob,chat),"removed member no longer lists photo group");
+        }
+        try(var server=new ChatServer(0,0,PostgresChatStore.open(db),true);var alice=new Client(server.port(),a)) {
+            alice.login(false);
+            check(alice.op(JsonCodec.object("OUTBOX_SCOPE")).path("scope").asText().equals(scope),"outbox scope persisted after restart");
+            check(alice.op(JsonCodec.object("PROFILE_PHOTO_GET")).path("photo").asText().equals(photo),"profile photo persisted");
+            check(alice.op(JsonCodec.object("GROUP_PHOTO_GET").put("chatId",chat)).path("photo").asText().equals(photo),"group photo persisted");
+            check(alice.op(JsonCodec.object("PROFILE_PHOTO_SET").putNull("photo")).path("photo").isNull(),"profile photo removed");
+            check(alice.op(JsonCodec.object("GROUP_PHOTO_SET").put("chatId",chat).putNull("photo")).path("photo").isNull(),"group photo removed");
+        }
+        System.out.println("PASS profile/group photo permissions, persistence and removal");
+    }
+
+    private static void loginBudget(DbConfig db,String suffix)throws Exception {
+        String a="limiter_"+suffix;
+        try(var server=new ChatServer(0,0,PostgresChatStore.open(db),true)) {
+            try(var client=new Client(server.port(),a)){check(client.secret(REGISTER,PASSWORD).type()==OK,"rate test account created");}
+            for(int i=0;i<8;i++)try(var client=new Client(server.port(),a)){
+                Frame response=client.secret(PASSWORD_AUTH,"wrong-password-123");
+                check(response.type()==ERROR&&text(response.body()).equals("AUTH_FAILED"),"bad password attempt "+i);
+            }
+            try(var client=new Client(server.port(),a)){
+                Frame response=client.secret(PASSWORD_AUTH,PASSWORD);
+                check(response.type()==ERROR&&text(response.body()).equals("AUTH_LIMIT"),"reconnect cannot bypass server-wide budget");
+            }
+        }
+        System.out.println("PASS password attempt budget across TLS connections");
+    }
+
+    /** Twenty concurrent real-account TLS sessions, with stored JSON messages in an isolated test group. */
+    private static void twentyClients(DbConfig db,String suffix)throws Exception {
+        final int count=20; String prefix="Load-"+suffix+"-";
+        var clients=new ArrayList<Client>();
+        try(var server=new ChatServer(0,0,PostgresChatStore.open(db),true)) {
+            try {
+                for(int i=0;i<count;i++) {
+                    var client=new Client(server.port(),"load"+i+"_"+suffix);clients.add(client);client.login(true);
+                    // Raw test clients have no ChatService heartbeat; keep earlier connections active.
+                    for(var peer:clients)if(peer.request(PING,EMPTY).type()!=OK)throw new AssertionError("load PING");
+                }
+                Client owner=clients.getFirst();
+                long chat=owner.op(JsonCodec.object("GROUP_CREATE").put("title","Real load "+suffix)).path("chatId").asLong();
+                for(int i=1;i<count;i++)owner.op(owner.user("GROUP_ADD",clients.get(i).name).put("chatId",chat));
+                var expected=new HashSet<Long>();long start=System.nanoTime();
+                for(int i=0;i<count;i++) {
+                    long id=clients.get(i).op(JsonCodec.object("MESSAGE_SEND").put("chatId",chat).put("clientMessageId",UUID.randomUUID().toString()).put("content",prefix+i)).path("message").path("messageId").asLong();
+                    check(id>0&&expected.add(id),"one distinct stored message for each connected sender");
+                }
+                int received=0;
+                for(var client:clients) {
+                    check(client.request(PING,EMPTY).type()==OK,"client still connected");
+                    var seen=new HashSet<Long>();JsonNode event;
+                    while((event=client.events.poll())!=null) {
+                        var msg=event.path("message");
+                        if(msg.path("chatId").asLong()==chat&&msg.path("content").asText().startsWith(prefix)) {
+                            long id=msg.path("messageId").asLong();check(expected.contains(id)&&seen.add(id),"expected message, no duplicate");
+                        }
+                    }
+                    check(seen.equals(expected),"every connected client received every publication");received+=seen.size();
+                }
+                check(received==count*count,"400 events");
+                System.out.printf(java.util.Locale.ROOT,"PASS real TLS/PostgreSQL load: %d clients, %d messages, %d events, %.2f s%n",count,count,received,(System.nanoTime()-start)/1e9);
+            } finally {for(var client:clients)client.close();}
+        }
+    }
+
     private static boolean loginHistoryContains(Client c,long id)throws Exception {return java.util.stream.StreamSupport.stream(c.op(JsonCodec.object("HISTORY").put("limit",100)).path("messages").spliterator(),false).anyMatch(n->n.path("messageId").asLong()==id);}
     private static boolean historyContains(Client c,long chat,long id)throws Exception {return java.util.stream.StreamSupport.stream(c.op(JsonCodec.object("CHAT_HISTORY").put("chatId",chat)).path("messages").spliterator(),false).anyMatch(n->n.path("messageId").asLong()==id);}
     private static boolean chatListed(Client c,long chat)throws Exception {return java.util.stream.StreamSupport.stream(c.op(JsonCodec.object("CHAT_LIST")).path("items").spliterator(),false).anyMatch(n->n.path("id").asLong()==chat);}

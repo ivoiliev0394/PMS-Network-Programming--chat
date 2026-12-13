@@ -312,6 +312,9 @@ public final class PresenceDemo {
             check(mention.path("notification").path("id").asLong() > 0 && mention.path("sound").asBoolean() && mention.path("visual").asBoolean(), "p10 mention " + mention);
             var timed = alice.op(JsonCodec.object("CHAT_MUTE").put("chatId", chat).put("minutes", 60));
             check(java.time.Instant.parse(timed.path("mutedUntil").asText()).isAfter(java.time.Instant.now().plusSeconds(3500)), "p10 muted for an hour " + timed);
+            var custom = alice.op(JsonCodec.object("CHAT_MUTE").put("chatId", chat).put("minutes", 37));
+            check(java.time.Instant.parse(custom.path("mutedUntil").asText()).isAfter(java.time.Instant.now().plusSeconds(2100)), "p10 custom 37-minute mute");
+            alice.denied(JsonCodec.object("CHAT_MUTE").put("chatId", chat).put("minutes", 366*24*60+1), "BAD_PAYLOAD");
             check(alice.op(JsonCodec.object("CHAT_UNMUTE").put("chatId", chat)).path("mutedUntil").isNull() && alice.chat(chat).path("muted_until").isNull(), "p10 unmuted");
             long group = carol.op(JsonCodec.object("GROUP_CREATE").put("title", "Carol only")).path("chatId").asLong();
             alice.denied(JsonCodec.object("CHAT_MUTE").put("chatId", group).put("forever", true), "FORBIDDEN");
@@ -341,6 +344,11 @@ public final class PresenceDemo {
             var stored = alice.op(JsonCodec.object("NOTIFICATIONS"));
             var types = new ArrayList<String>();
             for (var item : stored.path("items")) types.add(item.path("type").asText());
+            var pageOne = alice.op(JsonCodec.object("NOTIFICATIONS").put("limit", 1));
+            check(pageOne.path("hasMore").asBoolean(), "p13 notifications have another page");
+            long boundary = pageOne.path("items").get(0).path("id").asLong();
+            var pageTwo = alice.op(JsonCodec.object("NOTIFICATIONS").put("beforeId", boundary).put("limit", 1));
+            check(pageTwo.path("items").size() == 1 && pageTwo.path("items").get(0).path("id").asLong() < boundary, "p13 next page without duplicate");
             check(stored.path("unread").asInt() == 3 && types.equals(List.of(Notification.MENTION, Notification.MENTION, Notification.CONTACT_REQUEST)), "p13 list " + stored);
             check(stored.path("items").get(0).path("chatId").asLong() == chat && stored.path("items").get(0).path("messageId").asLong() > 0, "p13 mention points at the message");
             long first = stored.path("items").get(0).path("id").asLong();
@@ -443,6 +451,31 @@ public final class PresenceDemo {
                 fay.denied(JsonCodec.object("STATUS_SET").put("text", " ​"), "BAD_PAYLOAD");
             }
             System.out.println("PASS p17");
+
+            ConsoleIO.line("\np18. Notifications beyond the first 100 rows (disposable database only)");
+            // Unique test account, only after the preceding checks. No traffic or main DB changes.
+            String paging="p10page_"+suffix;
+            try(var pager=new Client(server.port(),paging).login(true)) {
+                try(var connection=DriverManager.getConnection(db.url(),db.user(),db.password());
+                    var insert=connection.prepareStatement("""
+                        INSERT INTO notifications(user_id,type,payload)
+                        SELECT u.id,'GROUP_CHANGE',jsonb_build_object('text','Paging fixture '||g.n)
+                        FROM users u CROSS JOIN generate_series(1,105) AS g(n) WHERE u.username=?
+                        """)) {
+                    insert.setString(1,paging); check(insert.executeUpdate()==105,"p18 fixture rows");
+                }
+                var firstPage=pager.op(JsonCodec.object("NOTIFICATIONS").put("limit",100));
+                check(firstPage.path("items").size()==100 && firstPage.path("hasMore").asBoolean(),"p18 first page and hasMore");
+                long cursor=firstPage.path("items").get(99).path("id").asLong();
+                var secondPage=pager.op(JsonCodec.object("NOTIFICATIONS").put("limit",100).put("beforeId",cursor));
+                check(secondPage.path("items").size()==5 && !secondPage.path("hasMore").asBoolean(),"p18 final page");
+                var ids=new HashSet<Long>(); long previous=Long.MAX_VALUE;
+                for(var page:List.of(firstPage,secondPage)) for(var item:page.path("items")) {
+                    long id=item.path("id").asLong(); check(id<previous && ids.add(id),"p18 strict ordering without duplicates"); previous=id;
+                }
+                check(ids.size()==105 && secondPage.path("unread").asInt()==105,"p18 all rows and unread total");
+            }
+            System.out.println("PASS p18");
         }
     }
 

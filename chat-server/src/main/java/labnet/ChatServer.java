@@ -105,6 +105,7 @@ public final class ChatServer implements AutoCloseable {
             }
             session.model = selected.name();
             session.remote = String.valueOf(channel.getRemoteAddress());
+            session.remoteIp = channel.socket().getInetAddress().getHostAddress();
             room.enter(session);
             sessions.add(session);
             if (session instanceof BlockingSession blocking)

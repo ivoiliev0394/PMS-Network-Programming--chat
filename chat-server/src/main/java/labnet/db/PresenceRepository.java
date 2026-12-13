@@ -168,7 +168,10 @@ public final class PresenceRepository {
             boolean toAway = AWAY.equals(state) && ONLINE.equals(before.state());
             boolean back = ONLINE.equals(state) && AWAY.equals(before.state()) && !before.manual();
             if (toAway || back) write(c, me, state, false, before.preferred(), before.lastSeen());
-        } else write(c, me, state, !ONLINE.equals(state), state, before.lastSeen());
+        } else {
+            Instant seen = INVISIBLE.equals(state) && !INVISIBLE.equals(before.state()) && !OFFLINE.equals(before.state()) ? Instant.now() : before.lastSeen();
+            write(c, me, state, !ONLINE.equals(state), state, seen);
+        }
         return change(c, before, load(c, me));
     }
 

@@ -178,7 +178,11 @@ public final class FileTransfer<T> {
     /** FILE_DOWNLOAD_OPEN and then the chunks into {@code target}; the SHA-256 is checked before the move. */
     public static FileTransfer<Path> download(ChatService service, long attachmentId, Path target, Progress progress) {
         return new FileTransfer<>(service, "file-download-" + service.name(),
-                transfer -> transfer.fetch(service, attachmentId, target, progress));
+                transfer -> transfer.fetch(service, attachmentId, target, progress, null, null));
+    }
+    public static FileTransfer<Path> download(ChatService service, long attachmentId, Path target, Progress progress, long expectedSize, String expectedSha256) {
+        return new FileTransfer<>(service, "file-download-" + service.name(),
+                transfer -> transfer.fetch(service, attachmentId, target, progress, expectedSize, expectedSha256));
     }
 
     /** Asks only for the description (name, type, size), e.g. before a save dialog. */
@@ -199,13 +203,15 @@ public final class FileTransfer<T> {
                 reply.path("contentType").asText(), reply.path("size").asLong(), reply.path("sha256").asText());
     }
 
-    private Path fetch(ChatService service, long attachmentId, Path target, Progress progress) throws Exception {
+    private Path fetch(ChatService service, long attachmentId, Path target, Progress progress, Long expectedSize, String expectedSha256) throws Exception {
         if (service.maxFileBytes() <= 0) throw new ChatService.LocalReject("The server does not send files");
         JsonNode ready = retry(service, () -> json(service, open(attachmentId), "FILE_DOWNLOAD_READY"), true);
         Remote file = remote(ready);
         int partBytes = ready.path("partBytes").asInt();
         if (file.size() <= 0 || partBytes <= 0 || !file.sha256().matches("[0-9a-f]{64}"))
             throw new IOException("Unexpected FILE_DOWNLOAD_READY");
+        if (file.attachmentId() != attachmentId || (expectedSize != null && (file.size() != expectedSize || !file.sha256().equals(expectedSha256))))
+            throw new ChatService.ServerError("FILE_INTEGRITY");
         Path folder = target.toAbsolutePath().getParent();
         Files.createDirectories(folder);
         Path temporary = Files.createTempFile(folder, ".pms-", ".part");
@@ -235,6 +241,7 @@ public final class FileTransfer<T> {
             }
             if (!HexFormat.of().formatHex(digest.digest()).equals(file.sha256()))
                 throw new ChatService.ServerError("FILE_INTEGRITY");
+            if (cancelled) throw new InterruptedException("cancelled");
             move(temporary, target);
             moved = true;
             meter.finish();
@@ -310,7 +317,7 @@ public final class FileTransfer<T> {
         Thread.sleep(RETRY_PAUSE_MS * attempt);
     }
 
-    /** Progress at most every 100 ms, and always at the end. */
+    /** Initial, first partial and final progress; later intermediate updates are limited to 100 ms. */
     private final class Meter {
         final ChatService service;
         final Progress progress;
@@ -323,9 +330,11 @@ public final class FileTransfer<T> {
         }
 
         void add(long bytes) {
+            boolean firstPart = done == 0;
             done += bytes;
             long now = System.nanoTime();
-            if (now - last >= TimeUnit.MILLISECONDS.toNanos(PROGRESS_EVERY_MS)) report();
+            // Even a fast multi-part transfer must expose its first acknowledged part.
+            if ((firstPart && done < total) || now - last >= TimeUnit.MILLISECONDS.toNanos(PROGRESS_EVERY_MS)) report();
         }
 
         void finish() { done = total; report(); }

@@ -29,6 +29,11 @@ version (1 B) | type (1 B) | length (4 B) | requestId (8 B) | body
 | PROFILE_GET | username (optional) |
 | PROFILE_SUMMARY | username |
 | PROFILE_UPDATE | firstName, lastName, email, birthDate, about, visibility |
+| PROFILE_PHOTO_GET | username (optional) |
+| PROFILE_PHOTO_SET | photo (Base64 PNG/JPEG or null) |
+| GROUP_PHOTO_GET | chatId |
+| GROUP_PHOTO_SET | chatId, photo (Base64 PNG/JPEG or null) |
+| OUTBOX_SCOPE | no fields |
 | SEARCH_USERS | prefix |
 | CONTACTS / BLOCKS / CATEGORIES / CHAT_LIST | — |
 | CONTACT_REQUEST / CONTACT_ACCEPT / CONTACT_DECLINE / CONTACT_REMOVE / BLOCK / UNBLOCK / PRIVATE_OPEN | username |
@@ -46,6 +51,8 @@ version (1 B) | type (1 B) | length (4 B) | requestId (8 B) | body
 | MESSAGE_DETAILS / MESSAGE_HIDE / MESSAGE_DELETE | messageId |
 | CHAT_CLEAR | chatId |
 | CHAT_HISTORY | chatId, beforeMessageId (optional), limit (optional) |
+
+Новите фото операции връщат `PHOTO` с `photo` (Base64 или null). Максимум 24 KiB / 512×512; GET следва видимостта/членството, SET е само за собствен профил или Owner/Admin. `OUTBOX_SCOPE` връща `scope` на текущия удостоверен DB акаунт. Публичен профил не дава право на личен чат.
 
 Източник: `ConversationRepository.execute`, `Room`, `ChatService`. `CONTACT_REMOVE` служи и за отменяне на изходяща заявка. `PROFILE_UPDATE` без лични полета се използва за изчистване на профилните данни със запазване на visibility. Не е протокол за изтриване на акаунт.
 
@@ -127,4 +134,11 @@ version (1 B) | type (1 B) | length (4 B) | requestId (8 B) | body
 | FILE_INTEGRITY / BAD_VOICE | SHA-256 или размерът не съвпадат / не е валиден WAV за глас |
 | FILE_NOT_READY | Файлът не е READY (още се качва, отказан или изтекъл) |
 
-При неизвестен резултат повторете същата заявка, не генерирайте нов UUID. `AccountContext` запазва временните неуспехи и отстранява окончателните откази; тестовата симулация е премахната. Съхранение на чакащите заявки през рестарт на клиента не е реализирано.
+При неизвестен резултат повторете същата заявка, не генерирайте нов UUID. `AccountContext` запазва временните неуспехи и отстранява окончателните откази; тестовата симулация е премахната. LocalOutbox пази оригиналната заявка и UUID по удостоверен DB scope през рестарт; повторният опит е ръчен, не автоматично преизпращане.
+
+## Допълнения при финалната стабилизация (13.12.2026)
+
+- След успешен `GROUP_PHOTO_SET` сървърът изпраща `EVENT_JSON` с `{"type":"GROUP_PHOTO_CHANGED","chatId":123}` само до текущите членове. Събитието не съдържа изображението. Клиентът обновява аватара чрез `GROUP_PHOTO_GET` със сървърна проверка на членството; без промяна на версията на протокола или DB схема.
+- `GROUP_PHOTO_GET` и `PROFILE_PHOTO_GET` запазват съществуващите ограничения и права. `PhotoPreparation` обработва PNG/JPEG до лимитите преди SET.
+- Файловият достъп се проверява и при следващи части на download; локалният файл се валидира по размер и SHA-256 преди повторно използване.
+- Известията се зареждат на страници; регресията p18 проверява 105 записа (100 + 5), строг ред, липса на дублиране и общ unread.

@@ -62,13 +62,76 @@ public final class AccountContext implements ChatService.Listener {
     private String current = EVERYONE;
     private final Map<String,String> chatTitles = new HashMap<>();
     private final Set<String> sendable = new HashSet<>(), privateChats = new HashSet<>();
+    // Per-session, per-account group avatars. The queue keeps at most one photo GET in flight.
+    private final Set<String> groupChats = new HashSet<>(), photoGroups = new HashSet<>(), loadedGroupPhotos = new HashSet<>();
+    private final Set<String> queuedGroupPhotos = new LinkedHashSet<>();
+    private final ObservableMap<String, javafx.scene.image.Image> groupPhotos = FXCollections.observableHashMap();
+    private String loadingGroupPhoto;
+    public boolean isGroupChat(String key) { return groupChats.contains(key); }
+    public ObservableMap<String, javafx.scene.image.Image> groupPhotos() { return groupPhotos; }
+
+    private void updatePhotoGroups(Set<String> groups) {
+        photoGroups.clear(); photoGroups.addAll(groups);
+        loadedGroupPhotos.retainAll(groups); queuedGroupPhotos.retainAll(groups);
+        groupPhotos.keySet().retainAll(groups);
+        for(String key:groups) if(!loadedGroupPhotos.contains(key) && !key.equals(loadingGroupPhoto)) queuedGroupPhotos.add(key);
+        pumpGroupPhotos();
+    }
+
+    private void pumpGroupPhotos() {
+        if(closed || !online() || loadingGroupPhoto!=null || queuedGroupPhotos.isEmpty()) return;
+        String key=queuedGroupPhotos.iterator().next(); queuedGroupPhotos.remove(key);
+        loadingGroupPhoto=key;
+        int run=refreshRun;
+        operation(JsonCodec.object("GROUP_PHOTO_GET").put("chatId",chatId(key))).whenComplete((reply,error)->{
+            if(closed || run!=refreshRun || !online()) return;
+            loadingGroupPhoto=null;
+            // A newer invalidation or a loss of membership makes this response obsolete.
+            if(photoGroups.contains(key) && !queuedGroupPhotos.contains(key)) {
+                if(error==null) {
+                    var data=reply.path("photo");
+                    javafx.scene.image.Image avatar=null;
+                    if(data.isTextual()) try {
+                        avatar=new javafx.scene.image.Image(new java.io.ByteArrayInputStream(java.util.Base64.getDecoder().decode(data.asText())),56,56,true,true);
+                        if(avatar.isError()) avatar=null;
+                    } catch(IllegalArgumentException invalid) { /* invalid preview: use placeholder */ }
+                    if(avatar==null) groupPhotos.remove(key); else groupPhotos.put(key,avatar);
+                    loadedGroupPhotos.add(key); // an absent photo is also a valid answer
+                } else { groupPhotos.remove(key); loadedGroupPhotos.remove(key); }
+            }
+            javafx.application.Platform.runLater(this::pumpGroupPhotos);
+        });
+    }
+
+    private void clearGroupPhotos() {
+        groupChats.clear(); photoGroups.clear(); loadedGroupPhotos.clear(); queuedGroupPhotos.clear();
+        loadingGroupPhoto=null; groupPhotos.clear();
+    }
     private final Map<Long,Long> clearedThrough = new HashMap<>();
     public boolean isPrivateChat(String key){return privateChats.contains(key);}
-    public boolean canSend(String key) { return online() && (!realAccount() || sendable.contains(key)); }
+    public boolean canSend(String key) { return online() && (!realAccount() || (outboxReady && sendable.contains(key))); }
     private final Map<UUID,ObjectNode> failed = new LinkedHashMap<>();
+    private final Map<UUID,ChatLine> retryNotices = new HashMap<>();
+    private final Set<UUID> sending = new HashSet<>();
+    private UUID outboxScope;
+    private final StringProperty ownPhoto = new SimpleStringProperty();
+    public ReadOnlyStringProperty ownPhotoProperty() { return ownPhoto; }
+    public void refreshOwnPhoto() {
+        if (!online() || !realAccount()) return;
+        int run = refreshRun;
+        operation(JsonCodec.object("PROFILE_PHOTO_GET").put("username", name)).whenComplete((reply,error)-> {
+            if (run == refreshRun && error == null && online()) ownPhoto.set(reply.path("photo").isTextual() ? reply.path("photo").asText() : null);
+        });
+    }
+    private labnet.client.LocalOutbox durableOutbox;
+    private boolean outboxReady, scopeReady;
+    private int outboxRun;
     private final Map<String,List<Long>> quoteSelection = new HashMap<>();
     private final Map<Long,Boolean> acks = new LinkedHashMap<>();
     private boolean ackRunning;
+    private boolean closed;
+    private int ackBackoff;
+    private final javafx.animation.PauseTransition ackRetry = new javafx.animation.PauseTransition();
     private final Set<Long> receiptEligible=new HashSet<>();
     private final Map<Long,Boolean> confirmedAcks=new HashMap<>();
     private int refreshRun;
@@ -88,6 +151,9 @@ public final class AccountContext implements ChatService.Listener {
     private final ObservableMap<String, String> mutedUntil = FXCollections.observableHashMap();  // chat key -> "forever" or ISO time
     private final Map<String, String> peers = new HashMap<>();          // private chat key -> the other participant
     private final Set<String> presenceTouched = new HashSet<>();        // changed by events while PRESENCE_LIST runs
+    private final javafx.animation.PauseTransition unreadSync = new javafx.animation.PauseTransition(javafx.util.Duration.millis(350));
+    private long unreadVersion;
+    private boolean unreadSyncBusy;
     private boolean firstList;      // the first CHAT_LIST of a connection brings the unread counters
     private boolean autoAway;       // this client set AWAY because of inactivity; activity sets ONLINE again
     private boolean presenceBusy;   // an automatic PRESENCE_SET is running
@@ -101,6 +167,8 @@ public final class AccountContext implements ChatService.Listener {
     public AccountContext(String name, Function<ChatService.Listener, ChatService> serviceFactory) {
         this.name = name;
         this.service = serviceFactory.apply(this);
+        ackRetry.setOnFinished(e -> pumpAcks());
+        unreadSync.setOnFinished(e -> refreshUnread());
     }
 
     public boolean realAccount() { return service.realAccount(); }
@@ -111,12 +179,49 @@ public final class AccountContext implements ChatService.Listener {
      */
     public CompletableFuture<Void> connect(byte[] password, boolean register) {
         var signedIn = service.connect(password, register).thenRun(() -> {
-            refreshUsers();
-            loadHistory();
-            loadAccountState();
+            if(realAccount()) loadOutbox();
+            else { refreshUsers(); loadHistory(); loadAccountState(); }
         });
         signedIn.exceptionally(failure -> null);   // the status line shows the cause as well
         return signedIn;
+    }
+
+    private void loadOutbox() {
+        int run=++outboxRun;
+        outboxReady=false;scopeReady=false;
+        operation(JsonCodec.object("OUTBOX_SCOPE")).whenComplete((reply,error)->{
+            if(closed||!online()||run!=outboxRun)return;
+            if(error!=null){status.set("Cannot load saved retries: "+UiText.describe(error));refreshUsers();loadHistory();loadAccountState();return;}
+            final UUID scope;
+            try { scope=UUID.fromString(reply.path("scope").asText()); }
+            catch(IllegalArgumentException invalid){status.set("Invalid outbox account scope");refreshUsers();loadHistory();loadAccountState();return;}
+            if(!scope.equals(outboxScope)) {
+                for(UUID id:new ArrayList<>(retryNotices.keySet()))clearRetryNotice(id);
+                failed.clear(); sending.clear(); pending.set(0); attachmentLabels.clear(); acks.clear(); confirmedAcks.clear();
+                durableOutbox=new labnet.client.LocalOutbox(Path.of(".local","outbox").toAbsolutePath(),scope);
+                outboxScope=scope;
+                imageLoads.clear(); voiceLoads.clear(); downloads.clear();
+                var voiceFolder=voiceCache(); var imageFolder=imageCache();
+                CompletableFuture.runAsync(()-> {
+                    try { var cutoff=Instant.now().minus(java.time.Duration.ofDays(30));
+                        labnet.media.VerifiedFile.prune(voiceFolder,"wav",cutoff);
+                        labnet.media.VerifiedFile.prune(imageFolder,"img",cutoff);
+                    } catch(IOException ignored) { /* cache eviction is optional */ }
+                });
+            }
+            scopeReady=true;
+            for(long id:new ArrayList<>(receiptEligible))ack(id,false);
+            readVisible();pumpAcks();
+            var disk=durableOutbox;
+            CompletableFuture.supplyAsync(()->{
+                try{return disk.load();}catch(IOException ex){throw new java.util.concurrent.CompletionException(ex);}
+            }).whenComplete((saved,failure)->javafx.application.Platform.runLater(()->{
+                if(closed||!online()||run!=outboxRun)return;
+                if(failure!=null)status.set("Saved retry queue unavailable; check .local/outbox before sending.");
+                else { saved.forEach(failed::putIfAbsent);outboxReady=true; if(!failed.isEmpty())status.set("Saved messages available in Retry sending");pumpAcks(); }
+                refreshUsers();loadHistory();loadAccountState();
+            }));
+        });
     }
 
     public void disconnect() { service.disconnect(); }
@@ -138,11 +243,16 @@ public final class AccountContext implements ChatService.Listener {
                 if (error != null) { status.set(UiText.describe(error)); return; }
                 if (!online()) return;
                 var keys = new ArrayList<String>(); chatTitles.clear(); sendable.clear(); privateChats.clear(); peers.clear();
+                groupChats.clear(); var groupsWithPhotoAccess=new LinkedHashSet<String>();
                 var muted = new HashMap<String, String>(); var serverUnread = new HashMap<String, Integer>();
                 for (var item:result.path("items")) {
                     String key="#"+item.path("id").asLong(); keys.add(key);
                     chatTitles.put(key,item.path("is_system").asBoolean() ? "General" : item.path("title").asText(key));
                     if("PRIVATE".equals(item.path("type").asText()))privateChats.add(key);
+                    if("GROUP".equals(item.path("type").asText())) {
+                        groupChats.add(key);
+                        if(!item.path("is_system").asBoolean()) groupsWithPhotoAccess.add(key);
+                    }
                     if(item.path("can_send").asBoolean()) sendable.add(key);
                     if (item.path("peer").isTextual()) peers.put(key, item.path("peer").asText());           // Step 10
                     if (item.path("muted_until").isTextual()) muted.put(key, item.path("muted_until").asText());
@@ -161,6 +271,8 @@ public final class AccountContext implements ChatService.Listener {
                 if (!keys.contains(current)) current = keys.isEmpty() ? EVERYONE : keys.getFirst();
                 if (firstList) { firstList = false; applyServerUnread(serverUnread); }
                 recipients.setAll(keys);
+                updatePhotoGroups(groupsWithPhotoAccess);
+                scheduleUnread();
                 } finally { if (refreshAgain) { refreshAgain = false; refreshUsers(); } }
             });
             return;
@@ -200,6 +312,8 @@ public final class AccountContext implements ChatService.Listener {
     }
 
     /** Sends to everyone or to one user; the reply arrives later on the FX thread. */
+
+    public boolean outboxFull() { return realAccount() && failed.size()>=labnet.client.LocalOutbox.LIMIT; }
 
     public void send(String recipient, String text) {
         if (realAccount()) {
@@ -243,6 +357,7 @@ public final class AccountContext implements ChatService.Listener {
     /** After connecting: the account's settings, who is online and how many stored notifications are unread. */
     private void loadAccountState() {
         if (!realAccount() || service.protocol() != 2) return;
+        refreshOwnPhoto();
         int run = refreshRun;   // refreshRun changes when the connection ends: late replies are dropped
         operation(JsonCodec.object("SETTINGS_GET")).whenComplete((reply, error) -> {
             if (run != refreshRun) return;
@@ -292,6 +407,29 @@ public final class AccountContext implements ChatService.Listener {
             if (!isMuted(key)) badge += entry.getValue();
         }
         if (!visible) unread.set(Math.max(unread.get(), badge));
+    }
+
+    /** Reconcile with durable receipts, including unread messages outside the loaded history window. */
+    private void scheduleUnread() {
+        if (!closed && realAccount() && online() && scopeReady) unreadSync.playFromStart();
+    }
+    private void refreshUnread() {
+        if (closed || !online() || !scopeReady || unreadSyncBusy) return;
+        unreadSyncBusy = true; int run = refreshRun; long version = unreadVersion;
+        operation(JsonCodec.object("CHAT_LIST")).whenComplete((reply, error) -> {
+            if (run != refreshRun) return;
+            unreadSyncBusy = false;
+            if (error != null || !online()) return;
+            if (version != unreadVersion) { scheduleUnread(); return; }
+            var counts = new HashMap<String, Integer>(); long badge = 0;
+            for (var item : reply.path("items")) {
+                String key = "#" + item.path("id").asLong(); int count = item.path("unread").asInt();
+                if (count > 0) { counts.put(key, count); if (!isMuted(key)) badge += count; }
+            }
+            unreadByConversation.keySet().retainAll(counts.keySet());
+            counts.forEach((key, count) -> { if (!Objects.equals(unreadByConversation.get(key), count)) unreadByConversation.put(key, count); });
+            unread.set(visible ? 0 : (int)Math.min(Integer.MAX_VALUE, badge));
+        });
     }
 
     @Override public void presenceChanged(Presence changed) {
@@ -377,21 +515,25 @@ public final class AccountContext implements ChatService.Listener {
     }
 
     /** The newest stored notifications (read or not). */
-    public CompletableFuture<List<Notification>> notifications() {
-        return operation(JsonCodec.object("NOTIFICATIONS").put("limit", 100)).thenApply(reply -> {
+    public record NotificationPage(List<Notification> items, boolean hasMore) {}
+    public CompletableFuture<NotificationPage> notifications(Long before) {
+        var request = JsonCodec.object("NOTIFICATIONS").put("limit", 100);
+        if (before != null) request.put("beforeId", before);
+        return operation(request).thenApply(reply -> {
             notificationsUnread.set(reply.path("unread").asInt());
             var items = new ArrayList<Notification>();
             for (var item : reply.path("items")) {
                 try { items.add(JsonCodec.read(item, Notification.class)); }
                 catch (IOException invalid) { throw new java.io.UncheckedIOException(invalid); }
             }
-            return items;
+            return new NotificationPage(List.copyOf(items), reply.path("hasMore").asBoolean());
         });
     }
 
-    public void markNotificationsRead() {
-        if (!online() || notificationsUnread.get() == 0) return;
-        operation(JsonCodec.object("NOTIFICATIONS_READ")).whenComplete((reply, error) -> {
+    public void markNotificationsRead(List<Long> ids) {
+        if (!online() || ids.isEmpty()) return;
+        var request = JsonCodec.object("NOTIFICATIONS_READ"); request.set("ids", JsonCodec.tree(ids));
+        operation(request).whenComplete((reply, error) -> {
             if (error != null) status.set(UiText.describe(error));
             else notificationsUnread.set(reply.path("unread").asInt());
         });
@@ -429,14 +571,15 @@ public final class AccountContext implements ChatService.Listener {
             if (error != null) { status.set(UiText.describe(error)); return; }
             if (reply.path("mutedUntil").isTextual()) mutedUntil.put(key, reply.path("mutedUntil").asText());
             else mutedUntil.remove(key);
-            status.set(done);
+            unreadVersion++; scheduleUnread(); status.set(done);
         });
     }
 
     // ---------------------------------------------------------------- Step 9: files and voice messages
 
     /** Downloaded voice messages; under .local (ignored by Git), one folder per account. */
-    public Path voiceCache() { return Path.of(".local", "cache", "voice", name).toAbsolutePath(); }
+    private String cacheScope() { return outboxScope == null ? "unverified-" + name : outboxScope.toString(); }
+    public Path voiceCache() { return Path.of(".local", "cache", "voice", cacheScope()).toAbsolutePath(); }
     public static Path recordings() { return Path.of(".local", "cache", "recordings").toAbsolutePath(); }
 
     public boolean filesSupported() { return realAccount() && online() && service.maxFileBytes() > 0; }
@@ -457,10 +600,12 @@ public final class AccountContext implements ChatService.Listener {
             return;
         }
         var transfer = new Transfer(voice ? "Voice message" : file.getFileName().toString(), Transfer.Direction.UPLOAD, 0);
+        UUID uploadScope=outboxScope;
         var handle = FileTransfer.upload(service, file, null, voice, transfer::progress);
         transfer.attach(handle);
         uploads.add(transfer);
         handle.result().whenComplete((uploaded, error) -> {
+            if(closed||!Objects.equals(uploadScope,outboxScope)){uploads.remove(transfer);if(voice)deleteQuietly(file);return;}
             if (error != null) {
                 if (voice) deleteQuietly(file);
                 if (error instanceof CancellationException) { uploads.remove(transfer); status.set("Upload cancelled"); }
@@ -468,12 +613,8 @@ public final class AccountContext implements ChatService.Listener {
                 return;
             }
             uploads.remove(transfer);
-            if (voice) {
-                try {
-                    Files.createDirectories(voiceCache());
-                    Files.move(file, voiceCache().resolve(uploaded.attachmentId() + ".wav"), StandardCopyOption.REPLACE_EXISTING);
-                } catch (IOException failure) { deleteQuietly(file); }
-            } else cacheOwnImage(file, uploaded);
+            // The server already has the verified bytes. Do not copy/move user files on the FX thread.
+            if (voice) CompletableFuture.runAsync(() -> deleteQuietly(file));
             ObjectNode request = JsonCodec.object("MESSAGE_SEND").put("chatId", chatId)
                     .put("clientMessageId", UUID.randomUUID().toString()).put("attachmentId", uploaded.attachmentId());
             attachmentLabels.put(UUID.fromString(request.path("clientMessageId").asText()),
@@ -495,32 +636,48 @@ public final class AccountContext implements ChatService.Listener {
         if (running != null && running.running()) return running;
         var transfer = new Transfer(file.fileName(), Transfer.Direction.DOWNLOAD, file.attachmentId());
         downloads.put(file.attachmentId(), transfer);
-        var handle = FileTransfer.download(service, file.attachmentId(), target, transfer::progress);
+        var handle = FileTransfer.download(service, file.attachmentId(), target, transfer::progress, file.size(), file.sha256());
         transfer.attach(handle);
+        int run = refreshRun;
         handle.result().whenComplete((saved, error) -> {
-            if (error == null) { transfer.done("Saved to " + saved.getFileName()); status.set("Saved " + saved); }
-            else if (error instanceof CancellationException) downloads.remove(file.attachmentId(), transfer);
+            if(run != refreshRun) { transfer.fail("Connection changed"); return; }
+            if (error == null) { transfer.done("Saved to " + saved.getFileName()); status.set("File saved: " + saved.getFileName()); }
+            else if (error instanceof CancellationException) { transfer.fail("Download cancelled"); downloads.remove(file.attachmentId(), transfer); status.set("Download cancelled"); }
             else { transfer.fail(UiText.describe(error)); status.set("Download failed: " + UiText.describe(error)); }
         });
         return transfer;
     }
 
-    /** The local WAV of a voice message: the cached copy when it is complete, otherwise downloaded once. */
+    /** A cache entry is trusted only after checking both size and content, off the FX thread. */
+    private static boolean verified(Path path, ChatMessage.Attachment file) {
+        return labnet.media.VerifiedFile.matches(path, file.size(), file.sha256());
+    }
+    public boolean voiceLoading(long id) {
+        var result = voiceLoads.get(id); return result != null && !result.isDone();
+    }
     public CompletableFuture<Path> voiceFile(ChatLine line) {
-        var voice = line.attachment();
-        Path cached = voiceCache().resolve(voice.attachmentId() + ".wav");
-        try {
-            if (Files.size(cached) == voice.size()) return CompletableFuture.completedFuture(cached);
-        } catch (IOException notCached) { /* download it */ }
-        var loading = voiceLoads.get(voice.attachmentId());
-        if (loading != null && !loading.isDone()) return loading;
-        var transfer = download(line, cached);
-        var result = new CompletableFuture<Path>();
-        voiceLoads.put(voice.attachmentId(), result);
-        transfer.phaseProperty().addListener((observable, before, phase) -> {
-            if (phase == Transfer.Phase.DONE) { downloads.remove(voice.attachmentId(), transfer); result.complete(cached); }
-            else if (phase == Transfer.Phase.FAILED) result.completeExceptionally(new IOException(transfer.detailProperty().get()));
-        });
+        var voice = line.attachment(); long id = voice.attachmentId();
+        var previous = voiceLoads.get(id);
+        if (previous != null && !previous.isDone()) return previous;
+        if (!scopeReady || !filesSupported()) return CompletableFuture.failedFuture(new IOException("Sign in to play the voice message"));
+        if (downloads.containsKey(id) && downloads.get(id).running()) return CompletableFuture.failedFuture(new IOException("Finish the current download first"));
+        Path cached = voiceCache().resolve(id + ".wav");
+        var result = new CompletableFuture<Path>(); voiceLoads.put(id, result);
+        int run = refreshRun;
+        CompletableFuture.supplyAsync(() -> verified(cached, voice)).whenComplete((valid,error) -> javafx.application.Platform.runLater(() -> {
+            if (run != refreshRun || !scopeReady || !online()) { result.completeExceptionally(new IOException("Connection changed")); return; }
+            if (Boolean.TRUE.equals(valid)) { result.complete(cached); return; }
+            var transfer = new Transfer(voice.fileName(), Transfer.Direction.DOWNLOAD, id);
+            downloads.put(id, transfer);
+            var handle = FileTransfer.download(service, id, cached, transfer::progress, voice.size(), voice.sha256());
+            transfer.attach(handle);
+            handle.result().whenComplete((saved,failed)-> {
+                if(run != refreshRun) { transfer.fail("Connection changed"); result.completeExceptionally(new IOException("Connection changed")); return; }
+                if (failed != null) { transfer.fail(UiText.describe(failed)); result.completeExceptionally(failed); }
+                else { transfer.done("Voice ready"); result.complete(saved); }
+                downloads.remove(id, transfer);
+            });
+        }));
         return result;
     }
 
@@ -540,7 +697,7 @@ public final class AccountContext implements ChatService.Listener {
     private static final Set<String> IMAGE_FORMATS = Set.of("png", "jpeg", "bmp");
     private final Map<Long, CompletableFuture<Path>> imageLoads = new HashMap<>();
 
-    public Path imageCache() { return Path.of(".local", "cache", "images", name).toAbsolutePath(); }
+    public Path imageCache() { return Path.of(".local", "cache", "images", cacheScope()).toAbsolutePath(); }
 
     /** True for an attachment the chat shows as a picture (PNG, JPEG, BMP). */
     public static boolean isImage(ChatMessage.Attachment file) {
@@ -553,29 +710,29 @@ public final class AccountContext implements ChatService.Listener {
      * unless {@code retry}, so redrawing the message does not ask the server again and again.
      */
     public CompletableFuture<Path> imageFile(ChatLine line, boolean retry) {
-        var image = line.attachment();
-        long id = image.attachmentId();
-        Path cached = imageCache().resolve(id + ".img");
-        boolean complete;
-        try { complete = Files.size(cached) == image.size(); }
-        catch (IOException notCached) { complete = false; }
-        if (complete) {
-            try { return CompletableFuture.completedFuture(checkedImage(cached)); }
-            catch (IOException refused) { return CompletableFuture.failedFuture(refused); }
-        }
+        var image = line.attachment(); long id = image.attachmentId();
         var loading = imageLoads.get(id);
-        if (loading != null && (!loading.isDone() || (loading.isCompletedExceptionally() && !retry))) return loading;
-        if (!filesSupported()) return CompletableFuture.failedFuture(new ChatService.LocalReject("Not connected to server"));
-        var result = new CompletableFuture<Path>();
-        imageLoads.put(id, result);
+        if (loading != null && (!loading.isDone() || !retry)) return loading;
+        if (!scopeReady || !filesSupported()) return CompletableFuture.failedFuture(new ChatService.LocalReject("Not connected to server"));
+        Path cached = imageCache().resolve(id + ".img");
+        var result = new CompletableFuture<Path>(); imageLoads.put(id, result);
         int run = refreshRun;
-        FileTransfer.download(service, id, cached, (done, total) -> {}).result().whenComplete((saved, error) -> {
-            if (run != refreshRun) imageLoads.remove(id, result);   // the connection ended: try again later
-            if (error != null) { result.completeExceptionally(error); return; }
-            try { result.complete(checkedImage(saved)); }
-            catch (IOException refused) { result.completeExceptionally(refused); }
-        });
+        CompletableFuture.supplyAsync(() -> verified(cached, image)).whenComplete((valid,error) -> javafx.application.Platform.runLater(() -> {
+            if (run != refreshRun || !scopeReady || !online()) { result.completeExceptionally(new IOException("Connection changed")); return; }
+            if (Boolean.TRUE.equals(valid)) { checkedImageAsync(cached, result); return; }
+            FileTransfer.download(service, id, cached, (done,total)->{}, image.size(), image.sha256()).result().whenComplete((saved,failed)-> {
+                if (run != refreshRun) { result.completeExceptionally(new IOException("Connection changed")); return; }
+                if (failed != null) result.completeExceptionally(failed); else checkedImageAsync(saved, result);
+            });
+        }));
         return result;
+    }
+    private static void checkedImageAsync(Path file, CompletableFuture<Path> result) {
+        CompletableFuture.supplyAsync(()-> {
+            try { return checkedImage(file); } catch (IOException error) { throw new java.util.concurrent.CompletionException(error); }
+        }).whenComplete((path,error)->javafx.application.Platform.runLater(()-> {
+            if (error == null) result.complete(path); else result.completeExceptionally(error.getCause() == null ? error : error.getCause());
+        }));
     }
 
     /** The file arrived intact but gets no preview: it is not an image, or it is too big. Trying again cannot help. */
@@ -615,18 +772,6 @@ public final class AccountContext implements ChatService.Listener {
         return file;
     }
 
-    /** An image the user sends is kept as the cached copy of its attachment, so the own message needs no download. */
-    private void cacheOwnImage(Path file, FileTransfer.Uploaded uploaded) {
-        String name = file.getFileName().toString();
-        int dot = name.lastIndexOf('.');
-        if (dot < 0 || !IMAGE_EXTENSIONS.contains(name.substring(dot + 1).toLowerCase(Locale.ROOT))) return;
-        try {
-            if (Files.size(file) != uploaded.size()) return;   // changed while it was uploaded
-            Files.createDirectories(imageCache());
-            Files.copy(file, imageCache().resolve(uploaded.attachmentId() + ".img"), StandardCopyOption.REPLACE_EXISTING);
-        } catch (IOException ignored) { /* the message downloads it instead */ }
-    }
-
     /** What a pending MESSAGE_SEND is about, for the retry list. */
     public String describeRequest(UUID id) {
         var request = failed.get(id);
@@ -646,54 +791,90 @@ public final class AccountContext implements ChatService.Listener {
                 .put("clientMessageId",UUID.randomUUID().toString()).put("forwardId",id));
     }
     public void viewedHistory(ChatMessage message) { if(realAccount() && message.extras()!=null && message.sender()!=null && !name.equals(message.sender())) { receiptEligible.add(message.messageId()); ack(message.messageId(),true); } }
-    public Map<UUID,ObjectNode> failedMessages() { return Map.copyOf(failed); }
-    public void retry(UUID id) { var request=failed.get(id); if(request!=null) submitReliable(request); }
+    public Map<UUID,ObjectNode> failedMessages() {
+        if(!outboxReady)return Map.of();
+        var available=new LinkedHashMap<>(failed);sending.forEach(available::remove);return Map.copyOf(available);
+    }
+    public void retry(UUID id) { var request=failed.get(id); if(request!=null && online()) submitReliable(request); }
+    private void clearRetryNotice(UUID id) {
+        ChatLine old=retryNotices.remove(id);
+        if(old!=null) for(var lines:conversations.values()) lines.removeIf(line -> line==old);
+    }
     private void submitReliable(ObjectNode request) {
+        if(closed||durableOutbox==null||(!outboxReady&&online())){status.set("Sign in and wait for the saved retry queue before sending.");return;}
         UUID id=UUID.fromString(request.path("clientMessageId").asText());
         if (failed.size()>=100 && !failed.containsKey(id)) { status.set("Outbox is full"); return; }
+        if(!sending.add(id)) return;
         failed.put(id,request); pending.set(pending.get()+1);
-        status.set("Queued / sending…");
-        operation(request).whenComplete((result,error) -> {
-            pending.set(Math.max(0,pending.get()-1));
-            if (error!=null) {
-                Throwable cause = error;
-                while (cause instanceof java.util.concurrent.CompletionException && cause.getCause()!=null) cause=cause.getCause();
-                if (cause instanceof ChatService.LocalReject) {
-                    failed.remove(id);
-                } else if (cause instanceof ChatService.ServerError serverError) {
-                    if (!java.util.Set.of("FAILED", "BUSY", "EXPIRED")
-                            .contains(serverError.code())) {
-                        failed.remove(id);
-                    }
-                }
-                status.set(UiText.describe(error));
-                if(cause instanceof ChatService.ServerError) refreshUsers();
-                add("#"+request.path("chatId").asLong(), ChatLine.error(UiText.describe(error)+" — "+preview(attachmentLabels.getOrDefault(id, request.path("content").asText("Message")))));
-                if (!failed.containsKey(id)) attachmentLabels.remove(id);
+        status.set("Saving to outbox…");
+        var disk=durableOutbox; var scope=outboxScope; int run=outboxRun;
+        CompletableFuture.runAsync(()->{
+            try{disk.save(request);}catch(IOException ex){throw new java.util.concurrent.CompletionException(ex);}
+        }).whenComplete((ignored,saveError)->javafx.application.Platform.runLater(()->{
+            if(!scope.equals(outboxScope))return;
+            if(saveError!=null || closed || !online() || run!=outboxRun) {
+                sending.remove(id); pending.set(Math.max(0,pending.get()-1));
+                if(saveError!=null)status.set("Outbox write failed — nothing sent. Retry after checking local storage.");
                 return;
             }
-            try {
-                if (!"MESSAGE_ACCEPTED".equals(result.path("type").asText())) throw new java.io.IOException("Unexpected response");
-                store(JsonCodec.read(result.get("message"),ChatMessage.class),true);
-                failed.remove(id); attachmentLabels.remove(id); status.set("Accepted and stored by the server");
-            } catch(java.io.IOException invalid) { status.set("Invalid acknowledgement — retry with the same ID"); }
-        });
+            clearRetryNotice(id);
+            status.set("Queued / sending…");
+            operation(request).whenComplete((result,error)->{
+                if(!scope.equals(outboxScope))return;
+                Throwable cause=error;
+                while(cause instanceof java.util.concurrent.CompletionException && cause.getCause()!=null)cause=cause.getCause();
+                boolean terminal=cause instanceof ChatService.ServerError se&&!Set.of("FAILED","BUSY","EXPIRED").contains(se.code());
+                boolean accepted=false;
+                if(error==null)try {
+                    if(!"MESSAGE_ACCEPTED".equals(result.path("type").asText()))throw new IOException("Unexpected response");
+                    if(online()&&run==outboxRun)store(JsonCodec.read(result.get("message"),ChatMessage.class),true);
+                    accepted=true;
+                }catch(IOException invalid){status.set("Invalid acknowledgement — retry with the same ID");}
+                if(error!=null){
+                    status.set(UiText.describe(error));if(online()&&cause instanceof ChatService.ServerError)refreshUsers();
+                    ChatLine notice=ChatLine.error(UiText.describe(error)+" — "+preview(attachmentLabels.getOrDefault(id,request.path("content").asText("Message"))));
+                    add("#"+request.path("chatId").asLong(),notice);if(!terminal)retryNotices.put(id,notice);
+                }
+                if(accepted||terminal){
+                    final boolean success=accepted;
+                    CompletableFuture.runAsync(()->{
+                        try{disk.remove(id);}catch(IOException ex){throw new java.util.concurrent.CompletionException(ex);}
+                    }).whenComplete((v,removeError)->javafx.application.Platform.runLater(()->{
+                        if(!scope.equals(outboxScope))return;
+                        sending.remove(id);pending.set(Math.max(0,pending.get()-1));
+                        if(removeError==null){failed.remove(id);attachmentLabels.remove(id);if(success){clearRetryNotice(id);status.set("Accepted and stored by the server");}}
+                        else status.set("Could not remove saved retry; the original ID is preserved.");
+                    }));
+                }else{sending.remove(id);pending.set(Math.max(0,pending.get()-1));}
+            });
+        }));
     }
     private void ack(long id,boolean read) {
-        if (!realAccount() || !receiptEligible.contains(id) || Boolean.TRUE.equals(confirmedAcks.get(id)) || (!read && confirmedAcks.containsKey(id))) return;
+        if (!realAccount() || !scopeReady || !receiptEligible.contains(id) || Boolean.TRUE.equals(confirmedAcks.get(id)) || (!read && confirmedAcks.containsKey(id))) return;
         acks.merge(id,read,(oldValue,newValue)->oldValue||newValue);
         pumpAcks();
     }
     private void pumpAcks() {
-        if (ackRunning || !online() || acks.isEmpty()) return;
+        if (closed || (realAccount() && !scopeReady) || ackRunning || !online() || acks.isEmpty() || ackRetry.getStatus()==javafx.animation.Animation.Status.RUNNING) return;
         var entry=acks.entrySet().iterator().next(); long id=entry.getKey(); boolean read=entry.getValue();
-        acks.remove(id); ackRunning=true;
+        acks.remove(id); ackRunning=true; UUID scope=outboxScope;
         operation(JsonCodec.object("MESSAGE_ACK").put("messageId",id).put("read",read)).whenComplete((v,error)-> {
             ackRunning=false;
-            if (error!=null && !(error instanceof ChatService.ServerError se && se.code().equals("FORBIDDEN"))) {
-                acks.merge(id,read,(a,b)->a||b); return;
+            if(closed) return;
+            if(!Objects.equals(scope,outboxScope)){pumpAcks();return;}
+            Throwable cause=error;
+            while(cause instanceof java.util.concurrent.CompletionException && cause.getCause()!=null) cause=cause.getCause();
+            boolean permanent=cause instanceof ChatService.ServerError se && !Set.of("FAILED","BUSY","EXPIRED").contains(se.code());
+            if(error!=null && !permanent) {
+                acks.merge(id,read,(a,b)->a||b);
+                if(online()) {
+                    long delay=Math.min(8000L,250L << Math.min(ackBackoff++,5));
+                    ackRetry.setDuration(javafx.util.Duration.millis(delay)); ackRetry.playFromStart();
+                }
+                return;
             }
-            if(error==null) confirmedAcks.merge(id,read,(a,b)->a||b);
+            ackBackoff=0;
+            if(error==null) { confirmedAcks.merge(id,read,(a,b)->a||b); if(read){unreadVersion++;scheduleUnread();} }
             pumpAcks();
         });
     }
@@ -717,9 +898,17 @@ public final class AccountContext implements ChatService.Listener {
         deleted.add(id);seen.add(id);receiptEligible.remove(id);acks.remove(id);confirmedAcks.remove(id);
         for(var lines:conversations.values())lines.removeIf(line->line.messageId()==id);
         quoteSelection.replaceAll((key,ids)->ids.stream().filter(i->i!=id).toList());
+        unreadVersion++; scheduleUnread();
         refreshNotificationCount();   // Step 10: a stored mention of the message is gone too
     }
     @Override public void chatChanged() { if(realAccount() && online()) refreshUsers(); }
+    @Override public void groupPhotoChanged(long chatId) {
+        if(closed || !realAccount() || !online()) return;
+        String key="#"+chatId;
+        if(!photoGroups.contains(key)) { refreshUsers(); return; }
+        loadedGroupPhotos.remove(key); queuedGroupPhotos.add(key);
+        pumpGroupPhotos();
+    }
     @Override public void receiptChanged(long id,String state) {
         for(var lines:conversations.values()) for(int i=0;i<lines.size();i++) {
             var line=lines.get(i); if(line.messageId()==id && line.kind()==ChatLine.Kind.OWN) {
@@ -735,19 +924,24 @@ public final class AccountContext implements ChatService.Listener {
         status.set(UiText.state(next, cause));
         // A real account signs in only from the login window, which shows why it failed; a lost connection
         // (and a demo account) still gets the line in the chat.
-        if (next == State.FAILED && !(signingIn && realAccount())) add(current, ChatLine.error(UiText.state(next, cause)));
+        if (next == State.FAILED && !realAccount()) add(current, ChatLine.error(UiText.state(next, cause)));
         if (next == State.ONLINE) {
-            if(realAccount()) { for(var lines:conversations.values())lines.removeIf(ChatLine::stored);seen.clear();deleted.clear();clearedThrough.clear();receiptEligible.clear();acks.clear();confirmedAcks.clear(); }
-            add(current, ChatLine.system("Signed in as " + name)); pumpAcks();
+            if(realAccount()) { for(var lines:conversations.values())lines.removeIf(ChatLine::stored);seen.clear();deleted.clear();clearedThrough.clear();receiptEligible.clear();confirmedAcks.clear(); }
+            if (!realAccount()) add(current, ChatLine.system("Signed in as " + name));
+            pumpAcks();
             firstList = true;
         }
         if (next != State.ONLINE) {
+            outboxReady=false; scopeReady=false; outboxRun++;
+            ackRetry.stop(); ackBackoff=0; unreadSync.stop(); unreadSyncBusy=false; unreadVersion++;
             refreshRun++; refreshing = false; refreshAgain = false; requestedChat = null; sendable.clear();
             historyRun++;
             online.clear();
             presence.clear(); self.set(null); notificationsUnread.set(0); presenceTouched.clear();   // Step 10
             autoAway = false; presenceBusy = false; countBusy = false; firstList = false;
-            imageLoads.clear();   // a preview that failed is tried again after the next sign-in
+            for (var transfer : new ArrayList<>(downloads.values())) transfer.cancel();
+            downloads.clear(); imageLoads.clear(); voiceLoads.clear(); ownPhoto.set(null);   // never reuse a prior session preview
+            clearGroupPhotos();
             if (!realAccount()) rebuildRecipients();
         }
     }
@@ -816,6 +1010,7 @@ public final class AccountContext implements ChatService.Listener {
     }
 
     private void countUnread(String key) {
+        unreadVersion++; scheduleUnread();
         if (!visible && !isMuted(key)) unread.set(unread.get() + 1);   // Step 10: a muted chat does not count on the badge
         if (!visible || !key.equals(current)) unreadByConversation.merge(key, 1, Integer::sum);
     }
@@ -841,7 +1036,7 @@ public final class AccountContext implements ChatService.Listener {
     /** The conversation on screen; its unread counter is cleared. */
     public void select(String key) {
         current = key == null ? EVERYONE : key;
-        if (visible) unreadByConversation.remove(current);
+        if (visible && !realAccount()) unreadByConversation.remove(current);
         readVisible();
     }
 
@@ -849,12 +1044,13 @@ public final class AccountContext implements ChatService.Listener {
         visible = value;
         if (value) {
             unread.set(0);
-            unreadByConversation.remove(current);
-            readVisible();
+            if (!realAccount()) unreadByConversation.remove(current);
+            readVisible(); scheduleUnread();
         }
     }
 
     public void close() {
+        closed=true; ackRetry.stop(); unreadSync.stop(); clearGroupPhotos();
         for (var transfer : uploads) transfer.cancel();
         for (var transfer : downloads.values()) transfer.cancel();
         service.close();

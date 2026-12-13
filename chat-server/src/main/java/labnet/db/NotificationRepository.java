@@ -124,18 +124,21 @@ public final class NotificationRepository {
 
     /** NOTIFICATIONS: the newest stored notifications, read or not, and how many are unread. */
     private ObjectNode list(Connection c, long me, JsonNode n) throws SQLException {
-        fields(n, "limit");
+        fields(n, "limit", "beforeId");
+        long before = n.has("beforeId") ? number(n, "beforeId") : Long.MAX_VALUE;
         int limit = n.has("limit") ? small(n, "limit", 1, MAX_LIST) : LIST_LIMIT;
         var items = new ArrayList<Notification>();
         try (var q = query(c, """
                 SELECT n.id,n.type,n.chat_id,n.message_id,a.username,n.payload->>'text',n.created_at,(n.read_at IS NOT NULL)
-                FROM notifications n LEFT JOIN users a ON a.id=n.actor_id WHERE n.user_id=? ORDER BY n.id DESC LIMIT ?""", me, limit);
+                FROM notifications n LEFT JOIN users a ON a.id=n.actor_id WHERE n.user_id=? AND n.id<? ORDER BY n.id DESC LIMIT ?""", me, before, limit+1);
              var rs = q.executeQuery()) {
             while (rs.next())
                 items.add(new Notification(rs.getLong(1), rs.getString(2), (Long) rs.getObject(3, Long.class), (Long) rs.getObject(4, Long.class),
                         rs.getString(5), rs.getString(6), rs.getObject(7, OffsetDateTime.class).toInstant(), rs.getBoolean(8)));
         }
-        var reply = JsonCodec.object("NOTIFICATIONS").put("unread", unread(c, me));
+        boolean more = items.size() > limit;
+        if (more) items.removeLast();
+        var reply = JsonCodec.object("NOTIFICATIONS").put("unread", unread(c, me)).put("hasMore", more);
         reply.set("items", JsonCodec.tree(items));
         return reply;
     }

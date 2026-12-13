@@ -375,6 +375,8 @@ public final class FileTransferDemo {
             check("READY".equals(status(db, documentId)), "f09 kept while a message uses it");
             bob.op(JsonCodec.object("MESSAGE_DELETE").put("messageId", forwarded.path("messageId").asLong()));
             bob.denied(JsonCodec.object("FILE_DOWNLOAD_OPEN").put("attachmentId", documentId), "FORBIDDEN");
+            Frame revoked = bob.chunk(documentId, 0, 100);
+            check(revoked.type() == ERROR && text(revoked.body()).equals("FORBIDDEN"), "f09 previous grant revoked after last message deletion");
             long bins = count(folder, "*.bin");
             server.files().cleanup().get(5, TimeUnit.SECONDS);
             check("DELETED".equals(status(db, documentId)) && count(folder, "*.bin") == bins - 1, "f09 deleted with its last message");
@@ -410,8 +412,22 @@ public final class FileTransferDemo {
     /** f12 the API of the JavaFX client: progress, window, SHA-256 check, cancel. */
     private static void clientApi(ChatServer server, String a, String b, Path folder) throws Exception {
         var ui = Executors.newSingleThreadExecutor(r -> new Thread(r, "fake-fx"));
+        // Only this test pauses the upload worker after it posts the first partial progress.
+        // Callbacks themselves still run on fake-fx. No production sleeps or timing assumptions.
+        var gateArmed = new java.util.concurrent.atomic.AtomicBoolean();
+        var progressPosts = new java.util.concurrent.atomic.AtomicInteger();
+        var releaseWorker = new CountDownLatch(1);
+        Executor aliceCallbacks = action -> {
+            boolean hold = gateArmed.get() && Thread.currentThread().getName().equals("file-upload-" + a)
+                    && progressPosts.incrementAndGet() == 2;  // initial zero, then first acknowledged part
+            ui.execute(action);
+            if (hold) {
+                try { releaseWorker.await(15, TimeUnit.SECONDS); }
+                catch (InterruptedException cancelled) { Thread.currentThread().interrupt(); }
+            }
+        };
         var tls = new DemoKeys().clientContext(true);
-        ChatService alice = new ChatService("localhost", server.port(), a, () -> tls, () -> { throw new AssertionError(); }, ui, new ChatService.Listener() {}, true);
+        ChatService alice = new ChatService("localhost", server.port(), a, () -> tls, () -> { throw new AssertionError(); }, aliceCallbacks, new ChatService.Listener() {}, true);
         ChatService bob = new ChatService("localhost", server.port(), b, () -> tls, () -> { throw new AssertionError(); }, ui, new ChatService.Listener() {}, true);
         Path work = Files.createTempDirectory("pms-client-");
         try {
@@ -428,6 +444,7 @@ public final class FileTransferDemo {
                     .result().get(30, TimeUnit.SECONDS);
             check(uploaded.size() == data.length && uploaded.fileName().equals("archive.zip"), "f12 upload result");
             check(!updates.isEmpty() && updates.getLast()[0] == data.length && updates.getLast()[1] == data.length, "f12 progress ends at 100%");
+            check(updates.stream().anyMatch(p -> p[0] > 0 && p[0] < p[1]), "f12 first partial progress");
             long message = alice.operation(JsonCodec.object("MESSAGE_SEND").put("chatId", chat).put("clientMessageId", UUID.randomUUID().toString())
                     .put("attachmentId", uploaded.attachmentId())).get(5, TimeUnit.SECONDS).path("message").path("messageId").asLong();
             check(message > 0, "f12 message sent");
@@ -436,15 +453,54 @@ public final class FileTransferDemo {
             Path target = work.resolve("saved.zip");
             check(FileTransfer.download(bob, uploaded.attachmentId(), target, null).result().get(30, TimeUnit.SECONDS).equals(target), "f12 download");
             check(Arrays.equals(Files.readAllBytes(target), data), "f12 same bytes after download");
+            // Corrupt a temporary cached copy without changing its size, then use the same
+            // verified-download API as the JavaFX image/voice recovery path.
+            byte[] damaged=data.clone(); damaged[0]^=1; Files.write(target,damaged);
+            check(!labnet.media.VerifiedFile.matches(target,remote.size(),remote.sha256()),"f12 corrupt cache rejected");
+            FileTransfer.download(bob,uploaded.attachmentId(),target,null,remote.size(),remote.sha256()).result().get(30,TimeUnit.SECONDS);
+            check(labnet.media.VerifiedFile.matches(target,remote.size(),remote.sha256()) && Arrays.equals(Files.readAllBytes(target),data),"f12 corrupt cache replaced by verified download");
             try (Stream<Path> left = Files.list(work)) { check(left.noneMatch(p -> p.getFileName().toString().endsWith(".part")), "f12 no temporary file left"); }
 
-            // cancel: the server cancels the upload too
+            // Verify a full large upload separately: cancellation must not hide transport failures.
             Path big = work.resolve("big.bin");
             Files.write(big, random(20_000_000));
+            var bigUploaded = FileTransfer.upload(alice, big, null, false, null).result().get(30, TimeUnit.SECONDS);
+            check(bigUploaded.size() == Files.size(big) && bigUploaded.sha256().equals(FileTransfer.sha256(big)),
+                    "f12 full 20 MB upload size and SHA-256");
+            System.out.println("PASS f12 full 20 MB upload");
+
+            // Now cancel another upload at a real acknowledged part, before the worker can finish.
             var started = new CountDownLatch(1);
-            var transfer = FileTransfer.upload(alice, big, null, false, (done, total) -> { if (done > 0 && done < total) started.countDown(); });
-            check(started.await(10, TimeUnit.SECONDS), "f12 the big upload started");
-            transfer.cancel();   // in the middle of the parts
+            var lastProgress = new java.util.concurrent.atomic.AtomicLong(-1);
+            long binsBeforeCancel = count(folder, "*.bin");
+            gateArmed.set(true);
+            var transfer = FileTransfer.upload(alice, big, null, false, (done, total) -> {
+                lastProgress.set(done);
+                if (done > 0 && done < total) started.countDown();
+            });
+            try {
+                if (!started.await(10, TimeUnit.SECONDS)) {
+                    System.out.println("DIAG f12 cancel: progress=" + lastProgress.get()
+                            + ", resultDone=" + transfer.result().isDone() + ", clientState=" + alice.state()
+                            + ", activeUploads=" + server.files().activeUploads());
+                    if (transfer.result().isDone()) {
+                        try { transfer.result().get(); }
+                        catch (ExecutionException failed) {
+                            throw new AssertionError("f12 big upload failed before cancellation", failed.getCause());
+                        }
+                    }
+                    throw new AssertionError("f12 the big upload started");
+                }
+                checks++;
+                check(!transfer.result().isDone() && server.files().activeUploads() == 1,
+                        "f12 upload is in progress before cancel");
+                check(lastProgress.get() > 0 && lastProgress.get() < Files.size(big), "f12 intermediate bytes before cancel");
+                transfer.cancel();
+            } finally {
+                if (!transfer.result().isDone() && !transfer.cancelled()) transfer.cancel();
+                gateArmed.set(false);
+                releaseWorker.countDown();
+            }
             try {
                 transfer.result().get(10, TimeUnit.SECONDS);
                 check(false, "f12 cancelled upload must not succeed");
@@ -453,6 +509,9 @@ public final class FileTransferDemo {
             }
             eventually(() -> server.files().activeUploads() == 0, "f12 server cancelled the upload");
             eventually(() -> count(folder, "*.part") == 0, "f12 partial file deleted");
+            check(count(folder, "*.bin") == binsBeforeCancel, "f12 cancelled upload did not create a finished file");
+            check(alice.state() == ChatService.State.ONLINE, "f12 cancel keeps client online");
+            System.out.println("PASS f12 cancel during upload, partial file removed");
 
             // voice through the API
             Path recording = work.resolve("voice.wav");

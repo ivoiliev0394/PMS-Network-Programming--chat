@@ -406,3 +406,10 @@
 .image-viewer { -fx-background-color: #1d2a23; }
 .image-viewer-bar { -fx-background-color: #eef5f0; -fx-border-color: #cfe1d6 transparent transparent transparent; }
 .image-viewer-info { -fx-font-size: 13px; -fx-text-fill: #24453a; }
+
+/* Stabilization: the selected row must remain legible even when the dialog is not focused. */
+.management-dialog .management-list .list-cell:filled:selected, .management-dialog .management-list .list-cell:filled:selected .label { -fx-text-fill: #163d29; }
+.account-list .list-cell { -fx-padding: 10 5; }
+.account-list .list-cell .account-name { -fx-text-overrun: ellipsis; }
+.management-dialog .management-button { -fx-wrap-text: true; -fx-text-alignment: center; }
+.management-dialog .list-cell { -fx-text-overrun: ellipsis; }

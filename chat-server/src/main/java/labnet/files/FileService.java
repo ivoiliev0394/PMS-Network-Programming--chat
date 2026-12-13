@@ -38,8 +38,8 @@ import static labnet.Frame.*;
  *   <li>{@code FILE_UPLOAD_FINISH} (JSON): the server checks the size and the SHA-256 of what it stored and, for a
  *       voice message, reads the WAV header itself. Only then the attachment is READY.</li>
  *   <li>{@code MESSAGE_SEND} with {@code attachmentId} (Step 8's reliable send) creates the message.</li>
- *   <li>Download: {@code FILE_DOWNLOAD_OPEN} checks once that the user sees a message with this file and
- *       grants this connection access; then the client asks for each chunk with {@code FILE_CHUNK}. The client
+ *   <li>Download: {@code FILE_DOWNLOAD_OPEN} checks that the user sees a message with this file and
+ *       grants this connection access; access is rechecked for each chunk; the client asks for each chunk with {@code FILE_CHUNK}. The client
  *       sets the pace, so the server never queues a whole file for a slow receiver.</li>
  * </ol>
  *
@@ -298,7 +298,8 @@ public final class FileService implements AutoCloseable {
         if (offset < 0 || offset >= grant.size() || length < 1 || length > PART_BYTES)
             return answer(peer, id, CompletableFuture.failedFuture(refuse("BAD_PAYLOAD")));
         int count = (int) Math.min(length, grant.size() - offset);
-        return answer(peer, id, onDisk(() -> {
+        String user = peer.name;
+        return answer(peer, id, store.read(s -> db.download(user, attachmentId)).thenCompose(allowed -> onDisk(() -> {
             var bytes = ByteBuffer.allocate(count);
             try (var file = FileChannel.open(finalFile(grant.storage()), StandardOpenOption.READ)) {
                 long position = offset;
@@ -309,7 +310,7 @@ public final class FileService implements AutoCloseable {
                 }
             }
             return new Frame(DATA, id, bytes.array());
-        }));
+        })));
     }
 
     /** The connection closed (Room.leave): its uploads stop and its download grants end. */

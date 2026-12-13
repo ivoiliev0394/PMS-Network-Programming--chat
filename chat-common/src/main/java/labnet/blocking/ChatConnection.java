@@ -7,13 +7,17 @@ import javax.net.ssl.*;
 import java.io.*;
 import java.net.*;
 import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 
 public final class ChatConnection implements AutoCloseable {
     public record Message(String author, String text) {
         public String toString() { return "[" + author + "] " + text; }
     }
+    // Retain the actual TCP transport: SSLSocket.close() can wait for a TLS write lock.
+    private final Socket transport;
     private final Socket socket;
+    private final AtomicBoolean closed = new AtomicBoolean();
     private final DataInputStream input;
     private final OutputStream output;
     private final Consumer<Message> events;
@@ -46,6 +50,7 @@ public final class ChatConnection implements AutoCloseable {
                 secure.startHandshake();
                 secure.setSoTimeout(0);
             }
+            transport = plain;
             socket = connected;
             input = new DataInputStream(new BufferedInputStream(socket.getInputStream()));
             output = socket.getOutputStream();
@@ -73,8 +78,10 @@ public final class ChatConnection implements AutoCloseable {
                 }
             }
         } catch (Exception end) {
+            // Abort TCP first: submit() may hold this monitor while a socket write is blocked.
+            // Waiting for that monitor before closing prevents the receiver from waking the writer.
+            close();
             synchronized (this) {
-                close();
                 pending.values().forEach(future -> future.completeExceptionally(end));
                 pending.clear();
             }
@@ -91,7 +98,7 @@ public final class ChatConnection implements AutoCloseable {
     }
 
     public synchronized CompletableFuture<Frame> submit(int type, byte[] body) throws IOException {
-        if (socket.isClosed()) throw new EOFException("Connection closed");
+        if (closed.get() || transport.isClosed() || socket.isClosed()) throw new EOFException("Connection closed");
         if (pending.size() >= 4) throw new IOException("Four requests already pending");
         long id = ++lastId;
         byte[] bytes = new Frame(type, id, body).encode().array();
@@ -105,7 +112,15 @@ public final class ChatConnection implements AutoCloseable {
         return submit(type, body).get(8, TimeUnit.SECONDS);
     }
     public CompletableFuture<Void> ended() { return ended; }
-    public void close() {
-        try { socket.close(); } catch (IOException ignored) {}
+    /**
+     * Abort the transport without waiting for a TLS close_notify/write lock. For orderly
+     * application logout ChatService.disconnect() sends QUIT and waits for its reply first.
+     * The layered SSLSocket owns no separate TCP descriptor; closing the underlying socket
+     * wakes blocked I/O. receive() then fails pending requests and completes ended().
+     * An abort intentionally does not guarantee delivery of a TLS close_notify alert.
+     */
+    @Override public void close() {
+        if (!closed.compareAndSet(false, true)) return;
+        try { transport.close(); } catch (IOException ignored) {}
     }
 }
