@@ -5,17 +5,16 @@ import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.*;
 import java.util.concurrent.*;
-import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 
 /** Each connection has one writer. Completion means the encrypted record was written to the socket. */
 public abstract class Session extends Room.Peer {
-    public record Write(ByteBuffer bytes, int size, boolean event, CompletableFuture<Boolean> done) {}
+    public record Write(ByteBuffer bytes, int size, boolean event, long requestId, CompletableFuture<Boolean> done) {}
     private final ArrayDeque<Write> queue = new ArrayDeque<>();
     private final Room room;
     private final Consumer<Session> removed;
-    private final AtomicInteger inFlight = new AtomicInteger();
+    private final Set<Long> activeIds = new HashSet<>();
     private final AtomicBoolean handshaking = new AtomicBoolean(true);
     private final Semaphore handshakes;
     private int queuedBytes;
@@ -44,7 +43,7 @@ public abstract class Session extends Room.Peer {
         synchronized (this) {
             if (closed) return CompletableFuture.completedFuture(false);
             if (queuedBytes + encoded.remaining() <= 256 * 1024 && queue.size() < (slow ? 2 : 64)) {
-                var item = new Write(encoded, encoded.remaining(), Frame.isEvent(frame.type()), new CompletableFuture<>());
+                var item = new Write(encoded, encoded.remaining(), Frame.isEvent(frame.type()), frame.id(), new CompletableFuture<>());
                 queue.addLast(item);
                 queuedBytes += item.size;
                 notifyAll();
@@ -56,11 +55,18 @@ public abstract class Session extends Room.Peer {
         close();
         return CompletableFuture.completedFuture(false);
     }
+    private synchronized void releaseRequest(long id) {
+        activeIds.remove(id);
+    }
+
     protected void written(Write item) {
         synchronized (this) {
             if (closed || queue.peek() != item) return;
             queue.removeFirst();
             queuedBytes -= item.size;
+            if (this instanceof SelectorSession && !item.event()) {
+                releaseRequest(item.requestId());
+            }
         }
         item.done.complete(true);
     }
@@ -68,16 +74,21 @@ public abstract class Session extends Room.Peer {
         heard();   // Step 10: every frame is a sign of life for the heartbeat check
         if (frame.id() <= lastId || Frame.isEvent(frame.type())) { close(); return; }
         lastId = frame.id();
-        int outstanding = inFlight.incrementAndGet();
+        int outstanding;
+        synchronized (this) {
+            if (closed) return;
+            activeIds.add(frame.id());
+            outstanding = activeIds.size();
+        }
         if (outstanding > 4) { close(); return; }
         if (frame.type() == Frame.QUIT && frame.body().length == 0) {
             if (outstanding > 1) {
-                send(new Frame(Frame.ERROR, frame.id(), Frame.bytes("IN_FLIGHT"))).thenRun(inFlight::decrementAndGet);
+                send(new Frame(Frame.ERROR, frame.id(), Frame.bytes("IN_FLIGHT"))).thenRun(() -> releaseRequest(frame.id()));
                 return;
             }
             quitting = true;
         }
-        room.handle(this, frame).whenComplete((ok, ex) -> inFlight.decrementAndGet());
+        room.handle(this, frame).whenComplete((ok, ex) -> releaseRequest(frame.id()));
     }
     public void close() {
         List<Write> abandoned;
@@ -86,6 +97,7 @@ public abstract class Session extends Room.Peer {
             closed = true;
             abandoned = List.copyOf(queue);
             queue.clear();
+            activeIds.clear();
             queuedBytes = 0;
             notifyAll();
         }

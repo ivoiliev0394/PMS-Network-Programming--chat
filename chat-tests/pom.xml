@@ -113,6 +113,14 @@
             <id>step11-acceptance-checks</id><phase>test</phase><goals><goal>java</goal></goals>
             <configuration><mainClass>labnet.demo.Step11AcceptanceDemo</mainClass></configuration>
           </execution>
+          <execution>
+            <id>nio-request-lifecycle-checks</id>
+            <phase>test</phase>
+            <goals><goal>java</goal></goals>
+            <configuration>
+              <mainClass>labnet.demo.NioRequestLimitDemo</mainClass>
+            </configuration>
+          </execution>
         </executions>
       </plugin>
     </plugins>
