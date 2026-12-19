@@ -32,7 +32,7 @@ import java.util.function.Consumer;
  */
 final class AccountDialogs {
     /** Calls are Step 11: their setting is kept and saved unchanged, but not shown yet. */
-    private static final List<String> SHOWN_TYPES = Notification.TYPES.stream().filter(t -> !t.equals(Notification.CALL_INVITE)).toList();
+    private static final List<String> SHOWN_TYPES = Notification.TYPES;
     private static final DateTimeFormatter CLOCK = DateTimeFormatter.ofPattern("HH:mm");
 
     private AccountDialogs() {}
@@ -345,7 +345,7 @@ final class AccountDialogs {
 
     private static DialogPane pane(Dialog<?> dialog, Window owner, String title, double width) {
         if (owner != null) dialog.initOwner(owner);
-        dialog.setTitle(title + " | PMS Chat");
+        dialog.setTitle(title + " | Leafgram");
         dialog.setResizable(true);
         var pane = dialog.getDialogPane();
         pane.getStyleClass().addAll("auth-dialog", "management-dialog", "messaging-dialog");

@@ -14,6 +14,8 @@ import java.nio.file.*;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.ArrayDeque;
+import java.util.BitSet;
+import java.util.Set;
 import java.util.HexFormat;
 import java.util.Locale;
 import java.util.Objects;
@@ -84,11 +86,15 @@ public final class FileTransfer<T> {
     public static FileTransfer<Uploaded> upload(ChatService service, Path file, String contentType, boolean voice,
                                                 Progress progress) {
         return new FileTransfer<>(service, "file-upload-" + service.name(),
-                transfer -> transfer.sendFile(service, file, contentType, voice, progress));
+                transfer -> transfer.sendFile(service, file, contentType, voice, progress,false));
     }
 
-    private Uploaded sendFile(ChatService service, Path file, String requestedType, boolean voice, Progress progress)
+    public static FileTransfer<Uploaded> uploadResumable(ChatService service,Path file,String contentType,boolean voice,Progress progress){
+        return new FileTransfer<>(service,"file-resume-"+service.name(),t->t.sendFile(service,file,contentType,voice,progress,true));
+    }
+    private Uploaded sendFile(ChatService service, Path file, String requestedType, boolean voice, Progress progress,boolean resumable)
             throws Exception {
+        final long login = service.loginGeneration();
         long limit = service.maxFileBytes();
         int partBytes = service.filePartBytes();
         if (limit <= 0 || partBytes <= 0) throw new ChatService.LocalReject("The server does not accept files");
@@ -100,35 +106,65 @@ public final class FileTransfer<T> {
         String sha256 = sha256(file);
         ObjectNode start = JsonCodec.object("FILE_UPLOAD_START").put("fileName", file.getFileName().toString())
                 .put("contentType", type).put("size", size).put("sha256", sha256);
-        if (voice) start.put("voice", true);
-        // START is not repeated after an unknown outcome: it would open a second upload. BUSY means it did not run.
-        JsonNode ready = retry(service, () -> json(service, start, "FILE_UPLOAD_READY"), false);
+        if(voice)start.put("voice",true);if(resumable)start.put("resumable",true);start.put("operationId",java.util.UUID.randomUUID().toString());
+        long firstLink=service.transportGeneration();JsonNode ready;
+        try{ready=retry(service,()->startReply(service,start),true);}catch(Exception failure){
+            if(!resumable||!awaitReconnect(service,login,firstLink))throw failure;ready=retry(service,()->startReply(service,start),true);
+        }
+        if("FILE_UPLOAD_DONE".equals(ready.path("type").asText()))return completedUpload(ready,new Meter(service,progress,size));
         long uploadId = ready.path("uploadId").asLong();
         int serverPart = ready.path("partBytes").asInt(), parts = ready.path("parts").asInt();
         if (serverPart <= 0 || parts != (int) ((size + serverPart - 1) / serverPart))
             throw new IOException("Unexpected FILE_UPLOAD_READY");
+        String resumeKey=ready.path("resumeKey").asText("");
+        var meter=new Meter(service,progress,size);int reconnects=0;long link=service.transportGeneration();
         try {
-            var meter = new Meter(service, progress, size);
-            try (var channel = FileChannel.open(file, StandardOpenOption.READ)) {
-                var window = new ArrayDeque<Pending>();
-                for (int part = 0; part < parts; part++) {
-                    if (window.size() == WINDOW) settle(service, window.poll(), meter);
-                    window.add(sendPart(service, channel, uploadId, part, serverPart, size));
+            for(;;){
+                if(service.loginGeneration()!=login)throw new InterruptedException("Login changed");
+                try{
+                    BitSet received=new BitSet(parts);
+                    if(ready.has("received"))for(var v:ready.path("received")){int part=v.asInt(-1);if(part<0||part>=parts)throw new IOException("Invalid received part");received.set(part);}
+                    long acknowledged=0;
+                    for(int part=received.nextSetBit(0);part>=0;part=received.nextSetBit(part+1))
+                        acknowledged+=Math.min(serverPart,size-(long)part*serverPart);
+                    if(meter.done!=acknowledged){meter.done=acknowledged;meter.report();}
+                    try(var channel=FileChannel.open(file,StandardOpenOption.READ)){
+                        var window=new ArrayDeque<Pending>();
+                        for(int part=0;part<parts;part++)if(!received.get(part)){
+                            if(window.size()==WINDOW)settle(service,window.poll(),meter);
+                            window.add(sendPart(service,channel,uploadId,part,serverPart,size));
+                        }
+                        while(!window.isEmpty())settle(service,window.poll(),meter);
+                    }
+                    JsonNode done=retry(service,()->json(service,JsonCodec.object("FILE_UPLOAD_FINISH").put("uploadId",uploadId),"FILE_UPLOAD_DONE"),true);
+                    return completedUpload(done,meter);
+                }catch(Exception failure){
+                    if(resumeKey.isBlank()||cancelled||reconnects++>=3||!awaitReconnect(service,login,link))throw failure;
+                    link=service.transportGeneration();
+                    if(Files.size(file)!=size||!sha256(file).equals(sha256))throw new IOException("Local file changed; cannot resume");
+                    // FINISH might have committed just before losing its reply. The existing owner-checked FINISH
+                    // lookup returns a READY object, or FILE_INCOMPLETE / UPLOAD_NOT_FOUND for a partial upload.
+                    try{return completedUpload(retry(service,()->json(service,JsonCodec.object("FILE_UPLOAD_FINISH").put("uploadId",uploadId),"FILE_UPLOAD_DONE"),true),meter);}
+                    catch(ChatService.ServerError notReady){if(!Set.of("UPLOAD_NOT_FOUND","FILE_INCOMPLETE").contains(notReady.code()))throw notReady;}
+                    ready=retry(service,()->json(service,JsonCodec.object("FILE_UPLOAD_RESUME").put("uploadId",uploadId).put("resumeKey",resumeKey).put("sha256",sha256),"FILE_UPLOAD_READY"),true);
+                    if(ready.path("uploadId").asLong()!=uploadId||ready.path("parts").asInt()!=parts||ready.path("partBytes").asInt()!=serverPart)throw new IOException("Resume metadata changed");
                 }
-                while (!window.isEmpty()) settle(service, window.poll(), meter);
             }
-            ObjectNode finish = JsonCodec.object("FILE_UPLOAD_FINISH").put("uploadId", uploadId);
-            JsonNode done = retry(service, () -> json(service, finish, "FILE_UPLOAD_DONE"), true);
-            meter.finish();
-            JsonNode duration = done.get("durationMs");
-            return new Uploaded(done.path("attachmentId").asLong(), done.path("fileName").asText(), done.path("size").asLong(),
-                    done.path("sha256").asText(), duration == null || duration.isNull() ? null : duration.asInt());
-        } catch (Exception failure) {
-            // Best effort; the server also cancels it when the connection closes or stays idle.
-            if (service.state() == ChatService.State.ONLINE)
-                service.requestJson(JsonCodec.object("FILE_UPLOAD_CANCEL").put("uploadId", uploadId));
+        }catch(Exception failure){
+            if(service.state()==ChatService.State.ONLINE)service.requestJson(JsonCodec.object("FILE_UPLOAD_CANCEL").put("uploadId",uploadId));
             throw failure;
         }
+    }
+    private Uploaded completedUpload(JsonNode done,Meter meter){meter.finish();var duration=done.get("durationMs");return new Uploaded(done.path("attachmentId").asLong(),done.path("fileName").asText(),done.path("size").asLong(),done.path("sha256").asText(),duration==null||duration.isNull()?null:duration.asInt());}
+    /** Only an automatic reconnection of the same ChatService can resume. Explicit logout/cancel stops it. */
+    private boolean awaitReconnect(ChatService service,long login,long previousLink)throws InterruptedException{
+        long until=System.nanoTime()+TimeUnit.SECONDS.toNanos(100);
+        while(!cancelled&&System.nanoTime()<until){
+            if(service.loginGeneration()!=login)return false; // explicit logout/password login is not resume
+            if(service.state()==ChatService.State.ONLINE&&service.transportGeneration()!=previousLink)return true;
+            if(!service.reconnectPending())return false;
+            Thread.sleep(150);
+        }return false;
     }
 
     /** One part on the way; resent with the same index if its outcome is unknown. */
@@ -204,6 +240,7 @@ public final class FileTransfer<T> {
     }
 
     private Path fetch(ChatService service, long attachmentId, Path target, Progress progress, Long expectedSize, String expectedSha256) throws Exception {
+        final long login=service.loginGeneration();
         if (service.maxFileBytes() <= 0) throw new ChatService.LocalReject("The server does not send files");
         JsonNode ready = retry(service, () -> json(service, open(attachmentId), "FILE_DOWNLOAD_READY"), true);
         Remote file = remote(ready);
@@ -213,35 +250,49 @@ public final class FileTransfer<T> {
         if (file.attachmentId() != attachmentId || (expectedSize != null && (file.size() != expectedSize || !file.sha256().equals(expectedSha256))))
             throw new ChatService.ServerError("FILE_INTEGRITY");
         Path folder = target.toAbsolutePath().getParent();
-        Files.createDirectories(folder);
+        Path cacheRoot = Path.of(".local", "cache").toAbsolutePath().normalize();
+        boolean privateCache = folder.normalize().startsWith(cacheRoot);
+        if (privateCache) labnet.media.PrivateFiles.directory(folder);
+        else Files.createDirectories(folder);
         Path temporary = Files.createTempFile(folder, ".pms-", ".part");
         boolean moved = false;
         try {
+            if(privateCache)labnet.media.PrivateFiles.file(temporary);
             var digest = MessageDigest.getInstance("SHA-256");
             var meter = new Meter(service, progress, file.size());
             try (var channel = FileChannel.open(temporary, StandardOpenOption.WRITE)) {
-                var window = new ArrayDeque<Pending>();
-                long next = 0, written = 0;
-                while (next < file.size() || !window.isEmpty()) {
-                    while (next < file.size() && window.size() < WINDOW) {
-                        int length = (int) Math.min(partBytes, file.size() - next);
-                        byte[] request = ByteBuffer.allocate(2 * Long.BYTES + Integer.BYTES)
-                                .putLong(attachmentId).putLong(next).putInt(length).array();
-                        window.add(new Pending(() -> slotted(service, Frame.FILE_CHUNK, request, Frame.DATA), length));
-                        next += length;
+                long written=0,link=service.transportGeneration();int reconnects=0;
+                while(written<file.size()) {
+                    if(service.loginGeneration()!=login)throw new InterruptedException("Login changed");
+                    var window=new ArrayDeque<Pending>();long next=written;
+                    try {
+                        while(next<file.size()||!window.isEmpty()) {
+                            while(next<file.size()&&window.size()<WINDOW){
+                                int length=(int)Math.min(partBytes,file.size()-next);
+                                byte[] request=ByteBuffer.allocate(2*Long.BYTES+Integer.BYTES).putLong(attachmentId).putLong(next).putInt(length).array();
+                                window.add(new Pending(()->slotted(service,Frame.FILE_CHUNK,request,Frame.DATA),length));next+=length;
+                            }
+                            Pending oldest=window.poll();byte[] bytes=chunk(service,oldest);
+                            if(bytes.length!=oldest.bytes)throw new IOException("Unexpected chunk length");
+                            var buffer=ByteBuffer.wrap(bytes);long offset=written;
+                            while(buffer.hasRemaining())offset+=channel.write(buffer,offset);
+                            digest.update(bytes);written=offset;meter.add(bytes.length);
+                        }
+                    }catch(Exception failure){
+                        if(failure instanceof InterruptedException||cancelled||reconnects++>=3||!awaitReconnect(service,login,link))throw failure;
+                        link=service.transportGeneration();
+                        JsonNode reopened=retry(service,()->json(service,open(attachmentId),"FILE_DOWNLOAD_READY"),true);
+                        if(!remote(reopened).equals(file)||reopened.path("partBytes").asInt()!=partBytes)
+                            throw new ChatService.ServerError("FILE_INTEGRITY");
+                        // Any replies from the old link are ignored. Preserve only fully written bytes.
+                        channel.truncate(written);
                     }
-                    Pending oldest = window.poll();
-                    byte[] bytes = chunk(service, oldest);
-                    if (bytes.length != oldest.bytes) throw new IOException("Unexpected chunk length");
-                    digest.update(bytes);   // the chunks are taken in order, so the hash is too
-                    var buffer = ByteBuffer.wrap(bytes);
-                    while (buffer.hasRemaining()) written += channel.write(buffer, written);
-                    meter.add(bytes.length);
                 }
             }
             if (!HexFormat.of().formatHex(digest.digest()).equals(file.sha256()))
                 throw new ChatService.ServerError("FILE_INTEGRITY");
             if (cancelled) throw new InterruptedException("cancelled");
+            if (privateCache) labnet.media.PrivateFiles.file(temporary);
             move(temporary, target);
             moved = true;
             meter.finish();
@@ -281,6 +332,11 @@ public final class FileTransfer<T> {
         return reply.whenComplete((frame, failure) -> service.fileSlots.release());
     }
 
+    private JsonNode startReply(ChatService service,ObjectNode request)throws Exception{
+        if(cancelled)throw new InterruptedException("cancelled");JsonNode response;
+        try{response=service.requestJson(request).get();}catch(ExecutionException failed){throw asException(unwrap(failed));}
+        if(!Set.of("FILE_UPLOAD_READY","FILE_UPLOAD_DONE").contains(response.path("type").asText()))throw new IOException("Unexpected upload start reply");return response;
+    }
     private JsonNode json(ChatService service, ObjectNode request, String expected) throws Exception {
         if (cancelled) throw new InterruptedException("cancelled");
         JsonNode reply;

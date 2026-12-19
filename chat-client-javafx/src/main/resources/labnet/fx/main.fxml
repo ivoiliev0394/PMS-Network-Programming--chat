@@ -5,7 +5,7 @@
 <BorderPane>
     <left>
         <VBox spacing="12" prefWidth="222" minWidth="205" styleClass="sidebar">
-            <Label text="PMS CHAT" styleClass="brand-title"/>
+            <Label fx:id="brand" text="Leafgram" graphicTextGap="10" styleClass="brand-title"/>
             <Label text="Accounts" styleClass="sidebar-heading"/>
             <Button text="Login" onAction="#addAccount" maxWidth="Infinity" styleClass="primary-button"/>
             <Button text="Register" onAction="#registerAccount" maxWidth="Infinity" styleClass="secondary-button"/>
@@ -17,7 +17,7 @@
     <center>
         <BorderPane styleClass="conversation-panel">
             <top>
-                <VBox spacing="10" styleClass="conversation-header">
+                <VBox spacing="10" minHeight="-Infinity" styleClass="conversation-header">
                     <FlowPane hgap="10" vgap="6" alignment="CENTER_LEFT">
                         <Label fx:id="activeAccountLabel" text="Welcome" styleClass="chat-title"/>
                         <Label fx:id="connectionStateLabel" text="Disconnected" styleClass="state-badge"/>
@@ -34,7 +34,11 @@
                         <Button fx:id="notificationsButton" text="Notifications" onAction="#notifications" styleClass="secondary-button"/>
                         <Button fx:id="refreshButton" text="Refresh" onAction="#refreshUsers" styleClass="secondary-button"/>
                     </FlowPane>
-                    <Label fx:id="statusLabel" styleClass="muted-label" wrapText="true"/>
+                    <HBox alignment="CENTER_LEFT" spacing="10">
+                        <Label fx:id="statusLabel" styleClass="muted-label" wrapText="true" minWidth="0" maxWidth="Infinity" HBox.hgrow="ALWAYS"/>
+                        <Button fx:id="retryButton" visible="false" text="Retry sending" onAction="#retrySending" styleClass="leaf-link"/>
+                        <Button text="Message states" onAction="#messageStates" styleClass="leaf-link"/>
+                    </HBox>
                 </VBox>
             </top>
             <left>
@@ -45,16 +49,22 @@
             </left>
             <center>
                 <VBox spacing="0">
-                    <VBox styleClass="conversation-heading">
+                    <VBox minHeight="-Infinity" styleClass="conversation-heading">
                         <Label fx:id="conversationTitle" text="Select a conversation" maxWidth="Infinity" styleClass="conversation-name"/>
                         <Label fx:id="conversationPresence" maxWidth="Infinity" styleClass="conversation-presence"/>
+                        <FlowPane hgap="8" vgap="6"><Button fx:id="audioCallButton" text="Audio call" onAction="#audioCall" styleClass="secondary-button"/><Button fx:id="videoCallButton" text="Video call" onAction="#videoCall" styleClass="secondary-button"/></FlowPane>
+                        <HBox fx:id="pinBar" visible="false" alignment="CENTER_LEFT" spacing="5" styleClass="pin-bar">
+                            <Button fx:id="pinJump" mnemonicParsing="false" text="Pinned message" onAction="#jumpToPin" alignment="CENTER_LEFT" HBox.hgrow="ALWAYS" minWidth="0" maxWidth="Infinity" styleClass="pin-link"/>
+                            <Button fx:id="pinClose" text="×" onAction="#removePin" accessibleText="Unpin message" styleClass="pin-close"/>
+                        </HBox>
+                        <Label fx:id="activityLabel" styleClass="chat-activity" wrapText="true"/>
                     </VBox>
-                    <ListView fx:id="messagesList" VBox.vgrow="ALWAYS" styleClass="messages-list"/>
-                    <VBox spacing="7" styleClass="composer">
+                    <ListView fx:id="messagesList" minHeight="72" VBox.vgrow="ALWAYS" styleClass="messages-list"/>
+                    <VBox spacing="7" minHeight="-Infinity" styleClass="composer">
                         <Label fx:id="unreadLabel" styleClass="warning-label" wrapText="true"/>
                         <Label fx:id="pendingLabel" styleClass="warning-label"/>
                         <VBox fx:id="transfersBox" spacing="6" styleClass="transfers-box" visible="false"/>
-                        <FlowPane hgap="8" vgap="6" styleClass="composer-tools">
+                        <FlowPane hgap="8" vgap="6" minHeight="-Infinity" styleClass="composer-tools">
                             <Button fx:id="historyButton" text="History" onAction="#history" minWidth="100" styleClass="composer-tool"/>
                             <Button fx:id="mentionButton" text="Mention" onAction="#mention" minWidth="110" styleClass="composer-tool"/>
                             <Button fx:id="attachButton" text="Attach file" onAction="#attachFile" minWidth="110" styleClass="composer-tool"/>
@@ -62,6 +72,7 @@
                             <Button fx:id="discardButton" text="Discard" onAction="#discardVoice" styleClass="composer-tool,composer-danger"/>
                         </FlowPane>
                         <HBox spacing="8" alignment="CENTER_LEFT">
+                            <Button fx:id="emojiButton" styleClass="emoji-trigger"/>
                             <TextField fx:id="messageInput" HBox.hgrow="ALWAYS" promptText="Type a message…" onAction="#send"/>
                             <Button fx:id="sendButton" text="Send" onAction="#send" styleClass="primary-button"/>
                         </HBox>

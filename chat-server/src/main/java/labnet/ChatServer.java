@@ -21,7 +21,10 @@ public final class ChatServer implements AutoCloseable {
     public enum Model { NIO, THREAD, POOL }
 
     private final DemoKeys keys = new DemoKeys();
+    private final boolean deployment;
+    private final java.util.concurrent.atomic.AtomicBoolean closed = new java.util.concurrent.atomic.AtomicBoolean();
     private final Room room;
+    private final AdminPanel adminPanel=new AdminPanel();
     private final SSLContext tls;
     private final Selector selector;
     private final ServerSocketChannel listener;
@@ -53,40 +56,53 @@ public final class ChatServer implements AutoCloseable {
 
     /** {@code filesDir}: uploaded files (Step 9), used only with real accounts; the checks pass a temporary one. */
     public ChatServer(int port, int udpPort, ChatStore store, boolean realAccounts, Path filesDir) throws Exception {
-        if (realAccounts && !(store instanceof PostgresChatStore)) {
+        this(port, udpPort, store, realAccounts, filesDir, null, null);
+    }
+
+    /** Public mode requires an externally supplied identity and a real database. */
+    public ChatServer(int port, int udpPort, ChatStore store, boolean realAccounts, Path filesDir,
+                      InetAddress bind, SSLContext deploymentTls) throws Exception {
+        this.deployment = deploymentTls != null;
+        if ((deployment || realAccounts) && !(store instanceof PostgresChatStore)) {
             store.close(); throw new IllegalArgumentException("Real accounts require PostgreSQL");
         }
         try {
-            keys.prepare();
-            for (int n = 1; n <= DemoKeys.BENCH_CLIENTS; n++) keys.provision("bench" + n);
-            tls = keys.serverContext();
+            if (deployment) tls = deploymentTls;
+            else {
+                keys.prepare();
+                for (int n = 1; n <= DemoKeys.BENCH_CLIENTS; n++) keys.provision("bench" + n);
+                tls = keys.serverContext();
+            }
         } catch (Exception failure) {
             store.close();
             throw failure;
         }
-        room = new Room(keys.tokens(), new StoreGateway(store), realAccounts ? (PostgresChatStore) store : null,
+        room = new Room(deployment ? Map.of() : keys.tokens(), new StoreGateway(store), realAccounts ? (PostgresChatStore) store : null,
                 realAccounts ? filesDir : null);
+        if(deployment)room.publicMode();
+        if(realAccounts&&Boolean.parseBoolean(System.getenv("PMS_MULTI_DEVICE")))room.enableMultipleDevices();
         selector = Selector.open();
         listener = ServerSocketChannel.open();
         try {
-            counter = new Counter.Receiver(udpPort, 0);
+            counter = deployment ? null : new Counter.Receiver(udpPort, 0);
         } catch (IOException failure) {
             listener.close(); selector.close(); room.close();
             throw failure;
         }
         try {
-            listener.bind(new InetSocketAddress(InetAddress.getLoopbackAddress(), port));
+            listener.bind(new InetSocketAddress(deployment ? Objects.requireNonNull(bind) : InetAddress.getLoopbackAddress(), port));
             listener.configureBlocking(false);
             listener.register(selector, SelectionKey.OP_ACCEPT);
         } catch (Exception failure) {
-            counter.close(); listener.close(); selector.close(); room.close();
+            if (counter != null) counter.close(); listener.close(); selector.close(); room.close();
             throw failure;
         }
         timers.setRemoveOnCancelPolicy(true);
         loop = Thread.ofPlatform().name("chat-selector").start(this::run);
     }
+    public void enableMultipleDevices(){room.enableMultipleDevices();}
     public int port() throws IOException { return ((InetSocketAddress) listener.getLocalAddress()).getPort(); }
-    public int udpPort() { return counter.port(); }
+    public int udpPort() { return counter == null ? -1 : counter.port(); }
 
     private void accept() throws IOException {
         SocketChannel channel = listener.accept();
@@ -151,9 +167,12 @@ public final class ChatServer implements AutoCloseable {
     public String console(String line) throws Exception {
         String[] words = line.split(" ", 2);
         if (line.equals("/stats")) return room.stats() + ";newConnections=" + model;
-        if (line.equals("/help")) return "/stats, /user name, /io nio|thread|pool, /chunk 1..65536, /slow name|off, /drop-ack seq, /db-delay ms, /quit";
+        if(line.equals("/admin")&&!deployment){if(java.awt.GraphicsEnvironment.isHeadless())return "Headless mode: use /stats";adminPanel.show(room::stats,room::deviceSummary,room::disconnectAccount);return "Local admin dashboard opened";}
+        if (deployment) return "Deployment mode: only /stats and /quit are supported";
+        if (line.equals("/help")) return "/stats, /admin, /disconnect name, /user name, /io nio|thread|pool, /chunk 1..65536, /slow name|off, /drop-ack seq, /db-delay ms, /quit";
         if (words.length == 2) {
             switch (words[0]) {
+                case "/disconnect" -> {return room.disconnectAccount(words[1]).get(10,TimeUnit.SECONDS);}
                 case "/user" -> { room.provision(words[1], keys.provision(words[1])); return "User ready: " + words[1]; }
                 case "/io" -> { model = Model.valueOf(words[1].toUpperCase(Locale.ROOT)); return "New connections: " + model; }
                 case "/chunk" -> {
@@ -185,9 +204,11 @@ public final class ChatServer implements AutoCloseable {
         return room.publish("server", Frame.bytes(line)).get(8, TimeUnit.SECONDS);
     }
     public void close() throws Exception {
+        if (!closed.compareAndSet(false,true)) return;
+        adminPanel.close();
         room.stopping();
         running = false; selector.wakeup(); loop.join();
-        listener.close(); selector.close(); counter.close();
+        listener.close(); selector.close(); if (counter != null) counter.close();
         threads.close(); pool.close(); handshakeTasks.close(); timers.shutdownNow(); room.close();
     }
     /** PostgreSQL when PMS_DB_URL is set (schema migrated at start), otherwise memory. */
@@ -196,6 +217,7 @@ public final class ChatServer implements AutoCloseable {
         return config.isPresent() ? PostgresChatStore.open(config.get()) : new MemoryChatStore();
     }
 
+    public void enableCalls(int port)throws IOException {room.enableCalls(InetAddress.getLoopbackAddress(),port);}
     public String storage() { return room.store().describe(); }
     /** Step 9 file service, or null without real accounts. */
     public FileService files() { return room.files(); }
@@ -206,6 +228,18 @@ public final class ChatServer implements AutoCloseable {
 
     public static void main(String[] args) throws Exception {
         var opts = new Options(args);
+        boolean deploy = "true".equals(opts.get("public", "false"));
+        SSLContext deploymentTls = null;
+        InetAddress bind = null;
+        if (deploy) {
+            if (DbConfig.fromEnvironment(DbConfig.SERVER).isEmpty()) throw new IllegalStateException("Public mode requires PMS_DB_URL");
+            String key = System.getenv("PMS_TLS_KEYSTORE"), secret = System.getenv("PMS_TLS_PASSWORD");
+            if (key == null || secret == null || secret.isBlank()) throw new IllegalStateException("Set PMS_TLS_KEYSTORE and PMS_TLS_PASSWORD");
+            if (Path.of(key).toAbsolutePath().normalize().startsWith(Path.of(".local","tls").toAbsolutePath().normalize()))
+                throw new IllegalArgumentException("Do not use the classroom TLS store in public mode");
+            deploymentTls = labnet.tls.DeploymentTls.server(Path.of(key),secret.toCharArray());
+            bind = InetAddress.getByName(opts.get("bind", "127.0.0.1"));
+        }
         ChatStore store;
         try {
             store = openStore();
@@ -217,9 +251,20 @@ public final class ChatServer implements AutoCloseable {
             System.exit(1);
             return;
         }
-        try (var server = new ChatServer(opts.number("port", 9000, 0, 65535), opts.number("udp-port", 9001, 0, 65535), store, store instanceof PostgresChatStore)) {
-            ConsoleIO.line("ChatServer ready | TLS localhost:" + server.port() + " | UDP " + server.udpPort() + " | /help");
+        try (var server = new ChatServer(opts.number("port", 9000, 0, 65535), opts.number("udp-port", 9001, 0, 65535), store, store instanceof PostgresChatStore, FileService.defaultDirectory(), bind, deploymentTls)) {
+            ConsoleIO.line("ChatServer ready | TLS " + (deploy ? bind.getHostAddress() : "localhost") + ":" + server.port() + " | UDP demo " + server.udpPort());
             ConsoleIO.line("Storage: " + server.storage());
+            if(store instanceof PostgresChatStore && "true".equals(opts.get("calls","true"))) {
+                server.room.enableCalls(deploy?bind:InetAddress.getLoopbackAddress(),opts.number("media-port",9002,0,65535));
+                ConsoleIO.line("Secure media relay: UDP "+server.room.mediaPort());
+            }
+            if (deploy) {
+                // No stdin dependency: service managers may close stdin. Shutdown hook closes resources.
+                Thread shutdown = new Thread(() -> { try { server.close(); } catch (Exception ex) { System.err.println("Shutdown failed: " + ex.getClass().getSimpleName()); } });
+                Runtime.getRuntime().addShutdownHook(shutdown);
+                try { server.loop.join(); } finally { try { Runtime.getRuntime().removeShutdownHook(shutdown); } catch (IllegalStateException ignored) {} }
+                return;
+            }
             var in = ConsoleIO.input();
             for (String line; (line = in.readLine()) != null && !line.equals("/quit");) {
                 try { ConsoleIO.line(server.console(line)); }

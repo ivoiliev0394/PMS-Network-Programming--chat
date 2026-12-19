@@ -58,6 +58,17 @@ public final class MainController implements AutoCloseable {
     @FXML private Button sendButton;
     @FXML private Button manageButton;
     @FXML private Button mentionButton, historyButton;
+    @FXML private Button audioCallButton,videoCallButton;
+    @FXML private Label activityLabel;
+    private CallWindows callWindows;
+    private boolean openingRecorder,controllerClosed;
+    private long recordingEpoch;
+    private AccountContext openingAccount;
+    private String openingChat;
+    private long typingAt,recordingAt;
+    private final ContextMenu mentionSuggestions=new ContextMenu();
+    private final javafx.animation.PauseTransition mentionDelay=new javafx.animation.PauseTransition(Duration.millis(200));
+    private final Timeline activityClock=new Timeline(new KeyFrame(Duration.millis(500),e->{if(activityLabel!=null)activityLabel.setText(this.active==null?"":this.active.activityText(this.active.current()));}));
     @FXML private Button attachButton, recordButton, discardButton;   // Step 9
     @FXML private VBox transfersBox;
     // Step 10: presence, notifications and settings
@@ -83,7 +94,19 @@ public final class MainController implements AutoCloseable {
     private final InvalidationListener controlsChanged = observable -> updateControls();
     private final InvalidationListener stateChanged = observable -> { this.mediaEpoch++; this.thumbnails.clear(); this.previewWanted.clear(); this.player.stop(); showConversation(); updateControls(); };
     private final ListChangeListener<String> recipientsChanged = change -> keepRecipient();
-    private final ListChangeListener<ChatLine> linesChanged = change -> scrollToEnd();
+    private final ListChangeListener<ChatLine> linesChanged = change -> {
+        // The list change is delivered before VirtualFlow has laid out its new cells.
+        // Never reset the items or force the reader away from older messages on receipt/reaction changes.
+        boolean follow = this.chatSkin != null && this.chatSkin.atEnd();
+        boolean ownAppend = false;
+        while (change.next()) {
+            if (change.wasAdded() && !change.wasReplaced() && change.getTo() == change.getList().size()) {
+                ownAppend |= change.getAddedSubList().stream().anyMatch(l ->
+                        l.kind() == ChatLine.Kind.OWN || l.kind() == ChatLine.Kind.PRIVATE_OUT);
+            }
+        }
+        if (follow || ownAppend || this.tailQueued) scrollToEnd();
+    };
     private final MapChangeListener<String, Integer> unreadChanged = change -> updateUnread();
     private final ListChangeListener<Transfer> uploadsChanged = change -> renderUploads();
     // Step 9 extension: decoded previews of image attachments (the newest 60), and big images the user asked for.
@@ -120,6 +143,10 @@ public final class MainController implements AutoCloseable {
     private String recordingChat;
     private AccountContext active;
     private ObservableList<ChatLine> shown;
+    private final ObservableList<ChatLine> emptyMessages = FXCollections.observableArrayList();
+    private ChatListSkin chatSkin;
+    private boolean tailQueued;
+    private long tailGeneration;
 
     public MainController(AccountManager accounts) {
         this.accounts = accounts;
@@ -127,7 +154,18 @@ public final class MainController implements AutoCloseable {
 
     @FXML
     private void initialize() {
+        brand.setGraphic(Leafgram.logo(36));
+        palette.attach(emojiButton,messageInput);
+        pinBar.managedProperty().bind(pinBar.visibleProperty());
+        pinClose.setTooltip(new Tooltip("Unpin message"));
+        pinDelay.setOnFinished(e -> loadPin());
+        retryButton.managedProperty().bind(retryButton.visibleProperty());
         endpointLabel.setText("Server: " + accounts.endpoint());
+        callWindows=new CallWindows(accounts.host(),()->accountList.getScene()==null?null:accountList.getScene().getWindow());
+        accounts.setCallHandler(callWindows::event);
+        activityClock.setCycleCount(Animation.INDEFINITE);activityClock.play();
+        activityLabel.visibleProperty().bind(activityLabel.textProperty().isNotEmpty());activityLabel.managedProperty().bind(activityLabel.visibleProperty());
+        mentionDelay.setOnFinished(e->suggestMentions());
         recordingClock.setCycleCount(Animation.INDEFINITE);
         attachButton.setTooltip(new Tooltip("Send a file (up to the server's size limit)"));
         recordButton.setTooltip(new Tooltip("Record a voice message; press again to send it"));
@@ -136,15 +174,14 @@ public final class MainController implements AutoCloseable {
         accountList.setItems(accounts.accounts());
         accountList.setCellFactory(list -> new AccountCell());
         initPresence();
-        messagesList.setCellFactory(list -> {
-            var cell = new MessageCell();
-            cell.prefWidthProperty().bind(
-                    list.widthProperty().subtract(60)
-            );
-            cell.maxWidthProperty().bind(
-                    cell.prefWidthProperty()
-            );
-            return cell;
+        messagesList.setCellFactory(list -> new MessageCell());
+        chatSkin = new ChatListSkin(messagesList);
+        messagesList.setSkin(chatSkin);
+        messagesList.widthProperty().addListener((obs, old, width) -> {
+            if (chatSkin.atEnd()) scrollToEnd();
+        });
+        messagesList.heightProperty().addListener((obs, old, height) -> {
+            if (chatSkin.atEnd()) scrollToEnd();
         });
         messagesList.getSelectionModel().setSelectionMode(SelectionMode.MULTIPLE);
         var menu = new ContextMenu();
@@ -152,17 +189,21 @@ public final class MainController implements AutoCloseable {
         var forward = new MenuItem("Forward");
         var details = new MenuItem("Message details");
         var retry = new MenuItem("Retry sending");
-        for (var item : List.of(quote, forward, details, retry)) item.setOnAction(e -> messageAction(item.getText()));
+        var edit = new MenuItem("Edit message");var react=new MenuItem("Add reaction");var unreact=new MenuItem("Remove reaction");
+        var pin=new MenuItem("Pin / unpin message");var pinned=new MenuItem("Show pinned message");
+        for (var item : List.of(quote, forward, details, retry,edit,react,unreact,pin,pinned)) item.setOnAction(e -> messageAction(item.getText()));
         var hide = new MenuItem("Delete for me"); hide.setOnAction(e -> deleteSelectedMessage(false));
         var delete = new MenuItem("Delete for everyone"); delete.setOnAction(e -> deleteSelectedMessage(true));
         hide.getStyleClass().add("danger-menu-item"); delete.getStyleClass().add("danger-menu-item");
-        menu.getItems().setAll(quote, forward, new SeparatorMenuItem(), details, retry, new SeparatorMenuItem(), hide, delete);
+        menu.getItems().setAll(quote, forward,edit,react,unreact,pin,pinned,new SeparatorMenuItem(), details, retry, new SeparatorMenuItem(), hide, delete);
         menu.setOnShowing(e -> {
             ConversationActions.styleMenu(menu);
             var line = messagesList.getSelectionModel().getSelectedItem();
             boolean online = active != null && active.online() && active.realAccount();
             boolean available = online && line != null && line.stored() && line.kind() != ChatLine.Kind.SYSTEM;
             quote.setDisable(!available); forward.setDisable(!available); details.setDisable(!available);
+            edit.setDisable(!available || line.kind()!=ChatLine.Kind.OWN || line.hasAttachment());
+            react.setDisable(!available);unreact.setDisable(!available);pin.setDisable(!available);pinned.setDisable(!online||active.chatId(active.current())==0);
             retry.setDisable(!online || active.failedMessages().isEmpty());
             hide.setDisable(!available); delete.setDisable(!available || line.kind() != ChatLine.Kind.OWN);
         });
@@ -210,10 +251,20 @@ public final class MainController implements AutoCloseable {
         recipientChoice.setPlaceholder(new Label("No conversations"));
         messagesList.setPlaceholder(new Label("No messages yet"));
         messageInput.textProperty().addListener(controlsChanged);
+        messageInput.textProperty().addListener((o,old,value)->{
+            if(!openingRecorder&&recorder==null&&active!=null&&active.online()&&active.realAccount()){
+                long now=System.nanoTime();if(!value.isBlank()&&now-typingAt>2_000_000_000L){typingAt=now;active.signalActivity(active.current(),"TYPING");}
+                else if(value.isBlank()&&!old.isBlank()){stopTyping();}
+            }
+            mentionDelay.playFromStart();if(!value.contains("@"))mentionSuggestions.hide();
+        });
+
         accountList.getSelectionModel().selectedItemProperty().addListener((observable, previous, selected) -> show(selected));
         // "To:" also picks the conversation on screen: "Everyone (general)" or the private chat with that user.
         recipientChoice.getSelectionModel().selectedItemProperty().addListener((observable, previous, selected) -> {
             if (!switching && active != null && selected != null) {
+                if (!java.util.Objects.equals(active.current(),selected)) { cancelVoiceForNavigation(); stopTyping(); }
+                mentionSuggestions.hide();mentionDelay.stop();typingAt=0;
                 active.select(selected);
                 showConversation();
                 updateControls();
@@ -226,9 +277,13 @@ public final class MainController implements AutoCloseable {
 
     /** Switching accounts only swaps what is shown; the other connections keep running. */
     private void show(AccountContext next) {
+        if (active != next) { cancelVoiceForNavigation(); stopTyping(); }
+        mentionSuggestions.hide();mentionDelay.stop();typingAt=0;
         if (active != null) {
             active.setVisible(false);
             active.stateProperty().removeListener(stateChanged);
+            active.pinVersionProperty().removeListener(pinChanged);
+            active.retryVersionProperty().removeListener(retryChanged);
             active.pendingProperty().removeListener(controlsChanged);
             active.recipients().removeListener(recipientsChanged);
             active.unreadByConversation().removeListener(unreadChanged);
@@ -242,6 +297,7 @@ public final class MainController implements AutoCloseable {
             statusLabel.textProperty().unbind();
         }
         mediaEpoch++; thumbnails.clear(); previewWanted.clear(); player.stop();
+        palette.reset();
         active = next;
         messageInput.clear();
         if (next != null) {
@@ -250,6 +306,8 @@ public final class MainController implements AutoCloseable {
             statusLabel.textProperty().bind(next.statusProperty());
 
             next.stateProperty().addListener(stateChanged);
+            next.pinVersionProperty().addListener(pinChanged);
+            next.retryVersionProperty().addListener(retryChanged);
             next.pendingProperty().addListener(controlsChanged);
             next.recipients().addListener(recipientsChanged);
             next.unreadByConversation().addListener(unreadChanged);
@@ -276,13 +334,23 @@ public final class MainController implements AutoCloseable {
 
     /** Shows the conversation the active account has selected and follows its new lines. */
     private void showConversation() {
-        if (shown != null) shown.removeListener(linesChanged);
-        shown = active == null || !active.online() || active.current() == null ? null : active.conversation(active.current());
-        messagesList.setItems(shown == null ? FXCollections.observableArrayList() : shown);
-        if (shown != null) {
-            shown.addListener(linesChanged);
-            scrollToEnd();
+        if ((recorder != null && !recordingMatches(recordingAccount,recordingChat))
+                || (openingAccount != null && !recordingMatches(openingAccount,openingChat))) cancelVoiceForNavigation();
+        var next = active == null || !active.online() || active.current() == null ? null : active.conversation(active.current());
+        // CHAT_LIST refreshes may reselect the same conversation. Keep its flow, selection and position.
+        if (next != shown || messagesList.getItems() != (next == null ? emptyMessages : next)) {
+            palette.hide();
+            cancelTailScroll();
+            if (shown != null) shown.removeListener(linesChanged);
+            shown = next;
+            messagesList.getSelectionModel().clearSelection();
+            messagesList.setItems(shown == null ? emptyMessages : shown);
+            if (shown != null) {
+                shown.addListener(linesChanged);
+                scrollToEnd();
+            }
         }
+        queuePin();
         conversationTitle.setText(active == null || !active.online() || active.current() == null ? "Select a conversation" : active.title(active.current()));
         updateUnread();
         updatePresenceLine();
@@ -318,6 +386,7 @@ public final class MainController implements AutoCloseable {
             showAccountError("Log out before forgetting this account.");
             return;
         }
+        if (accounts.real()) SavedAccounts.remember(active.name(),false);
         accounts.remove(active);
         if (accounts.accounts().isEmpty()) show(null);
         else accountList.getSelectionModel().selectFirst();
@@ -356,6 +425,7 @@ public final class MainController implements AutoCloseable {
             }
             account.connect(credentials.password(), register).whenComplete((signedIn, failure) -> {
                 if (failure != null) signInFailed(account, known, register, fixedName, failure);
+                else if (accounts.accounts().contains(account)) SavedAccounts.remember(account.name(),true);
             });
             handedOff = true;
         } catch (IllegalArgumentException invalid) { showAccountError(invalid.getMessage()); }
@@ -368,7 +438,7 @@ public final class MainController implements AutoCloseable {
      */
     private void signInFailed(AccountContext account, boolean known, boolean register, boolean fixedName, Throwable failure) {
         if (account.online()) return;   // signed in; only loading the lists after it failed
-        String reason = UiText.describe(failure);
+        String reason = loginReason(failure,register);
         if (!known && !account.online() && account.stateProperty().get() != State.CONNECTING
                 && accounts.accounts().contains(account)) {
             accounts.remove(account);
@@ -383,11 +453,24 @@ public final class MainController implements AutoCloseable {
         });
     }
 
+    static String loginReason(Throwable failure,boolean register) {
+        Throwable cause=unwrap(failure);
+        if(cause instanceof labnet.client.ChatService.ServerError server) return switch(server.code()){
+            case "NAME_IN_USE" -> register ? "That username is already registered. Choose another or use Login."
+                    : "This account is already signed in elsewhere. Log out there or check the server’s multi-device setting.";
+            case "AUTH_LIMIT" -> "Too many attempts. Wait a little before trying again.";
+            case "AUTH_FAILED" -> "Incorrect username or password. Check the spelling and Caps Lock.";
+            default -> UiText.describe(cause);
+        };
+        if(cause instanceof java.net.ConnectException) return "Cannot reach the server. Check that it is running and try again.";
+        return UiText.describe(cause);
+    }
+
     private void showAccountError(String message) {
         var alert = new Alert(Alert.AlertType.NONE);
 
         alert.initOwner(accountList.getScene().getWindow());
-        alert.setTitle("PMS Chat");
+        alert.setTitle("Leafgram");
         alert.setHeaderText(null);
         alert.setGraphic(null);
         alert.setResizable(true);
@@ -432,7 +515,7 @@ public final class MainController implements AutoCloseable {
 
     @FXML
     private void disconnect() {
-        if (active != null) active.disconnect();
+        if (active != null) { cancelVoiceForNavigation(); stopTyping(); active.disconnect(); }
     }
 
     @FXML
@@ -445,7 +528,11 @@ public final class MainController implements AutoCloseable {
         if (active == null || !active.canSend(active.current())) return;
         String text = messageInput.getText();
         if (text == null || text.isBlank()) return;
+        if (active.realAccount() && labnet.Frame.bytes(text.strip()).length>4096) {
+            active.notice("Message exceeds 4096 UTF-8 bytes. Shorten it before sending.");return;
+        }
         if(active.outboxFull()){active.notice("Outbox is full — retry saved messages first.");return;}
+        scrollToEnd();
         active.send(active.current(), text.strip());
         messageInput.clear();
         messageInput.requestFocus();
@@ -474,44 +561,60 @@ public final class MainController implements AutoCloseable {
     }
 
     @FXML private void recordVoice() {
-        if (recorder != null) { finishRecording(false); return; }
-        if (active == null || !active.filesSupported() || !active.canSend(active.current())) return;
-        try {
-            recorder = VoiceRecorder.start();
-        } catch (Exception noMicrophone) {   // LineUnavailableException, IllegalArgumentException, SecurityException
-            ConversationActions.error("No microphone", "Recording needs a microphone that Windows lets Java use. Check that one is connected"
-                    + " and allowed in Settings → Privacy & security → Microphone (" + noMicrophone.getClass().getSimpleName() + ").");
-            return;
-        }
-        player.stop();
-        recordingAccount = active;
-        recordingChat = active.current();
-        recordingClock.play();
-        recordingTick();
-        updateControls();
+        if(recorder!=null){finishRecording(!recordingMatches(recordingAccount,recordingChat));return;}
+        if(openingRecorder||active==null||!active.filesSupported()||!active.canSend(active.current()))return;
+        stopTyping();var account=active;String chat=account.current();long epoch=++recordingEpoch;
+        openingAccount=account;openingChat=chat;openingRecorder=true;updateControls();
+        Thread.ofVirtual().name("open-voice-recorder").start(()->{
+            try{var opened=VoiceRecorder.start();javafx.application.Platform.runLater(()->{
+                openingAccount=null;openingChat=null;
+                if(epoch!=recordingEpoch||!recordingMatches(account,chat)){
+                    opened.discardAndRelease().whenComplete((v,e)->javafx.application.Platform.runLater(()->{openingRecorder=false;updateControls();}));return;
+                }
+                openingRecorder=false;recorder=opened;player.stop();recordingAccount=account;recordingChat=chat;recordingAt=0;recordingClock.play();recordingTick();updateControls();
+            });}catch(Exception failure){javafx.application.Platform.runLater(()->{openingAccount=null;openingChat=null;openingRecorder=false;updateControls();if(epoch==recordingEpoch&&recordingMatches(account,chat))ConversationActions.error("No microphone","Cannot open microphone: "+failure.getClass().getSimpleName());});}
+        });
+    }
+
+    private boolean recordingMatches(AccountContext account,String chat) {
+        return !controllerClosed && account!=null && active==account && account.online() && account.canSend(chat) && java.util.Objects.equals(chat,account.current());
+    }
+    private void stopTyping(){if(typingAt!=0&&active!=null)active.signalActivity(active.current(),"STOP");typingAt=0;}
+    private void cancelVoiceForNavigation(){
+        recordingEpoch++;openingAccount=null;openingChat=null;
+        if(recorder!=null)finishRecording(true);
     }
 
     @FXML private void discardVoice() { if (recorder != null) finishRecording(true); }
 
     private void recordingTick() {
         if (recorder == null) return;
+        if (!recordingMatches(recordingAccount,recordingChat)) { finishRecording(true); return; }
         if (recorder.finished()) { finishRecording(false); return; }   // the 10-minute limit
         recordButton.setText("■ Send " + UiText.duration(recorder.elapsedMillis()));
+        long now=System.nanoTime();if(recordingAccount!=null&&now-recordingAt>2_000_000_000L){recordingAt=now;recordingAccount.signalActivity(recordingChat,"RECORDING");}
     }
 
     private void finishRecording(boolean discard) {
         var stopped = recorder;
         var account = recordingAccount;
         String chat = recordingChat;
-        recorder = null;
+        recorder = null; recordingAccount=null; recordingChat=null; recordingAt=0;
+        if(account!=null)account.signalActivity(chat,"STOP");
         recordingClock.stop();
         recordButton.setText("Record voice");
         updateControls();
-        if (discard) { stopped.discard(); account.notice("Recording discarded"); return; }
+        openingRecorder=true;updateControls();
+        if (discard) {
+            stopped.discardAndRelease().whenComplete((v,e)->javafx.application.Platform.runLater(()->{openingRecorder=false;updateControls();}));
+            account.notice("Recording discarded"); return;
+        }
         stopped.stop(AccountContext.recordings()).whenComplete((file, error) -> javafx.application.Platform.runLater(() -> {
+            openingRecorder=false;updateControls();
             if (error != null) ConversationActions.error("Recording not saved", "The recording could not be saved: " + UiText.describe(error));
             else if (file == null) account.notice("The recording was too short");
-            else account.sendFile(chat, file, true);
+            else if(!controllerClosed && account.online() && account.canSend(chat)) account.sendFile(chat, file, true);
+            else if(file!=null) try{java.nio.file.Files.deleteIfExists(file);}catch(java.io.IOException ignored){}
         }));
     }
 
@@ -553,10 +656,12 @@ public final class MainController implements AutoCloseable {
 
     /** Stops the voice player and a running recording (application exit). */
     @Override public void close() {
+        pinRequest++;pinDelay.stop();palette.reset();playbackRequest++;
+        controllerClosed=true;activityClock.stop();mentionDelay.stop();mentionSuggestions.hide();if(callWindows!=null)callWindows.close();
         idleClock.stop();
         if (alerts != null) alerts.close();   // removes the Windows tray icon
         recordingClock.stop();
-        if (recorder != null) { recorder.discard(); recorder = null; }
+        cancelVoiceForNavigation();
         player.close();
     }
 
@@ -758,7 +863,115 @@ public final class MainController implements AutoCloseable {
     @FXML private void findPeople() { if (active != null && active.online()) ConversationActions.find(active, accountList.getScene().getWindow()); }
     @FXML private void groups() { if (active != null && active.online()) ConversationActions.groups(active, accountList.getScene().getWindow()); }
     @FXML private void profile() { if (active != null && active.online()) ConversationActions.profile(active, accountList.getScene().getWindow(), active.name(), true); }
-    @FXML private void history() { if(active!=null && active.online()) ConversationActions.history(active); }
+    @FXML private Label brand;
+    @FXML private HBox pinBar;
+    @FXML private Button emojiButton, pinJump, pinClose, retryButton;
+    private final EmojiPalette palette=new EmojiPalette();
+    private final javafx.animation.PauseTransition pinDelay=new javafx.animation.PauseTransition(Duration.millis(100));
+    private long pinRequest, pinnedId, pinnedChat, playbackRequest;
+    private AccountContext pinOwner;
+    private final InvalidationListener pinChanged=v -> queuePin();
+    private final InvalidationListener retryChanged=v -> updateControls();
+
+    private void queuePin() {
+        pinRequest++;
+        pinDelay.stop();
+        long chat = active==null || !active.online() || !active.realAccount() ? 0 : active.chatId(active.current());
+        if (pinOwner!=active || pinnedChat!=chat || chat==0) {
+            pinnedId=0; pinBar.setVisible(false); pinJump.setText(""); pinJump.setGraphic(null); pinJump.setTooltip(null);
+            pinnedChat=chat; pinOwner=active;
+        }
+        if (chat>0 && !controllerClosed) pinDelay.playFromStart();
+    }
+
+    private void loadPin() {
+        var account=active;
+        long chat=pinnedChat, version=pinRequest;
+        if(chat<=0 || account==null || !account.online() || !account.recipients().contains("#"+chat)) return;
+        account.operation(JsonCodec.object("CHAT_PINNED").put("chatId",chat)).whenComplete((reply,error)->{
+            if(controllerClosed || version!=pinRequest || account!=active || !account.online() ||
+                    chat!=account.chatId(account.current())) return;
+            if(error!=null || !reply.hasNonNull("message")) {
+                pinnedId=0; pinBar.setVisible(false); pinJump.setText(""); pinJump.setGraphic(null); pinJump.setTooltip(null);
+                if(error!=null) account.notice("Pinned message unavailable • "+UiText.describe(error));
+                return;
+            }
+            try {
+                var m=JsonCodec.read(reply.get("message"),labnet.protocol.ChatMessage.class);
+                if(m.chatId()!=chat) throw new java.io.IOException();
+                var f=m.attachment();
+                String preview=f==null?m.content():f.voice()?"Voice message · "+UiText.duration(f.durationMs()):f.fileName();
+                preview=preview.replaceAll("\\s+"," ").strip();
+                if(preview.codePointCount(0,preview.length())>110)preview=preview.substring(0,preview.offsetByCodePoints(0,110))+"…";
+                pinnedId=m.messageId();
+                String text="Pinned  ·  "+m.sender()+"   "+preview;
+                pinJump.setText(text);pinJump.setTooltip(new Tooltip(text));
+                pinJump.setAccessibleText(text);
+                var inline=new javafx.scene.text.TextFlow();
+                var plain=new Label();
+                EmojiPalette.render(plain,inline,text);
+                boolean rich=inline.isVisible();
+                if (rich) {
+                    var clip=new javafx.scene.shape.Rectangle();
+                    clip.widthProperty().bind(pinJump.widthProperty().subtract(24));
+                    clip.setHeight(24);
+                    inline.setClip(clip);
+                    inline.setMaxHeight(24); inline.setPrefHeight(24); inline.setMinHeight(24);
+                    inline.setMouseTransparent(true);
+                }
+                pinJump.setContentDisplay(rich?ContentDisplay.GRAPHIC_ONLY:ContentDisplay.TEXT_ONLY);
+                pinJump.setGraphic(rich?inline:null);
+                pinBar.setVisible(true);
+                pinClose.setDisable(!account.canSend(account.current()));
+            } catch(java.io.IOException invalid) {
+                pinnedId=0;pinBar.setVisible(false);account.notice("Invalid pinned message.");
+            }
+        });
+    }
+
+    @FXML private void jumpToPin() {
+        if(pinnedId<=0 || shown==null || active!=pinOwner || pinnedChat!=active.chatId(active.current())) return;
+        for(int i=0;i<shown.size();i++) if(shown.get(i).messageId()==pinnedId) {
+            cancelTailScroll();
+            messagesList.getSelectionModel().clearAndSelect(i);messagesList.scrollTo(i);messagesList.requestFocus();
+            return;
+        }
+        // Server pagination is exclusive. Start at id + 1 to include the original and its context.
+        openHistory(pinnedId);
+    }
+    @FXML private void removePin(){confirmUnpin(active,pinnedId);}
+    private void confirmUnpin(AccountContext account,long id) {
+        if(id<=0 || account==null || active!=account) return;
+        long chat=account.chatId(account.current());
+        if(ConversationActions.confirm(stage(),"Unpin message?","This removes the pin for everyone in this conversation. The message stays in the chat.","Unpin")
+                && active==account && chat==account.chatId(account.current()))
+            enhanceMessage(account,JsonCodec.object("MESSAGE_PIN").put("messageId",id).put("active",false));
+    }
+    @FXML private void retrySending(){messageAction("Retry sending");}
+    @FXML private void messageStates(){ConversationActions.states(stage(),active);}
+    @FXML private void history(){openHistory(0);}
+    private void openHistory(long focusId){
+        if(active==null || !active.online()) return;
+        playbackRequest++; player.stop();
+        ConversationActions.history(active,stage(),()->new MessageCell(true),focusId,()->{
+            playbackRequest++; player.stop(); messagesList.refresh();
+        });
+    }
+
+    @FXML private void audioCall(){if(active!=null)callWindows.start(active,"AUDIO");}
+    @FXML private void videoCall(){if(active!=null)callWindows.start(active,"VIDEO");}
+    private void suggestMentions(){
+        if(active==null||!active.online()||!active.realAccount()||!messageInput.isFocused()||!active.canSend(active.current())){mentionSuggestions.hide();return;}
+        var account=active;String chat=account.current(),value=messageInput.getText();int caret=messageInput.getCaretPosition();
+        var matcher=java.util.regex.Pattern.compile("(?:^|\\s)@([A-Za-z0-9_-]{0,24})$").matcher(value.substring(0,caret));
+        if(!matcher.find()||account.chatId(chat)<=0){mentionSuggestions.hide();return;}
+        String prefix=matcher.group(1);int start=caret-prefix.length()-1;
+        account.operation(JsonCodec.object("MENTION_SUGGEST").put("chatId",account.chatId(chat)).put("prefix",prefix)).whenComplete((reply,error)->{
+            if(error!=null||active!=account||!java.util.Objects.equals(chat,account.current())||!value.equals(messageInput.getText())||caret!=messageInput.getCaretPosition()||!messageInput.isFocused())return;
+            mentionSuggestions.getItems().clear();for(var item:reply.path("items")){String name=item.path("username").asText();var choice=new MenuItem("@"+name);choice.setOnAction(e->{if(active==account&&value.equals(messageInput.getText()))messageInput.replaceText(start,caret,"@"+name+" ");messageInput.requestFocus();});mentionSuggestions.getItems().add(choice);}
+            if(mentionSuggestions.getItems().isEmpty())mentionSuggestions.hide();else if(!mentionSuggestions.isShowing())mentionSuggestions.show(messageInput,javafx.geometry.Side.TOP,0,0);
+        });
+    }
     @FXML private void mention() {
         if(active==null || !active.online() || active.chatId(active.current())==0) return;
         var account=active;
@@ -780,23 +993,51 @@ public final class MainController implements AutoCloseable {
         if(action.equals("Retry sending")) {
             var ids=new java.util.ArrayList<>(account.failedMessages().keySet());
             if(ids.isEmpty()) return;
-            ConversationActions.selectOption(messagesList.getScene().getWindow(), "Retry sending", "Choose a message to resend with its original client ID.", "Retry", ids, id -> {
-                return account.describeRequest(id) + "  •  " + id.toString().substring(0,8);
-            }).ifPresent(account::retry); return;
+            ConversationActions.selectOption(messagesList.getScene().getWindow(), "Retry sending", "Review the conversation and delivery status. Retry preserves the original client ID.", "Retry", ids, account::describeRetry).ifPresent(account::retry); return;
+        }
+        if(action.equals("Show pinned message")){
+            if(pinnedId>0) {jumpToPin();return;}
+            long chat=account.chatId(account.current());if(chat<=0)return;
+            account.operation(JsonCodec.object("CHAT_PINNED").put("chatId",chat)).whenComplete((r,error)->{
+                if(error!=null){ConversationActions.error(error);return;}if(active!=account || chat!=account.chatId(account.current()))return;
+                var m=r.path("message");var alert=new Alert(Alert.AlertType.INFORMATION,m.isMissingNode()?"No visible pinned message.":m.path("sender").asText()+": "+m.path("content").asText());
+                alert.initOwner(messagesList.getScene().getWindow());alert.setHeaderText("Pinned message");alert.show();
+            });return;
         }
         if(selected==null || !selected.stored()) return;
         switch(action) {
+            case "Edit message" -> {
+                if(selected.kind()!=ChatLine.Kind.OWN||selected.hasAttachment())return;
+                ConversationActions.edit(stage(),selected.body()).filter(v->!v.isBlank()).ifPresent(v->enhanceMessage(account,JsonCodec.object("MESSAGE_EDIT").put("messageId",selected.messageId()).put("revision",selected.revision()).put("content",v)));
+            }
+            case "Add reaction", "Remove reaction" -> ConversationActions.reaction(stage(),action)
+                    .ifPresent(v->enhanceMessage(account,JsonCodec.object("MESSAGE_REACTION").put("messageId",selected.messageId()).put("emoji",v).put("active",action.equals("Add reaction"))));
+            case "Pin / unpin message" -> {
+                if(selected.pinned()) confirmUnpin(account,selected.messageId());
+                else enhanceMessage(account,JsonCodec.object("MESSAGE_PIN").put("messageId",selected.messageId()).put("active",true));
+            }
             case "Message details" -> ConversationActions.show(account,JsonCodec.object("MESSAGE_DETAILS").put("messageId",selected.messageId()));
             case "Quote selected" -> account.quote(messagesList.getSelectionModel().getSelectedItems().stream().filter(ChatLine::stored).map(ChatLine::messageId).limit(5).toList());
             case "Forward" -> {
+                var messageIds=messagesList.getSelectionModel().getSelectedItems().stream()
+                        .filter(ChatLine::stored).map(ChatLine::messageId).distinct().toList();
+                if(messageIds.isEmpty()) return;
                 var destinations=account.recipients().stream().filter(k->account.chatId(k)>0).toList();
                 if(destinations.isEmpty()) return;
                 var choices=new java.util.LinkedHashMap<String,String>();
                 for(String key:destinations) { String title=account.title(key); while(choices.containsKey(title))title+=" •"; choices.put(title,key); }
-                ConversationActions.selectOption(messagesList.getScene().getWindow(), "Forward message", "Choose the destination conversation.", "Forward", List.copyOf(choices.keySet()), label -> label)
-                        .ifPresent(label -> account.forward(selected.messageId(), choices.get(label)));
+                ConversationActions.selectOptions(messagesList.getScene().getWindow(), "Forward messages", "Forward " + messageIds.size() + " selected message(s). Select one or more destination conversations.", "Forward", List.copyOf(choices.keySet()), label -> label)
+                        .ifPresent(labels -> { if(active==account && account.online()) account.forwardMany(messageIds, labels.stream().map(choices::get).toList()); });
             }
         }
+    }
+    private void enhanceMessage(AccountContext account,com.fasterxml.jackson.databind.node.ObjectNode request){
+        if(active!=account||!account.online())return;
+        account.operation(request).whenComplete((r,error)->{if(error!=null){
+            if (unwrap(error) instanceof labnet.client.ChatService.ServerError se && "EDIT_CONFLICT".equals(se.code()))
+                ConversationActions.error("Message changed","Open the latest version and try your edit again.");
+            else ConversationActions.error(error);
+        } else {account.notice("Message updated");if(active==account)queuePin();}});
     }
     private void deleteSelectedMessage(boolean everyone) {
         var account=active;var line=messagesList.getSelectionModel().getSelectedItem();
@@ -811,7 +1052,12 @@ public final class MainController implements AutoCloseable {
         refreshButton.setDisable(!online);
         manageButton.setDisable(!online || !active.realAccount());
         boolean real = online && active.realAccount();
+        int retries=real?active.retryCount():0;
+        retryButton.setVisible(retries>0);
+        retryButton.setText("Retry sending ("+retries+")");
         historyButton.setDisable(!real || active.chatId(active.current())==0);
+        boolean canCall=real&&active.callsSupported()&&active.chatId(active.current())>0&&active.canSend(active.current());
+        audioCallButton.setDisable(!canCall);videoCallButton.setDisable(!canCall);
         mentionButton.setDisable(!real || active.chatId(active.current()) == 0 || !active.canSend(active.current()));
         findButton.setDisable(!real); groupsButton.setDisable(!real); profileButton.setDisable(!real);
         settingsButton.setDisable(!real); notificationsButton.setDisable(!real);
@@ -824,7 +1070,7 @@ public final class MainController implements AutoCloseable {
         boolean files = real && active.filesSupported() && active.canSend(active.current());
         attachButton.setDisable(!files);
         if (files) attachButton.getTooltip().setText("Send a file (up to " + UiText.size(active.maxFileBytes()) + ")");
-        recordButton.setDisable(recorder == null && !files);
+        recordButton.setDisable(openingRecorder || (recorder == null && !files));
         discardButton.setVisible(recorder != null);
         int pending = active == null ? 0 : active.pendingProperty().get();
         pendingLabel.setText(pending > 0 ? "Sending… (" + pending + ")" : "");
@@ -835,22 +1081,38 @@ public final class MainController implements AutoCloseable {
     private void keepRecipient() {
         switching = true;
         try {
-            recipientChoice.getItems().setAll(active == null ? List.of() : active.recipients());
+            var recipients = active == null ? List.<String>of() : active.recipients();
+            if (!recipientChoice.getItems().equals(recipients)) recipientChoice.getItems().setAll(recipients);
             if (active != null && !active.recipients().isEmpty()) {
                 String wanted = active.current();
                 if (!active.recipients().contains(wanted)) wanted = active.recipients().getFirst();
-                recipientChoice.getSelectionModel().select(wanted);
-                active.select(wanted);
+                if (!java.util.Objects.equals(recipientChoice.getSelectionModel().getSelectedItem(), wanted))
+                    recipientChoice.getSelectionModel().select(wanted);
+                if (!java.util.Objects.equals(active.current(), wanted) || shown != active.conversation(wanted)) active.select(wanted);
             } else recipientChoice.getSelectionModel().clearSelection();
         } finally { switching = false; }
         recipientChoice.refresh();
         showConversation(); updateControls();
     }
 
+    private void cancelTailScroll() {
+        tailGeneration++;
+        tailQueued = false;
+    }
+
     private void scrollToEnd() {
-        if (messagesList.getItems() == null) return;
-        int size = messagesList.getItems().size();
-        if (size > 0) messagesList.scrollTo(size - 1);
+        if (tailQueued || shown == null || controllerClosed) return;
+        tailQueued = true;
+        var target = shown;
+        long generation = tailGeneration;
+        javafx.application.Platform.runLater(() -> {
+            if (generation != tailGeneration) return;
+            tailQueued = false;
+            if (controllerClosed || target != shown || target.isEmpty()) return;
+            messagesList.applyCss();
+            messagesList.layout();
+            chatSkin.toEnd();
+        });
     }
 
     private static String styleOf(State state) {
@@ -931,16 +1193,24 @@ public final class MainController implements AutoCloseable {
         private final javafx.scene.layout.VBox references = new javafx.scene.layout.VBox(4);
         private final Label time = new Label();
         private final Label receipt = new Label();
-        private final HBox meta = new HBox(7, time, receipt);
+        private final javafx.scene.layout.FlowPane meta = new javafx.scene.layout.FlowPane(8,3,time,receipt);
+        private final javafx.scene.layout.FlowPane reactions = new javafx.scene.layout.FlowPane(5,4);
+        private final javafx.scene.text.TextFlow rich=new javafx.scene.text.TextFlow();
+        private final boolean history;
+        private final javafx.beans.property.DoubleProperty layoutWidth = new javafx.beans.property.SimpleDoubleProperty(420);
+        private final Button openFile=new Button("Open");
         // Step 9: file card (type badge, name, size, download) and voice card (play, position, time)
         private final Label fileBadge = new Label(), fileName = new Label(), fileMeta = new Label();
         private final ProgressBar fileProgress = new ProgressBar();
         private final Button fileAction = new Button();
         private final HBox fileCard;
-        private final Button playButton = new Button("▶");
+        private final Button playButton = new Button();
+        private final javafx.scene.shape.SVGPath playSymbol = new javafx.scene.shape.SVGPath();
         private final Button voiceSave = new Button("Download");
         private final ProgressBar voiceProgress = new ProgressBar(0);
         private final Label voiceTime = new Label();
+        private final javafx.scene.canvas.Canvas wave=new javafx.scene.canvas.Canvas(145,26);
+        private final ComboBox<String> voiceSpeed=new ComboBox<>();
         private final HBox voiceCard;
         // Step 9 extension: an image attachment shows the picture itself above its file card
         private final javafx.scene.image.ImageView preview = new javafx.scene.image.ImageView();
@@ -955,7 +1225,15 @@ public final class MainController implements AutoCloseable {
         private ChatLine line;
         private Transfer transfer;   // download of this cell's attachment, if one runs or ran
 
-        MessageCell() {
+        private final InvalidationListener playbackChanged = observable -> {
+            if(line!=null && line.hasAttachment() && line.attachment().voice()) drawAttachment();
+        };
+        private final javafx.beans.WeakInvalidationListener weakAttachment=new javafx.beans.WeakInvalidationListener(attachmentChanged);
+        MessageCell() { this(false); }
+        MessageCell(boolean history) {
+            this.history=history;
+            openFile.getStyleClass().add("file-action");
+            openFile.setOnAction(e -> openDocument());
             fileBadge.getStyleClass().add("file-badge");
             fileName.getStyleClass().add("file-name");
             fileName.setWrapText(true);
@@ -965,25 +1243,41 @@ public final class MainController implements AutoCloseable {
             fileAction.setOnAction(e -> fileAction());
             var fileText = new VBox(3, fileName, fileMeta, fileProgress);
             HBox.setHgrow(fileText, Priority.ALWAYS);
-            fileCard = new HBox(10, fileBadge, fileText, fileAction);
+            var fileButtons=new VBox(5,openFile,fileAction);
+            fileText.setMinWidth(0);
+            fileCard = new HBox(10, fileBadge, fileText, fileButtons);
             fileCard.setAlignment(javafx.geometry.Pos.CENTER_LEFT);
             fileCard.getStyleClass().add("file-card");
             playButton.getStyleClass().add("voice-play");
+            playSymbol.setFill(javafx.scene.paint.Color.WHITE);
+            playSymbol.setMouseTransparent(true);
+            playButton.setGraphic(playSymbol);
             playButton.setOnAction(e -> play());
             voiceProgress.setMaxWidth(Double.MAX_VALUE);
             voiceProgress.getStyleClass().add("voice-progress");
+            voiceProgress.setOnMousePressed(e -> seekVoice(e.getX(), voiceProgress.getWidth()));
+            voiceProgress.setOnMouseDragged(e -> seekVoice(e.getX(), voiceProgress.getWidth()));
+            wave.setOnMousePressed(e -> seekVoice(e.getX(), wave.getWidth()));
+            wave.setOnMouseDragged(e -> seekVoice(e.getX(), wave.getWidth()));
             voiceTime.getStyleClass().add("file-meta");
-            var voiceText = new VBox(4, voiceProgress, voiceTime);
+            voiceSpeed.getItems().setAll("0.75×","1×","1.25×","1.5×","2×");voiceSpeed.setValue("1×");
+            voiceSpeed.setOnAction(e->{if(line!=null&&line.hasAttachment()&&player.currentProperty().get()==line.attachment().attachmentId())player.changeSpeed(playbackRate());});
+            var voiceText = new VBox(4,wave,voiceProgress,voiceTime);
+            voiceText.setMinWidth(52);
+            // The waveform participates in the layout; deriving its width from its own parent caused extra layout passes.
+            wave.widthProperty().bind(javafx.beans.binding.Bindings.max(48,
+                    javafx.beans.binding.Bindings.min(145, layoutWidth.multiply(.83).subtract(250))));
+            wave.widthProperty().addListener(playbackChanged);
             HBox.setHgrow(voiceText, Priority.ALWAYS);
             voiceSave.getStyleClass().add("file-action");
             voiceSave.setOnAction(e -> fileAction());
-            voiceCard = new HBox(10, playButton, voiceText, voiceSave);
+            voiceCard = new HBox(10, playButton, voiceText,voiceSpeed, voiceSave);
             voiceCard.setAlignment(javafx.geometry.Pos.CENTER_LEFT);
             voiceCard.getStyleClass().add("voice-card");
             preview.setPreserveRatio(true);
             preview.setSmooth(true);
             preview.fitWidthProperty().bind(javafx.beans.binding.Bindings.min(pictureWidth, javafx.beans.binding.Bindings.max(80.0,
-                    javafx.beans.binding.Bindings.min(320.0, widthProperty().multiply(0.72).subtract(50)))));
+                    javafx.beans.binding.Bindings.min(320.0, layoutWidth.multiply(0.72).subtract(50)))));
             preview.fitHeightProperty().bind(javafx.beans.binding.Bindings.min(pictureHeight, 260.0));
             preview.setCursor(javafx.scene.Cursor.HAND);
             preview.setOnMouseClicked(e -> openImage());
@@ -994,10 +1288,19 @@ public final class MainController implements AutoCloseable {
             previewStatus.setAlignment(javafx.geometry.Pos.CENTER_LEFT);
             previewBox.getStyleClass().add("image-preview");
             previewBox.setAlignment(javafx.geometry.Pos.CENTER_LEFT);
-            for (var property : List.of(player.currentProperty(), player.playingProperty(), player.positionProperty(), player.elapsedMillisProperty()))
-                property.addListener(observable -> { if (line != null && line.hasAttachment() && line.attachment().voice()) drawAttachment(); });
+            for (var property : List.of(player.currentProperty(), player.playingProperty(), player.positionProperty(), player.elapsedMillisProperty(),player.waveformProperty(), player.readyProperty(), player.playbackSpeedProperty()))
+                property.addListener(new javafx.beans.WeakInvalidationListener(playbackChanged));
             row.getStyleClass().add("bubble-row");
-            row.prefWidthProperty().bind(javafx.beans.binding.Bindings.max(0.0, widthProperty().subtract(20)));
+            listViewProperty().addListener((obs, old, list) -> {
+                layoutWidth.unbind();
+                if (list != null) layoutWidth.bind(javafx.beans.binding.Bindings.max(140, list.widthProperty().subtract(history ? 54 : 70)));
+            });
+            row.prefWidthProperty().bind(layoutWidth);
+            row.minWidthProperty().bind(layoutWidth);
+            row.maxWidthProperty().bind(layoutWidth);
+            setMinWidth(0);
+            prefWidthProperty().bind(layoutWidth.add(18));
+            maxWidthProperty().bind(prefWidthProperty());
             author.getStyleClass().add("bubble-author");
             content.getStyleClass().add("bubble-content");
             content.setWrapText(true);
@@ -1006,14 +1309,27 @@ public final class MainController implements AutoCloseable {
             time.getStyleClass().add("bubble-time");
             receipt.getStyleClass().add("bubble-receipt");
             meta.setAlignment(javafx.geometry.Pos.CENTER_RIGHT);
-            bubble.getChildren().addAll(author, references, content, previewBox, fileCard, voiceCard, meta);
+            meta.prefWrapLengthProperty().bind(bubble.prefWidthProperty().subtract(28));
+            reactions.prefWrapLengthProperty().bind(bubble.prefWidthProperty().subtract(28));
+            bubble.getChildren().addAll(author, references, content, rich, previewBox, fileCard, voiceCard, reactions, meta);
             bubble.setMinWidth(0);
+            bubble.setMinHeight(Region.USE_PREF_SIZE);
+            reactions.setMinHeight(Region.USE_PREF_SIZE);
+            meta.setMinHeight(Region.USE_PREF_SIZE);
             bubble.setMaxWidth(javafx.scene.layout.Region.USE_PREF_SIZE);
             bubble.prefWidthProperty().bind(javafx.beans.binding.Bindings.max(120.0,
-                    widthProperty().multiply(0.72).subtract(22)));
+                    javafx.beans.binding.Bindings.min(920, layoutWidth.multiply(history?.93:.83).subtract(8))));
+            // Compute height against the intended row width rather than the previous reused cell's width.
+            rich.prefWidthProperty().bind(bubble.prefWidthProperty().subtract(28));
+            rich.setMinWidth(0);
             content.setMaxWidth(Double.MAX_VALUE);
             row.getChildren().add(bubble);
             setContentDisplay(ContentDisplay.GRAPHIC_ONLY);
+        }
+
+        @Override protected double computePrefHeight(double width) {
+            if (getGraphic() != row) return super.computePrefHeight(width);
+            return snappedTopInset() + row.prefHeight(layoutWidth.get()) + snappedBottomInset();
         }
 
         @Override
@@ -1021,7 +1337,11 @@ public final class MainController implements AutoCloseable {
             super.updateItem(line, empty);
             getStyleClass().removeIf(style -> style.startsWith("msg-"));
             setText(null);
+            var previous=this.line;
             this.line = empty ? null : line;
+            if (line!=null && line.hasAttachment() && line.attachment().voice() &&
+                    (previous==null || !previous.hasAttachment() || previous.attachment().attachmentId()!=line.attachment().attachmentId()) &&
+                    player.currentProperty().get()!=line.attachment().attachmentId()) voiceSpeed.setValue("1×");
             bindTransfer(this.line == null || !this.line.hasAttachment() || active == null ? null : active.transfer(this.line.attachment().attachmentId()));
             if (empty || line == null) { setGraphic(null); receipt.setTooltip(null); return; }
             boolean own = line.kind() == ChatLine.Kind.OWN || line.kind() == ChatLine.Kind.PRIVATE_OUT;
@@ -1029,22 +1349,25 @@ public final class MainController implements AutoCloseable {
             row.setAlignment(notice ? javafx.geometry.Pos.CENTER : own ? javafx.geometry.Pos.CENTER_RIGHT : javafx.geometry.Pos.CENTER_LEFT);
             bubble.getStyleClass().setAll("message-bubble", notice ? (line.kind() == ChatLine.Kind.ERROR ? "bubble-error" : "bubble-system") : own ? "bubble-own" : "bubble-incoming");
             author.setText(line.sender());
-            author.setVisible(!own && !notice && !line.sender().isBlank());
+            author.setVisible((history || !own) && !notice && !line.sender().isBlank());
             author.setManaged(author.isVisible());
             ConversationActions.renderReferences(references, line);
-            content.setText(line.body());
-            content.setVisible(!line.hasAttachment()); content.setManaged(content.isVisible());
+            EmojiPalette.render(content,rich,line.hasAttachment()?"":line.body());
+            if(line.hasAttachment()){content.setVisible(false);content.setManaged(false);}
             drawAttachment();
-            time.setText(line.timeText());
+            boolean updated=previous!=null && previous.messageId()==line.messageId() && !previous.reactions().equals(line.reactions());
+            EmojiPalette.reactions(reactions,line.reactions(),updated);
+            time.setText(line.timeText()+(line.edited()?" · edited":"")+(line.pinned()?" · pinned":""));
             String state = own ? line.receipt() : "";
+            if ("Awaiting delivery".equals(state)) state="Pending delivery";
             String glyph = switch (state) {
-                case "Accepted", "Awaiting delivery" -> "✓";
+                case "Accepted", "Pending delivery" -> "✓";
                 case "Delivered", "Read" -> "✓✓";
                 case "Partially delivered" -> "✓·";
                 case "Partially read" -> "✓✓·";
                 default -> "";
             };
-            receipt.setText(glyph);
+            receipt.setText(glyph.isEmpty()?"":glyph+"  "+state);
             receipt.setVisible(!glyph.isEmpty());
             receipt.setManaged(receipt.isVisible());
             receipt.getStyleClass().setAll("label", "bubble-receipt", state.equals("Read") ? "receipt-read" : "receipt-neutral");
@@ -1057,15 +1380,15 @@ public final class MainController implements AutoCloseable {
 
         private void bindTransfer(Transfer next) {
             if (transfer != null) {
-                transfer.progressProperty().removeListener(attachmentChanged);
-                transfer.phaseProperty().removeListener(attachmentChanged);
-                transfer.detailProperty().removeListener(attachmentChanged);
+                transfer.progressProperty().removeListener(weakAttachment);
+                transfer.phaseProperty().removeListener(weakAttachment);
+                transfer.detailProperty().removeListener(weakAttachment);
             }
             transfer = next;
             if (next != null) {
-                next.progressProperty().addListener(attachmentChanged);
-                next.phaseProperty().addListener(attachmentChanged);
-                next.detailProperty().addListener(attachmentChanged);
+                next.progressProperty().addListener(weakAttachment);
+                next.phaseProperty().addListener(weakAttachment);
+                next.detailProperty().addListener(weakAttachment);
             }
         }
 
@@ -1077,15 +1400,34 @@ public final class MainController implements AutoCloseable {
             boolean picture = AccountContext.isImage(file);
             previewBox.setVisible(picture); previewBox.setManaged(picture);
             if (file == null) return;
+            String lower=file.fileName().toLowerCase(Locale.ROOT);
+            openFile.setVisible(history && (picture || lower.endsWith(".pdf") || lower.endsWith(".txt")));
+            openFile.setManaged(openFile.isVisible());
             if (picture) drawPreview(file);
             fileBadge.setVisible(!picture || preview.getImage() == null); fileBadge.setManaged(fileBadge.isVisible());
             boolean running = transfer != null && transfer.running();
             boolean online = active != null && active.filesSupported();
             if (isVoice) {
                 boolean mine = player.currentProperty().get() == file.attachmentId();
+                var gc=wave.getGraphicsContext2D();gc.clearRect(0,0,wave.getWidth(),wave.getHeight());
+                double[] peaks=mine?player.waveformProperty().get():new double[0];gc.setFill(javafx.scene.paint.Color.web("#269568"));
+                for(int i=0;i<peaks.length;i++){double h=Math.max(2,peaks[i]*wave.getHeight());double x=i*wave.getWidth()/peaks.length;gc.fillRect(x,(wave.getHeight()-h)/2,Math.max(1,wave.getWidth()/peaks.length-1),h);}
+                wave.setVisible(peaks.length>0);wave.setManaged(wave.isVisible());
                 boolean loading = active != null && active.voiceLoading(file.attachmentId());
-                playButton.setText(mine && player.playingProperty().get() ? "❚❚" : running || loading ? "…" : "▶");
-                playButton.setDisable(running || !online || active.voiceLoading(file.attachmentId()));
+                boolean seeking = mine && player.readyProperty().get() && !running;
+                voiceProgress.setCursor(seeking ? javafx.scene.Cursor.HAND : javafx.scene.Cursor.DEFAULT);
+                wave.setCursor(seeking ? javafx.scene.Cursor.HAND : javafx.scene.Cursor.DEFAULT);
+                voiceSpeed.setDisable(running || loading || (mine && !player.readyProperty().get()));
+                if (mine) {
+                    String rate = java.math.BigDecimal.valueOf(player.playbackSpeedProperty().get()).stripTrailingZeros().toPlainString() + "×";
+                    if (!rate.equals(voiceSpeed.getValue())) voiceSpeed.setValue(rate);
+                }
+                String symbol=mine && player.playingProperty().get()
+                        ? "M0 0 H5 V16 H0 Z M9 0 H14 V16 H9 Z"
+                        : running || loading ? "M0 0 h4 v4 h-4 Z M7 0 h4 v4 h-4 Z M14 0 h4 v4 h-4 Z"
+                        : "M1 0 L15 8 L1 16 Z";
+                if(!symbol.equals(playSymbol.getContent()))playSymbol.setContent(symbol);
+                playButton.setDisable(running || !online || loading || (mine && !player.readyProperty().get()));
                 voiceProgress.setProgress(running ? transfer.progressProperty().get() : mine ? player.positionProperty().get() : 0);
                 String length = UiText.duration(file.durationMs());
                 voiceTime.setText(running ? transfer.detailProperty().get() : loading ? "Checking voice…"
@@ -1100,6 +1442,8 @@ public final class MainController implements AutoCloseable {
             String extension = dot > 0 && name.length() - dot <= 5 ? name.substring(dot + 1).toUpperCase(Locale.ROOT) : "FILE";
             fileBadge.setText(extension);
             fileName.setText(name);
+            fileName.setTooltip(new Tooltip(name));
+            openFile.setDisable(!online || running);
             String size = UiText.size(file.size());
             fileMeta.setText(transfer == null ? size : size + " · " + transfer.detailProperty().get());
             fileMeta.getStyleClass().remove("transfer-failed");
@@ -1169,10 +1513,11 @@ public final class MainController implements AutoCloseable {
         private void openImage() {
             if (line == null || !line.hasAttachment() || active == null) return;
             var file = line.attachment(); var account = active; long epoch = mediaEpoch;
+            var owner=getScene().getWindow();
             account.imageFile(line, true).whenComplete((path, error) -> {
                 if (active != account || !account.online() || epoch != mediaEpoch) return;
                 if (error != null) ConversationActions.error("Cannot open the image", UiText.describe(unwrap(error)));
-                else ImageViewer.show(messagesList.getScene().getWindow(), file, path);
+                else if(owner.isShowing()) ImageViewer.show(owner, file, path);
             });
         }
 
@@ -1188,31 +1533,72 @@ public final class MainController implements AutoCloseable {
             throw new UnsupportedOperationException("Future upgrade: open a downloaded video in the system player");
         }
 
+        private void openDocument() {
+            if(line==null || !line.hasAttachment() || active==null || !active.filesSupported()) return;
+            if(AccountContext.isImage(line.attachment())) {openImage();return;}
+            var owner=getScene().getWindow();
+            var source=line; var account=active; long epoch=mediaEpoch;
+            var loading=account.document(source);
+            bindTransfer(account.transfer(source.attachment().attachmentId()));
+            drawAttachment();
+            loading.whenComplete((path,failure)->{
+                if(epoch!=mediaEpoch || active!=account || !account.online() || !owner.isShowing()) return;
+                if(source==line){bindTransfer(null);drawAttachment();}
+                if(failure!=null) { ConversationActions.error("Cannot open file",UiText.describe(failure));return; }
+                java.util.concurrent.CompletableFuture.runAsync(()->{
+                    try {
+                        if(path.toString().endsWith(".pdf")) try(var stream=java.nio.file.Files.newInputStream(path)){
+                            if(!java.util.Arrays.equals(stream.readNBytes(5),labnet.Frame.bytes("%PDF-")))
+                                throw new java.io.IOException("Not a PDF");
+                        }
+                        java.awt.Desktop.getDesktop().open(path.toFile());
+                    } catch(Exception error){ throw new java.util.concurrent.CompletionException(error); }
+                }).exceptionally(error->{
+                    javafx.application.Platform.runLater(()->{
+                        if(epoch==mediaEpoch && owner.isShowing()) ConversationActions.error("Cannot open document","Check the file type and default viewer, or choose Download.");
+                    });return null;
+                });
+            });
+        }
+
         private void fileAction() {
             if (line == null || !line.hasAttachment() || active == null) return;
             if (transfer != null && transfer.running()) { transfer.cancel(); return; }
             var chooser = new FileChooser();
             chooser.setTitle(line.attachment().voice() ? "Save voice message" : "Save file");
             ConversationActions.configureSaveChooser(chooser, line.attachment().fileName().replaceAll("[<>:\"/\\\\|?*]", "_"));
+            var source=line;var account=active;long epoch=mediaEpoch;
             var target = chooser.showSaveDialog(getScene().getWindow());
-            if (target == null) return;
+            if (target == null || account!=active || source!=line || epoch!=mediaEpoch || !account.filesSupported()) return;
             bindTransfer(active.download(line, target.toPath()));
             drawAttachment();
         }
 
+        private void seekVoice(double x, double width) {
+            if (line != null && line.hasAttachment() && line.attachment().voice()
+                    && player.currentProperty().get() == line.attachment().attachmentId()
+                    && player.readyProperty().get() && (transfer == null || !transfer.running()) && width > 0) {
+                player.seek(x / width);
+            }
+        }
+
+        private double playbackRate(){return Double.parseDouble(voiceSpeed.getValue().replace("×",""));}
         private void play() {
             if (line == null || !line.hasAttachment() || active == null) return;
             var account = active;
             long id = line.attachment().attachmentId();
-            if (player.currentProperty().get() == id) { player.toggle(id, null); return; }
-            var target = line; long epoch = mediaEpoch;
+            if (player.currentProperty().get() == id) { playbackRequest++; player.toggle(id, null); return; }
+            var target = line; long epoch = mediaEpoch, request = ++playbackRequest;
+            double requestedRate=playbackRate();
             var loading = account.voiceFile(line);
             bindTransfer(account.transfer(id));
             drawAttachment();
             loading.whenComplete((file, error) -> {
                 if (active != account || !account.online() || epoch != mediaEpoch) return;
-                if (error != null) ConversationActions.error("Cannot play the voice message", UiText.describe(error));
-                else player.toggle(id, file);
+                if (request==playbackRequest) {
+                    if (error != null) ConversationActions.error("Cannot play the voice message", UiText.describe(error));
+                    else player.toggle(id,file,requestedRate);
+                }
                 if (line == target) { bindTransfer(account.transfer(id)); drawAttachment(); }
             });
         }

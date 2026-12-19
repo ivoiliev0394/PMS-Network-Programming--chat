@@ -248,6 +248,19 @@ public final class NotificationRepository {
         return out;
     }
 
+    public List<Directed> forCall(Connection c,long chat,long actor,String name,Collection<String> recipients)throws SQLException {
+        var ids=new ArrayList<Long>();
+        try(var q=query(c,"SELECT id FROM users WHERE username=ANY(?) AND id<>?",c.createArrayOf("varchar",recipients.toArray()),actor);var rs=q.executeQuery()) {
+            while(rs.next())ids.add(rs.getLong(1));
+        }
+        if(ids.isEmpty())return List.of();var out=new ArrayList<Directed>();var settings=settings(c,ids);
+        for(Target target:targets(c,ids,chat)) {
+            Alert alert=decide(target,setting(settings,target,Notification.CALL_INVITE),false);
+            if(alert!=null)notify(c,out,target,Notification.CALL_INVITE,chat,null,actor,name,"Incoming call",alert,false);
+        }
+        return out;
+    }
+
     /** GROUP_CHANGE (stored) for everybody affected except the user who made the change. */
     public List<Directed> forGroup(Connection c, Long chat, long actor, String text, Collection<String> recipients) throws SQLException {
         var ids = new ArrayList<Long>();

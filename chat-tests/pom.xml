@@ -28,6 +28,12 @@
         <groupId>org.codehaus.mojo</groupId>
         <artifactId>exec-maven-plugin</artifactId>
         <executions>
+          <execution><id>recording-and-key-rotation</id><phase>test</phase><goals><goal>java</goal></goals><configuration><mainClass>labnet.demo.RecordingAndRotationDemo</mainClass></configuration></execution>
+          <execution><id>voice-waveform-and-media-metrics</id><phase>test</phase><goals><goal>java</goal></goals><configuration><mainClass>labnet.demo.VoiceAndMetricsDemo</mainClass></configuration></execution>
+          <execution>
+            <id>step11-media-security</id><phase>test</phase><goals><goal>java</goal></goals>
+            <configuration><mainClass>labnet.demo.Step11MediaDemo</mainClass></configuration>
+          </execution>
           <execution>
             <id>backlog-checks</id><phase>test</phase><goals><goal>java</goal></goals>
             <configuration><mainClass>labnet.demo.BacklogDemo</mainClass></configuration>
@@ -99,6 +105,13 @@
           <execution>
             <id>presence-notification-checks</id><phase>test</phase><goals><goal>java</goal></goals>
             <configuration><mainClass>labnet.demo.PresenceDemo</mainClass></configuration>
+          </execution>
+          <execution>
+            <id>nep-completion-db</id><phase>test</phase><goals><goal>java</goal></goals><configuration><mainClass>labnet.demo.NEPCompletionDbDemo</mainClass></configuration>
+          </execution>
+          <execution>
+            <id>step11-acceptance-checks</id><phase>test</phase><goals><goal>java</goal></goals>
+            <configuration><mainClass>labnet.demo.Step11AcceptanceDemo</mainClass></configuration>
           </execution>
         </executions>
       </plugin>

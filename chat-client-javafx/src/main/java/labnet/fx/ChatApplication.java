@@ -30,10 +30,7 @@ public final class ChatApplication extends Application {
         java.util.Locale.setDefault(java.util.Locale.ENGLISH);
         try { names = new DemoKeys().accounts(); }
         catch (IOException unreadable) { /* keep ana, boris and iva */ }
-        try {
-            remembered=java.util.Arrays.stream(java.util.prefs.Preferences.userNodeForPackage(ChatApplication.class).get("accounts", "").split(","))
-                    .filter(labnet.Frame::validName).filter(n->!n.equals("server")).distinct().limit(20).toList();
-        } catch (RuntimeException unavailable) { /* local preference storage is optional */ }
+        remembered = SavedAccounts.load();
     }
 
     @Override
@@ -51,10 +48,10 @@ public final class ChatApplication extends Application {
             throw new IllegalArgumentException("Unexpected controller " + type);
         });
         Parent content = loader.load();
-        Scene scene = new Scene(content, 1100, 720);
+        Scene scene = new Scene(content, 1160, 760);
         FontScale.style(scene);   // the theme; the account's font size is added when it is shown
 
-        stage.setTitle("PMS Chat");
+        Leafgram.install(stage);
         stage.setMinWidth(940);
         stage.setMinHeight(600);
         stage.setScene(scene);
@@ -65,9 +62,6 @@ public final class ChatApplication extends Application {
     public void stop() {
         if (controller != null) controller.close();   // voice player and a running recording
         if (accounts != null) {
-            if(accounts.real()) try {
-                java.util.prefs.Preferences.userNodeForPackage(ChatApplication.class).put("accounts",String.join(",",accounts.accounts().stream().map(labnet.fx.model.AccountContext::name).toList()));
-            } catch(RuntimeException unavailable) { /* credentials are never persisted */ }
             accounts.close();
         }   // closes the sockets without waiting
     }

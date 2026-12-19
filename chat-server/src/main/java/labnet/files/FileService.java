@@ -57,7 +57,7 @@ public final class FileService implements AutoCloseable {
     /** A finished upload that was not sent in a message within this time is deleted. */
     public static final int UNSENT_MINUTES = 60;
     private static final int IO_THREADS = 2, IO_QUEUE = 64;
-    private static final Set<String> START_FIELDS = Set.of("type", "fileName", "contentType", "size", "sha256", "voice"),
+    private static final Set<String> START_FIELDS = Set.of("type", "fileName", "contentType", "size", "sha256", "voice", "resumable", "operationId"),
             UPLOAD_FIELDS = Set.of("type", "uploadId"), OPEN_FIELDS = Set.of("type", "attachmentId");
 
     private enum State { RECEIVING, FINISHING, CLOSED }
@@ -65,7 +65,8 @@ public final class FileService implements AutoCloseable {
     /** An upload in progress. Disk writes to it are serialized by its monitor. */
     private final class Upload {
         final long id;
-        final Room.Peer peer;
+        volatile Room.Peer peer;
+        final UUID resumeKey,operationId;final String fingerprint;
         final String owner, fileName, storage, sha256;
         final long size;
         final boolean voice;
@@ -76,19 +77,20 @@ public final class FileService implements AutoCloseable {
         volatile long touched = System.nanoTime();
 
         Upload(long id, Room.Peer peer, String owner, String fileName, String storage, long size, String sha256,
-               boolean voice) throws IOException {
+               boolean voice,boolean resumable,UUID operationId,String fingerprint) throws IOException {
             this.id = id; this.peer = peer; this.owner = owner; this.fileName = fileName; this.storage = storage;
-            this.size = size; this.sha256 = sha256; this.voice = voice;
+            this.size = size; this.sha256 = sha256; this.voice=voice;this.resumeKey=resumable?UUID.randomUUID():null;this.operationId=operationId;this.fingerprint=fingerprint;
             parts = (int) ((size + PART_BYTES - 1) / PART_BYTES);
-            channel = FileChannel.open(partFile(storage), StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE);
+            channel=FileChannel.open(partFile(storage),StandardOpenOption.CREATE_NEW,StandardOpenOption.WRITE);
+            try{labnet.media.PrivateFiles.file(partFile(storage));}catch(IOException failure){channel.close();throw failure;}
         }
 
         int partLength(int part) {
             return part < parts - 1 ? PART_BYTES : (int) (size - (long) (parts - 1) * PART_BYTES);
         }
 
-        synchronized void write(int part, byte[] body, int offset, int length) throws IOException {
-            if (state != State.RECEIVING) throw refuse("UPLOAD_NOT_FOUND");
+        synchronized void write(Room.Peer actor,int part, byte[] body, int offset, int length) throws IOException {
+            if (state != State.RECEIVING || peer!=actor) throw refuse("UPLOAD_NOT_FOUND");
             var bytes = ByteBuffer.wrap(body, offset, length);
             long position = (long) part * PART_BYTES;
             while (bytes.hasRemaining()) position += channel.write(bytes, position);
@@ -141,7 +143,7 @@ public final class FileService implements AutoCloseable {
         this.root = root.toAbsolutePath();
         this.store = store;
         this.db = db;
-        try { Files.createDirectories(this.root); }
+        try { labnet.media.PrivateFiles.directory(this.root); }
         catch (IOException failure) { throw new UncheckedIOException("Cannot create the file directory", failure); }
         // Queued before any connection is accepted, so it runs before the first new upload on the single writer.
         store.write(s -> db.abandonUploads()).thenAccept(this::deleteStored).exceptionally(failure -> {
@@ -166,6 +168,7 @@ public final class FileService implements AutoCloseable {
         try {
             return switch (request.path("type").asText()) {
                 case "FILE_UPLOAD_START" -> start(peer, id, request);
+                case "FILE_UPLOAD_RESUME" -> resume(peer,id,request);
                 case "FILE_UPLOAD_FINISH" -> finish(peer, id, request);
                 case "FILE_UPLOAD_CANCEL" -> cancel(peer, id, request);
                 case "FILE_DOWNLOAD_OPEN" -> open(peer, id, request);
@@ -184,26 +187,58 @@ public final class FileService implements AutoCloseable {
         JsonNode voiceField = n.get("voice");
         require(voiceField == null || voiceField.isBoolean(), "BAD_PAYLOAD");
         boolean voice = voiceField != null && voiceField.booleanValue();
+        require(!n.has("resumable")||n.path("resumable").isBoolean(),"BAD_PAYLOAD");boolean resumable=n.path("resumable").asBoolean();
         require(sha256 != null && sha256.matches("[0-9a-f]{64}"), "BAD_PAYLOAD");
         require(size <= MAX_FILE_BYTES, "FILE_TOO_LARGE");
         require(!voice || Wav.CONTENT_TYPE.equals(contentType), "BAD_VOICE");
+        final UUID operation;final String fingerprint;
+        if(n.has("operationId")){String raw=text(n.get("operationId"));require(raw!=null,"BAD_PAYLOAD");try{operation=UUID.fromString(raw);require(operation.toString().equalsIgnoreCase(raw),"BAD_PAYLOAD");}catch(IllegalArgumentException ex){throw refuse("BAD_PAYLOAD");}fingerprint=labnet.db.OperationJournal.fingerprint(n);}
+        else{operation=null;fingerprint=null;}
+        String owner=peer.name,storage=UUID.randomUUID().toString();
+        if(operation!=null)for(Upload existing:uploads.values())if(owner.equals(existing.owner)&&operation.equals(existing.operationId)){
+            require(fingerprint.equals(existing.fingerprint),"CLIENT_ID_CONFLICT");return answer(peer,id,onDisk(()->reopenStart(peer,id,existing)));
+        }
         reserve(peer);
-        String owner = peer.name, storage = UUID.randomUUID().toString();
-        var work = store.write(s -> db.startUpload(owner, fileName, contentType, size, sha256, storage))
-                .handle((uploadId, failure) -> {
-                    if (failure != null) { release(peer); return CompletableFuture.<Frame>failedFuture(failure); }
-                    return onDisk(() -> {
-                        var upload = new Upload(uploadId, peer, owner, fileName, storage, size, sha256, voice);
-                        uploads.put(uploadId, upload);
-                        return reply(id, JsonCodec.object("FILE_UPLOAD_READY").put("uploadId", uploadId)
-                                .put("partBytes", PART_BYTES).put("parts", upload.parts));
-                    }).whenComplete((ok, diskFailure) -> {
-                        if (diskFailure != null) { release(peer); markFailed(uploadId, storage); }
-                    });
-                }).thenCompose(Function.identity());
-        return answer(peer, id, work);
+        var work=store.write(s->db.startUpload(owner,fileName,contentType,size,sha256,storage,operation,fingerprint))
+            .handle((started,failure)->{
+                if(failure!=null){release(peer);return CompletableFuture.<Frame>failedFuture(failure);}
+                if(!started.fresh()){
+                    release(peer);
+                    if("READY".equals(started.status()))return store.read(s->db.finishedUpload(owner,started.id())).thenApply(ready->reply(id,done(ready.id(),ready.fileName(),ready.size(),ready.sha256(),ready.durationMs())));
+                    if(!"UPLOADING".equals(started.status()))return CompletableFuture.<Frame>failedFuture(refuse("UPLOAD_RESTART_REQUIRED"));
+                    Upload existing=uploads.get(started.id());if(existing==null)return CompletableFuture.<Frame>failedFuture(refuse("BUSY"));
+                    return onDisk(()->reopenStart(peer,id,existing));
+                }
+                return onDisk(()->{
+                    long reserved=uploads.values().stream().mapToLong(u->u.size).sum();
+                    require(Files.getFileStore(root).getUsableSpace()>size+reserved+100L*1024*1024,"FILE_DISK_SPACE");
+                    var upload=new Upload(started.id(),peer,owner,fileName,storage,size,sha256,voice,resumable,operation,fingerprint);
+                    uploads.put(started.id(),upload);if(peer.retired()){if(resumable)detach(upload,peer);else abort(upload);}return reply(id,uploadReady(upload));
+                }).whenComplete((ok,diskFailure)->{if(diskFailure!=null){release(peer);markFailed(started.id(),storage);}});
+            }).thenCompose(Function.identity());
+        return answer(peer,id,work);
+    }
+    private Frame reopenStart(Room.Peer peer,long id,Upload upload){
+        synchronized(upload){require(upload.state==State.RECEIVING&&!peer.retired(),"BUSY");
+            if(upload.peer!=peer){require(upload.peer==null&&upload.resumeKey!=null,"BUSY");attach(peer);upload.peer=peer;}
+            upload.touched=System.nanoTime();return reply(id,uploadReady(upload));}
     }
 
+    private ObjectNode uploadReady(Upload upload){
+        synchronized(upload){var out=JsonCodec.object("FILE_UPLOAD_READY").put("uploadId",upload.id).put("partBytes",PART_BYTES).put("parts",upload.parts);
+            if(upload.resumeKey!=null){out.put("resumeKey",upload.resumeKey.toString());var parts=out.putArray("received");upload.received.stream().forEach(parts::add);}
+            return out;}
+    }
+    private CompletableFuture<Boolean> resume(Room.Peer peer,long id,JsonNode n){
+        require(JsonCodec.onlyFields(n,Set.of("type","uploadId","resumeKey","sha256")),"BAD_PAYLOAD");
+        long uploadId=positive(n.get("uploadId"));Upload upload=uploads.get(uploadId);
+        require(upload!=null&&upload.resumeKey!=null&&upload.owner.equals(peer.name)&&upload.resumeKey.toString().equals(text(n.get("resumeKey")))&&upload.sha256.equals(text(n.get("sha256"))),"UPLOAD_NOT_FOUND");
+        synchronized(upload){
+            require(upload.state==State.RECEIVING&&!peer.retired(),"BUSY");
+            if(upload.peer!=peer){require(upload.peer==null,"BUSY");attach(peer);upload.peer=peer;}
+            upload.touched=System.nanoTime();return answer(peer,id,CompletableFuture.completedFuture(reply(id,uploadReady(upload))));
+        }
+    }
     /** FILE_PART: {@code uploadId (8) | part (4) | bytes}. Reply OK; the client counts the progress from these. */
     public CompletableFuture<Boolean> part(Room.Peer peer, long id, byte[] body) {
         if (body.length <= Long.BYTES + Integer.BYTES) return answer(peer, id, CompletableFuture.failedFuture(refuse("BAD_PAYLOAD")));
@@ -215,7 +250,7 @@ public final class FileService implements AutoCloseable {
         if (part < 0 || part >= upload.parts || length != upload.partLength(part))
             return answer(peer, id, CompletableFuture.failedFuture(refuse("FILE_PART_INVALID")));
         return answer(peer, id, onDisk(() -> {
-            upload.write(part, body, Long.BYTES + Integer.BYTES, length);
+            upload.write(peer,part, body, Long.BYTES + Integer.BYTES, length);
             return new Frame(OK, id, EMPTY);
         }));
     }
@@ -231,7 +266,7 @@ public final class FileService implements AutoCloseable {
                     reply(id, done(ready.id(), ready.fileName(), ready.size(), ready.sha256(), ready.durationMs()))));
         }
         synchronized (upload) {
-            require(upload.state == State.RECEIVING, "BUSY");   // FINISH is already running: ask again later
+            require(upload.state == State.RECEIVING && upload.peer==peer, "BUSY");   // FINISH is already running: ask again later
             require(upload.received.cardinality() == upload.parts, "FILE_INCOMPLETE");
             upload.state = State.FINISHING;
         }
@@ -240,7 +275,7 @@ public final class FileService implements AutoCloseable {
                 .handle((voice, failure) -> {
                     synchronized (upload) { upload.state = State.CLOSED; }
                     uploads.remove(upload.id);
-                    release(upload.peer);
+                    releaseUpload(upload.peer);
                     if (failure != null) {
                         markFailed(upload.id, upload.storage);
                         throw new CompletionException(failure);
@@ -262,7 +297,7 @@ public final class FileService implements AutoCloseable {
     private CompletableFuture<Boolean> cancel(Room.Peer peer, long id, JsonNode n) {
         require(JsonCodec.onlyFields(n, UPLOAD_FIELDS), "BAD_PAYLOAD");
         Upload upload = uploads.get(positive(n.get("uploadId")));
-        if (upload != null && upload.peer == peer) abort(upload);
+        if (upload != null) synchronized(upload){if(upload.peer==peer)abort(upload);}
         return answer(peer, id, CompletableFuture.completedFuture(reply(id, JsonCodec.object("OK"))));
     }
 
@@ -316,9 +351,16 @@ public final class FileService implements AutoCloseable {
     /** The connection closed (Room.leave): its uploads stop and its download grants end. */
     public void disconnected(Room.Peer peer) {
         synchronized (grants) { grants.remove(peer); }
-        for (Upload upload : uploads.values()) if (upload.peer == peer) abort(upload);
+        for (Upload upload : uploads.values()) if (upload.peer == peer) {if(upload.resumeKey!=null)detach(upload,peer);else abort(upload);}
     }
 
+    /** Keep the global slot reserved while detached; a client cannot evade MAX_UPLOADS by disconnecting. */
+    private void detach(Upload upload,Room.Peer peer){
+        synchronized(upload){if(upload.peer!=peer||upload.state!=State.RECEIVING)return;upload.peer=null;upload.touched=System.nanoTime();synchronized(this){removePeerSlot(peer);}}
+    }
+    private synchronized void attach(Room.Peer peer){int mine=slots.getOrDefault(peer,0);require(mine<UPLOADS_PER_CONNECTION,"UPLOAD_LIMIT");slots.put(peer,mine+1);}
+    private void removePeerSlot(Room.Peer peer){if(peer==null)return;int mine=slots.getOrDefault(peer,0);if(mine<=1)slots.remove(peer);else slots.put(peer,mine-1);}
+    private synchronized void releaseUpload(Room.Peer peer){removePeerSlot(peer);slotsTotal--;}
     // ---------------------------------------------------------------- cleanup
 
     private void abort(Upload upload) {
@@ -327,7 +369,7 @@ public final class FileService implements AutoCloseable {
             upload.state = State.CLOSED;
         }
         uploads.remove(upload.id);
-        release(upload.peer);
+        releaseUpload(upload.peer);
         try { upload.channel.close(); } catch (IOException ignored) { /* the file is deleted below */ }
         markFailed(upload.id, upload.storage);
     }

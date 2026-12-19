@@ -112,6 +112,7 @@ public final class AccountContext implements ChatService.Listener {
     public boolean canSend(String key) { return online() && (!realAccount() || (outboxReady && sendable.contains(key))); }
     private final Map<UUID,ObjectNode> failed = new LinkedHashMap<>();
     private final Map<UUID,ChatLine> retryNotices = new HashMap<>();
+    private final Map<UUID,String> retryReasons = new HashMap<>();
     private final Set<UUID> sending = new HashSet<>();
     private UUID outboxScope;
     private final StringProperty ownPhoto = new SimpleStringProperty();
@@ -135,6 +136,9 @@ public final class AccountContext implements ChatService.Listener {
     private final Set<Long> receiptEligible=new HashSet<>();
     private final Map<Long,Boolean> confirmedAcks=new HashMap<>();
     private int refreshRun;
+    private long eventCursor=-1;
+    private UUID eventScope;
+    private int syncRun;
     private boolean refreshing, refreshAgain;
     private String requestedChat;
     private int historyRun;   // the history loading of the latest connection; an older one stops
@@ -171,6 +175,26 @@ public final class AccountContext implements ChatService.Listener {
         unreadSync.setOnFinished(e -> refreshUnread());
     }
 
+    private java.util.function.Consumer<JsonNode> callHandler=event->{};
+    public void setCallHandler(java.util.function.Consumer<JsonNode> handler){callHandler=java.util.Objects.requireNonNull(handler);}
+    public boolean callsSupported(){return online()&&realAccount()&&service.mediaPort()>0;}
+    @Override public void callEvent(JsonNode event){if(!closed)callHandler.accept(event);}
+    private record Activity(String kind,long expires){}
+    private final Map<Long,Map<String,Activity>> activities=new HashMap<>();
+    @Override public void activity(long chatId,String user,String kind){
+        if(!online()||chatId<=0||user.equals(name)||!labnet.Frame.validName(user))return;
+        var people=activities.computeIfAbsent(chatId,k->new HashMap<>());
+        if("STOP".equals(kind))people.remove(user);
+        else if(Set.of("TYPING","RECORDING").contains(kind))people.put(user,new Activity(kind,System.nanoTime()+6_000_000_000L));
+    }
+    public String activityText(String chat){
+        long now=System.nanoTime();for(var people:activities.values())people.values().removeIf(a->a.expires()<now);
+        activities.values().removeIf(Map::isEmpty);
+        var people=activities.get(chatId(chat));if(people==null)return "";
+        return people.entrySet().stream().sorted(Map.Entry.comparingByKey()).limit(3).map(e->e.getKey()+("RECORDING".equals(e.getValue().kind())?" is recording…":" is typing…")).collect(java.util.stream.Collectors.joining(" · "));
+    }
+    public void signalActivity(String chat,String kind){if(online()&&realAccount()&&chatId(chat)>0&&canSend(chat))operation(JsonCodec.object("CHAT_ACTIVITY").put("chatId",chatId(chat)).put("activity",kind));}
+
     public boolean realAccount() { return service.realAccount(); }
     public void connect() { connect(null, false); }
     /**
@@ -178,10 +202,7 @@ public final class AccountContext implements ChatService.Listener {
      * window that started it (MainController), not as a line in the chat.
      */
     public CompletableFuture<Void> connect(byte[] password, boolean register) {
-        var signedIn = service.connect(password, register).thenRun(() -> {
-            if(realAccount()) loadOutbox();
-            else { refreshUsers(); loadHistory(); loadAccountState(); }
-        });
+        var signedIn = service.connect(password, register);
         signedIn.exceptionally(failure -> null);   // the status line shows the cause as well
         return signedIn;
     }
@@ -197,7 +218,7 @@ public final class AccountContext implements ChatService.Listener {
             catch(IllegalArgumentException invalid){status.set("Invalid outbox account scope");refreshUsers();loadHistory();loadAccountState();return;}
             if(!scope.equals(outboxScope)) {
                 for(UUID id:new ArrayList<>(retryNotices.keySet()))clearRetryNotice(id);
-                failed.clear(); sending.clear(); pending.set(0); attachmentLabels.clear(); acks.clear(); confirmedAcks.clear();
+                failed.clear(); retryReasons.clear(); sending.clear(); pending.set(0); attachmentLabels.clear(); acks.clear(); confirmedAcks.clear();
                 durableOutbox=new labnet.client.LocalOutbox(Path.of(".local","outbox").toAbsolutePath(),scope);
                 outboxScope=scope;
                 imageLoads.clear(); voiceLoads.clear(); downloads.clear();
@@ -210,6 +231,8 @@ public final class AccountContext implements ChatService.Listener {
                 });
             }
             scopeReady=true;
+            if(!scope.equals(eventScope)){eventScope=scope;eventCursor=-1;}
+            synchronizeEvents(++syncRun,0);
             for(long id:new ArrayList<>(receiptEligible))ack(id,false);
             readVisible();pumpAcks();
             var disk=durableOutbox;
@@ -218,15 +241,44 @@ public final class AccountContext implements ChatService.Listener {
             }).whenComplete((saved,failure)->javafx.application.Platform.runLater(()->{
                 if(closed||!online()||run!=outboxRun)return;
                 if(failure!=null)status.set("Saved retry queue unavailable; check .local/outbox before sending.");
-                else { saved.forEach(failed::putIfAbsent);outboxReady=true; if(!failed.isEmpty())status.set("Saved messages available in Retry sending");pumpAcks(); }
+                else { saved.forEach(failed::putIfAbsent);outboxReady=true; refreshRetry(); if(!failed.isEmpty())status.set("Saved messages available in Retry sending");pumpAcks(); }
                 refreshUsers();loadHistory();loadAccountState();
             }));
         });
     }
 
-    public void disconnect() { service.disconnect(); }
+    /** Journal contains only invalidations; the authoritative history/settings/contacts snapshots are loaded
+     * on every reconnect. The cursor proves which durable changes were missed, not replay of stale media. */
+    private void synchronizeEvents(int run,int pages){
+        if(closed||!online()||run!=syncRun||pages>42)return;
+        ObjectNode n=JsonCodec.object("SYNC_EVENTS");if(eventCursor<0)n.put("checkpoint",true);else n.put("afterEventId",eventCursor);
+        operation(n).whenComplete((reply,error)->{
+            if(closed||!online()||run!=syncRun)return;
+            if(error!=null){status.set("Event journal synchronization failed: "+UiText.describe(error));return;}
+            long next=reply.path("nextEventId").asLong(-1);if(next<0||reply.path("hasMore").asBoolean()&&next<=eventCursor){status.set("Invalid event cursor");return;}
+            eventCursor=next;
+            if(reply.path("hasMore").asBoolean())synchronizeEvents(run,pages+1);
+        });
+    }
+    public void disconnect() { for(var transfer:uploads)transfer.cancel();for(var transfer:downloads.values())transfer.cancel();service.disconnect(); }
 
-    public CompletableFuture<JsonNode> operation(ObjectNode request) { return service.operation(request); }
+    public CompletableFuture<JsonNode> operation(ObjectNode request) {
+        String type=request.path("type").asText();String cursor=switch(type){case "CHAT_LIST"->"beforeId";case "CATEGORIES"->"afterId";case "CONTACTS","BLOCKS","GROUP_MEMBERS","MESSAGE_DETAILS"->"afterName";default->null;};
+        if(cursor==null||request.has(cursor))return service.operation(request);
+        var result=new CompletableFuture<JsonNode>();collectPages(request,cursor,"MESSAGE_DETAILS".equals(type)?"receipts":"items",null,new ArrayList<>(),result,0);return result;
+    }
+    private void collectPages(ObjectNode request,String cursor,String field,ObjectNode first,List<JsonNode> values,CompletableFuture<JsonNode> done,int page){
+        if(page>=200){done.completeExceptionally(new IOException("List exceeds safe client limit; use narrower filters"));return;}
+        service.operation(request).whenComplete((reply,error)->{
+            if(error!=null){done.completeExceptionally(error);return;}
+            if(!(reply instanceof ObjectNode object)||!reply.path(field).isArray()){done.completeExceptionally(new IOException("Invalid list reply"));return;}
+            for(var item:reply.path(field))values.add(item);ObjectNode root=first==null?object.deepCopy():first;
+            if(reply.path("hasMore").asBoolean()){
+                var next=reply.get("nextCursor");if(next==null||next.equals(request.get(cursor))){done.completeExceptionally(new IOException("Invalid page cursor"));return;}
+                var nextRequest=request.deepCopy();nextRequest.set(cursor,next);collectPages(nextRequest,cursor,field,root,values,done,page+1);
+            }else{root.set(field,JsonCodec.tree(values));root.put("hasMore",false);root.remove("nextCursor");done.complete(root);}
+        });
+    }
     public String title(String key) { return chatTitles.getOrDefault(key, key); }
     public long chatId(String key) { return key != null && key.startsWith("#") ? Long.parseLong(key.substring(1)) : 0; }
     public void openChat(long id) { requestedChat = "#" + id; refreshUsers(); }
@@ -291,7 +343,24 @@ public final class AccountContext implements ChatService.Listener {
             add(EVERYONE, ChatLine.system("Server does not support history (protocol 1)"));
             return;
         }
-        loadHistory(null, 0, ++historyRun);
+        int run=++historyRun;
+        loadHistory(null, 0, run);
+        if(realAccount())loadPending(0,run);
+    }
+
+    private final javafx.animation.PauseTransition pendingHistoryDelay=new javafx.animation.PauseTransition(javafx.util.Duration.millis(250));
+    private void loadPending(long after,int run) {
+        if(closed||run!=historyRun||!online())return;
+        if(acks.size()>100){pendingHistoryDelay.setOnFinished(e->loadPending(after,run));pendingHistoryDelay.playFromStart();return;}
+        service.pendingHistory(after).whenComplete((page,error)->{
+            if(closed || run!=historyRun || !online())return;
+            if(error!=null){status.set("Offline synchronization failed: "+UiText.describe(error));return;}
+            for(var message:page.messages())store(message,false);
+            if(page.hasMore()&&!page.messages().isEmpty()) {
+                long next=page.messages().getLast().messageId();
+                if(next>after)loadPending(next,run);
+            }
+        });
     }
 
     /** One page, then the next older one while the server has more, the limit allows and we are online. */
@@ -312,6 +381,27 @@ public final class AccountContext implements ChatService.Listener {
     }
 
     /** Sends to everyone or to one user; the reply arrives later on the FX thread. */
+
+    // A compact, account-local trace makes transient queue states inspectable on fast links.
+    // No message body or token is recorded. Keep only the most recent attempt.
+    private final StringProperty lastSend = new SimpleStringProperty("");
+    private UUID lastClient;
+    private long lastMessage;
+    public ReadOnlyStringProperty lastSendProperty() { return lastSend; }
+
+    private void trace(UUID id,String stage) {
+        if ("Created".equals(stage)) {
+            lastClient=id; lastMessage=0;
+            lastSend.set("Created");
+        } else if (id!=null && id.equals(lastClient) && !lastSend.get().endsWith(stage)) {
+            lastSend.set(lastSend.get()+"  ›  "+stage);
+        }
+    }
+
+    private final IntegerProperty retryVersion = new SimpleIntegerProperty();
+    public ReadOnlyIntegerProperty retryVersionProperty() { return retryVersion; }
+    private void refreshRetry() { retryVersion.set(retryVersion.get()+1); }
+    public int retryCount() { return outboxReady ? Math.max(0,failed.size()-sending.size()) : 0; }
 
     public boolean outboxFull() { return realAccount() && failed.size()>=labnet.client.LocalOutbox.LIMIT; }
 
@@ -601,7 +691,7 @@ public final class AccountContext implements ChatService.Listener {
         }
         var transfer = new Transfer(voice ? "Voice message" : file.getFileName().toString(), Transfer.Direction.UPLOAD, 0);
         UUID uploadScope=outboxScope;
-        var handle = FileTransfer.upload(service, file, null, voice, transfer::progress);
+        var handle = FileTransfer.uploadResumable(service, file, null, voice, transfer::progress);
         transfer.attach(handle);
         uploads.add(transfer);
         handle.result().whenComplete((uploaded, error) -> {
@@ -619,7 +709,7 @@ public final class AccountContext implements ChatService.Listener {
                     .put("clientMessageId", UUID.randomUUID().toString()).put("attachmentId", uploaded.attachmentId());
             attachmentLabels.put(UUID.fromString(request.path("clientMessageId").asText()),
                     voice ? "Voice message" : uploaded.fileName());
-            submitReliable(request);
+            submitReliable(request, true);
         });
     }
 
@@ -638,9 +728,9 @@ public final class AccountContext implements ChatService.Listener {
         downloads.put(file.attachmentId(), transfer);
         var handle = FileTransfer.download(service, file.attachmentId(), target, transfer::progress, file.size(), file.sha256());
         transfer.attach(handle);
-        int run = refreshRun;
-        handle.result().whenComplete((saved, error) -> {
-            if(run != refreshRun) { transfer.fail("Connection changed"); return; }
+        long login=service.loginGeneration();
+        handle.result().whenComplete((saved,error)->{
+            if(login!=service.loginGeneration()){transfer.fail("Login changed");return;}
             if (error == null) { transfer.done("Saved to " + saved.getFileName()); status.set("File saved: " + saved.getFileName()); }
             else if (error instanceof CancellationException) { transfer.fail("Download cancelled"); downloads.remove(file.attachmentId(), transfer); status.set("Download cancelled"); }
             else { transfer.fail(UiText.describe(error)); status.set("Download failed: " + UiText.describe(error)); }
@@ -652,6 +742,38 @@ public final class AccountContext implements ChatService.Listener {
     private static boolean verified(Path path, ChatMessage.Attachment file) {
         return labnet.media.VerifiedFile.matches(path, file.size(), file.sha256());
     }
+    /** FILE_DOWNLOAD_OPEN and the existing download path check visibility, size and digest.
+     * Never hand an untrusted filename or an executable extension to the system shell. */
+    public CompletableFuture<Path> document(ChatLine line) {
+        var file=line.attachment();
+        String name=file.fileName().toLowerCase(Locale.ROOT);
+        String suffix=name.endsWith(".pdf")?".pdf":name.endsWith(".txt")?".txt":null;
+        long id=file.attachmentId();
+        if (suffix==null || !filesSupported() || !scopeReady || file.voice() ||
+                downloads.containsKey(id) && downloads.get(id).running())
+            return CompletableFuture.failedFuture(new IOException("Document unavailable"));
+        var result=new CompletableFuture<Path>();
+        long login=service.loginGeneration();
+        Path target=Path.of(".local","cache","documents",cacheScope(),UUID.randomUUID()+suffix).toAbsolutePath();
+        var transfer=new Transfer(file.fileName(),Transfer.Direction.DOWNLOAD,id);
+        downloads.put(id,transfer);
+        var handle=FileTransfer.download(service,id,target,transfer::progress,file.size(),file.sha256());
+        transfer.attach(handle);
+        handle.result().whenComplete((saved,error)->{
+            downloads.remove(id,transfer);
+            if(error!=null || login!=service.loginGeneration()) {
+                if(saved!=null) deleteQuietly(saved);
+                transfer.fail("Document unavailable");
+                result.completeExceptionally(error==null?new IOException("Login changed"):error);
+            } else {
+                saved.toFile().deleteOnExit();
+                transfer.done("Ready");
+                result.complete(saved);
+            }
+        });
+        return result;
+    }
+
     public boolean voiceLoading(long id) {
         var result = voiceLoads.get(id); return result != null && !result.isDone();
     }
@@ -672,7 +794,7 @@ public final class AccountContext implements ChatService.Listener {
             var handle = FileTransfer.download(service, id, cached, transfer::progress, voice.size(), voice.sha256());
             transfer.attach(handle);
             handle.result().whenComplete((saved,failed)-> {
-                if(run != refreshRun) { transfer.fail("Connection changed"); result.completeExceptionally(new IOException("Connection changed")); return; }
+                if(run != refreshRun) { transfer.fail("Connection changed"); downloads.remove(id,transfer);result.completeExceptionally(new IOException("Connection changed")); return; }
                 if (failed != null) { transfer.fail(UiText.describe(failed)); result.completeExceptionally(failed); }
                 else { transfer.done("Voice ready"); result.complete(saved); }
                 downloads.remove(id, transfer);
@@ -780,14 +902,33 @@ public final class AccountContext implements ChatService.Listener {
         return request.path("content").asText(request.has("forwardId") ? "Forwarded message" : "Pending message");
     }
 
+    /** Diagnostic metadata stays local; the original wire request is unchanged. */
+    public String describeRetry(UUID id) {
+        var request=failed.get(id);
+        if(request==null)return "Request no longer available";
+        String key="#"+request.path("chatId").asLong();
+        return preview(describeRequest(id))+"\nClient ID: "+id
+                +"\nConversation: "+title(key)+" ("+key+")"
+                +"\n"+retryReasons.getOrDefault(id,"Saved request — previous outcome not recorded. Retry with original ID.");
+    }
+
     private static void deleteQuietly(Path file) {
         try { Files.deleteIfExists(file); } catch (IOException ignored) { /* a temporary file */ }
     }
 
     public void quote(List<Long> ids) { quoteSelection.put(current,List.copyOf(ids)); status.set("Selected quotes: "+ids.size()); }
-    public void forward(long id,String destination) {
-        if (chatId(destination)==0) return;
-        submitReliable(JsonCodec.object("MESSAGE_SEND").put("chatId",chatId(destination))
+    public void forward(long id,String destination) { forwardMany(id,List.of(destination)); }
+    /** A batch is independent per chat, not a cross-chat atomic transaction. */
+    public void forwardMany(long id,List<String> destinations) { forwardMany(List.of(id),destinations); }
+    public void forwardMany(List<Long> ids,List<String> destinations) {
+        if(closed || !online() || !outboxReady || durableOutbox==null) { status.set("Sign in and wait for the saved retry queue before forwarding."); return; }
+        var messages=new LinkedHashSet<Long>(ids);
+        if(messages.isEmpty() || messages.stream().anyMatch(id -> id==null || id<=0)) return;
+        var chats=new LinkedHashSet<Long>();
+        for(String destination:destinations){long chat=chatId(destination);if(chat<=0){status.set("A destination is no longer available. Choose again.");return;}chats.add(chat);}
+        if(chats.isEmpty())return;
+        if((long) chats.size()*messages.size()>labnet.client.LocalOutbox.LIMIT-failed.size()){status.set("Not enough outbox capacity for all selected messages and chats. Retry or remove pending messages first.");return;}
+        for(long chat:chats) for(long id:messages) submitReliable(JsonCodec.object("MESSAGE_SEND").put("chatId",chat)
                 .put("clientMessageId",UUID.randomUUID().toString()).put("forwardId",id));
     }
     public void viewedHistory(ChatMessage message) { if(realAccount() && message.extras()!=null && message.sender()!=null && !name.equals(message.sender())) { receiptEligible.add(message.messageId()); ack(message.messageId(),true); } }
@@ -800,26 +941,41 @@ public final class AccountContext implements ChatService.Listener {
         ChatLine old=retryNotices.remove(id);
         if(old!=null) for(var lines:conversations.values()) lines.removeIf(line -> line==old);
     }
-    private void submitReliable(ObjectNode request) {
-        if(closed||durableOutbox==null||(!outboxReady&&online())){status.set("Sign in and wait for the saved retry queue before sending.");return;}
+    private void localMessageState(UUID id,ObjectNode request,String state){
+        trace(id,state.split(" — ",2)[0]);
+        retryReasons.put(id,state);
+        clearRetryNotice(id);ChatLine notice=ChatLine.system(state+" — "+preview(attachmentLabels.getOrDefault(id,request.path("content").asText("Message"))));
+        add("#"+request.path("chatId").asLong(),notice);retryNotices.put(id,notice);
+    }
+    private void submitReliable(ObjectNode request) { submitReliable(request,false); }
+    private void submitReliable(ObjectNode request,boolean completedUpload) {
+        if(closed||durableOutbox==null||(!completedUpload&&!outboxReady&&online())){status.set("Sign in and wait for the saved retry queue before sending.");return;}
+        // A completed transfer can be saved to the original durable scope during reconnect, but never sent
+        // before this connection has confirmed its scope and loaded the retry queue.
+        boolean sendNow=online()&&outboxReady&&scopeReady;
         UUID id=UUID.fromString(request.path("clientMessageId").asText());
         if (failed.size()>=100 && !failed.containsKey(id)) { status.set("Outbox is full"); return; }
         if(!sending.add(id)) return;
         failed.put(id,request); pending.set(pending.get()+1);
         status.set("Saving to outbox…");
+        localMessageState(id,request,"Created");
         var disk=durableOutbox; var scope=outboxScope; int run=outboxRun;
         CompletableFuture.runAsync(()->{
             try{disk.save(request);}catch(IOException ex){throw new java.util.concurrent.CompletionException(ex);}
         }).whenComplete((ignored,saveError)->javafx.application.Platform.runLater(()->{
             if(!scope.equals(outboxScope))return;
-            if(saveError!=null || closed || !online() || run!=outboxRun) {
+            if(saveError!=null || closed || !sendNow || !online() || run!=outboxRun) {
                 sending.remove(id); pending.set(Math.max(0,pending.get()-1));
-                if(saveError!=null)status.set("Outbox write failed — nothing sent. Retry after checking local storage.");
+                if(saveError!=null){status.set("Outbox write failed — nothing sent. Retry after checking local storage.");localMessageState(id,request,"Failed — not saved");}
+                else localMessageState(id,request,"Queued — retry after reconnect");
                 return;
             }
-            clearRetryNotice(id);
-            status.set("Queued / sending…");
-            operation(request).whenComplete((result,error)->{
+            localMessageState(id,request,"Queued");
+            status.set("Queued for sending");
+            var inFlight=operation(request);
+            localMessageState(id,request,"Sending");
+            status.set("Sending…");
+            inFlight.whenComplete((result,error)->{
                 if(!scope.equals(outboxScope))return;
                 Throwable cause=error;
                 while(cause instanceof java.util.concurrent.CompletionException && cause.getCause()!=null)cause=cause.getCause();
@@ -827,14 +983,28 @@ public final class AccountContext implements ChatService.Listener {
                 boolean accepted=false;
                 if(error==null)try {
                     if(!"MESSAGE_ACCEPTED".equals(result.path("type").asText()))throw new IOException("Unexpected response");
-                    if(online()&&run==outboxRun)store(JsonCodec.read(result.get("message"),ChatMessage.class),true);
+                    if(online()&&run==outboxRun){
+                        var acceptedMessage=JsonCodec.read(result.get("message"),ChatMessage.class);
+                        store(acceptedMessage,true);
+                        if(id.equals(lastClient)) {
+                            lastMessage=acceptedMessage.messageId();
+                            trace(id,"Accepted");
+                            var saved=conversation("#"+acceptedMessage.chatId()).stream().filter(l->l.messageId()==lastMessage).findFirst();
+                            saved.map(ChatLine::receipt).filter(v->!v.isBlank()).ifPresent(v->trace(id,"Awaiting delivery".equals(v)?"Pending delivery":v));
+                        }
+                    }
                     accepted=true;
                 }catch(IOException invalid){status.set("Invalid acknowledgement — retry with the same ID");}
                 if(error!=null){
+                    trace(id,terminal?"Failed":"Unconfirmed");
+                    retryReasons.put(id,(terminal?"Server rejected — ":"Retryable / unconfirmed — ")+UiText.describe(error));
+                    clearRetryNotice(id);
                     status.set(UiText.describe(error));if(online()&&cause instanceof ChatService.ServerError)refreshUsers();
-                    ChatLine notice=ChatLine.error(UiText.describe(error)+" — "+preview(attachmentLabels.getOrDefault(id,request.path("content").asText("Message"))));
+                    ChatLine notice=ChatLine.error((terminal?"Failed — ":"Unconfirmed — ")+UiText.describe(error)+" — "+preview(attachmentLabels.getOrDefault(id,request.path("content").asText("Message"))));
                     add("#"+request.path("chatId").asLong(),notice);if(!terminal)retryNotices.put(id,notice);
                 }
+                if(accepted)clearRetryNotice(id);
+                if(!accepted&&error==null)localMessageState(id,request,"Unknown result — retry with original ID");
                 if(accepted||terminal){
                     final boolean success=accepted;
                     CompletableFuture.runAsync(()->{
@@ -842,8 +1012,8 @@ public final class AccountContext implements ChatService.Listener {
                     }).whenComplete((v,removeError)->javafx.application.Platform.runLater(()->{
                         if(!scope.equals(outboxScope))return;
                         sending.remove(id);pending.set(Math.max(0,pending.get()-1));
-                        if(removeError==null){failed.remove(id);attachmentLabels.remove(id);if(success){clearRetryNotice(id);status.set("Accepted and stored by the server");}}
-                        else status.set("Could not remove saved retry; the original ID is preserved.");
+                        if(removeError==null){failed.remove(id);refreshRetry();retryReasons.remove(id);attachmentLabels.remove(id);if(success){clearRetryNotice(id);status.set("Accepted and stored by the server");}}
+                        else { retryReasons.put(id,success?"Accepted by server; local cleanup failed. Retry with original ID.":"Server rejected; local cleanup failed. Check local storage."); status.set("Could not remove saved retry; the original ID is preserved."); }
                     }));
                 }else{sending.remove(id);pending.set(Math.max(0,pending.get()-1));}
             });
@@ -894,13 +1064,30 @@ public final class AccountContext implements ChatService.Listener {
         var lines=conversations.get(key);if(lines!=null){for(var line:new ArrayList<>(lines))if(line.stored()&&line.messageId()<=cutoff)messageDeleted(line.messageId());lines.removeIf(line->!line.stored());}
         quoteSelection.remove(key);unreadByConversation.remove(key);refreshUsers();
     }
+    // Notify the header even when the pinned message is outside the 500 visible rows.
+    private final LongProperty pinVersion = new SimpleLongProperty();
+    public ReadOnlyLongProperty pinVersionProperty() { return pinVersion; }
+    private void refreshPin() { pinVersion.set(pinVersion.get()+1); }
+
     @Override public void messageDeleted(long id) {
+        refreshPin();
         deleted.add(id);seen.add(id);receiptEligible.remove(id);acks.remove(id);confirmedAcks.remove(id);
         for(var lines:conversations.values())lines.removeIf(line->line.messageId()==id);
         quoteSelection.replaceAll((key,ids)->ids.stream().filter(i->i!=id).toList());
         unreadVersion++; scheduleUnread();
         refreshNotificationCount();   // Step 10: a stored mention of the message is gone too
     }
+    @Override public void messageUpdated(ChatMessage message) {
+        if(deleted.contains(message.messageId())||message.messageId()<=clearedThrough.getOrDefault(message.chatId(),0L))return;
+        if (chatId(current)==message.chatId()) refreshPin();
+        var lines=conversations.get(conversationOf(message));if(lines==null)return;
+        var changed=ChatLine.stored(message,name);
+        for(int i=0;i<lines.size();i++)if(lines.get(i).messageId()==message.messageId()){
+            if(changed.revision()>=lines.get(i).revision())lines.set(i,changed.withReceipt(lines.get(i).receipt()));return;
+        }
+    }
+    private final javafx.animation.PauseTransition siblingSync=new javafx.animation.PauseTransition(javafx.util.Duration.millis(350));
+    @Override public void accountSync(){if(realAccount()&&online()){siblingSync.setOnFinished(e->{if(!online()||closed)return;for(var lines:conversations.values())lines.removeIf(ChatLine::stored);seen.clear();deleted.clear();clearedThrough.clear();receiptEligible.clear();refreshUsers();loadAccountState();loadHistory();});siblingSync.playFromStart();}}
     @Override public void chatChanged() { if(realAccount() && online()) refreshUsers(); }
     @Override public void groupPhotoChanged(long chatId) {
         if(closed || !realAccount() || !online()) return;
@@ -910,6 +1097,7 @@ public final class AccountContext implements ChatService.Listener {
         pumpGroupPhotos();
     }
     @Override public void receiptChanged(long id,String state) {
+        if (id==lastMessage && lastClient!=null) trace(lastClient,"Awaiting delivery".equals(state)?"Pending delivery":state);
         for(var lines:conversations.values()) for(int i=0;i<lines.size();i++) {
             var line=lines.get(i); if(line.messageId()==id && line.kind()==ChatLine.Kind.OWN) {
                 lines.set(i,line.withReceipt(state)); return;
@@ -930,17 +1118,22 @@ public final class AccountContext implements ChatService.Listener {
             if (!realAccount()) add(current, ChatLine.system("Signed in as " + name));
             pumpAcks();
             firstList = true;
+            if(realAccount()) loadOutbox();
+            else { refreshUsers(); loadHistory(); loadAccountState(); }
         }
         if (next != State.ONLINE) {
+            lastClient=null;lastMessage=0;lastSend.set("");
+            activities.clear();callHandler.accept(JsonCodec.object("CALL_DISCONNECTED"));
             outboxReady=false; scopeReady=false; outboxRun++;
             ackRetry.stop(); ackBackoff=0; unreadSync.stop(); unreadSyncBusy=false; unreadVersion++;
             refreshRun++; refreshing = false; refreshAgain = false; requestedChat = null; sendable.clear();
-            historyRun++;
+            historyRun++;pendingHistoryDelay.stop();
             online.clear();
             presence.clear(); self.set(null); notificationsUnread.set(0); presenceTouched.clear();   // Step 10
             autoAway = false; presenceBusy = false; countBusy = false; firstList = false;
-            for (var transfer : new ArrayList<>(downloads.values())) transfer.cancel();
-            downloads.clear(); imageLoads.clear(); voiceLoads.clear(); ownPhoto.set(null);   // never reuse a prior session preview
+            syncRun++;
+            if(next!=State.CONNECTING){for(var transfer:new ArrayList<>(downloads.values()))transfer.cancel();downloads.clear();}
+            imageLoads.clear(); voiceLoads.clear(); ownPhoto.set(null);   // never reuse a prior session preview
             clearGroupPhotos();
             if (!realAccount()) rebuildRecipients();
         }
@@ -1025,7 +1218,7 @@ public final class AccountContext implements ChatService.Listener {
     }
 
     private static String preview(String text) {
-        return text.length() <= 40 ? text : text.substring(0, 40) + "…";
+        return text.codePointCount(0,text.length()) <= 40 ? text : text.substring(0, text.offsetByCodePoints(0,40)) + "…";
     }
 
     /** The lines of one conversation ("Everyone (general)" or a username), created on first use. */

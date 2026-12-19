@@ -83,7 +83,7 @@ final class ImageViewer {
         FontScale.style(scene);
         scene.setOnKeyPressed(event -> { if (event.getCode() == KeyCode.ESCAPE) stage.close(); });
         if (owner != null) stage.initOwner(owner);
-        stage.setTitle(file.fileName() + " | PMS Chat");
+        stage.setTitle(file.fileName() + " | Leafgram");
         stage.setScene(scene);
         stage.show();
         close.requestFocus();

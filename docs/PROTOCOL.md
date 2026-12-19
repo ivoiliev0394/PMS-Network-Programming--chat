@@ -1,10 +1,10 @@
-# LabNet — мрежов протокол (актуален до Step 10)
+# LabNet — мрежов протокол (Step 11 + NEP audit candidate)
 
 [Главен README](../README.md) · [Step 1](steps/STEP_01.md) · [Step 8](steps/STEP_08.md) · [Step 9](steps/STEP_09.md) · [Step 10](steps/STEP_10.md)
 
 ## Транспорт и рамкиране
 
-TCP/TLS 1.3 на localhost:9000, UDP 9001 за учебния брояч. `DemoKeys` генерира локални ключове и trust store; клиентът проверява сертификата и името на хоста. TLS материалите в `.local/tls` не се публикуват. Публичен сертификат/внедряване не са завършени.
+TCP/TLS 1.3 на localhost:9000, UDP 9001 за учебния брояч; защитеният media relay по подразбиране е UDP 9002. `DemoKeys` генерира локални ключове и trust store; клиентът проверява сертификата и името на хоста. TLS материалите в `.local/tls` не се публикуват. Публичен сертификат/внедряване не са завършени.
 
 `Frame` запазва двоичната версия 1 на заглавието; протокол v2 е приложен JSON формат в тялото. Big-endian:
 
@@ -35,22 +35,27 @@ version (1 B) | type (1 B) | length (4 B) | requestId (8 B) | body
 | GROUP_PHOTO_SET | chatId, photo (Base64 PNG/JPEG or null) |
 | OUTBOX_SCOPE | no fields |
 | SEARCH_USERS | prefix |
-| CONTACTS / BLOCKS / CATEGORIES / CHAT_LIST | — |
+| CONTACTS / BLOCKS | afterName (optional) |
+| CATEGORIES | afterId (optional) |
+| CHAT_LIST | beforeId (optional) |
 | CONTACT_REQUEST / CONTACT_ACCEPT / CONTACT_DECLINE / CONTACT_REMOVE / BLOCK / UNBLOCK / PRIVATE_OPEN | username |
 | CATEGORY_CREATE | name |
 | CATEGORY_RENAME | categoryId, name |
 | CATEGORY_DELETE | categoryId |
 | CATEGORY_MOVE | username, categoryId (null за премахване) |
-| GROUP_CREATE | title, description (optional) |
+| GROUP_CREATE | title, description (optional), operationId (optional UUID; новият клиент винаги задава) |
 | GROUP_EDIT | chatId, title, description (optional) |
-| GROUP_MEMBERS / GROUP_LEAVE / GROUP_DELETE | chatId |
+| GROUP_MEMBERS | chatId, afterName (optional) |
+| GROUP_LEAVE / GROUP_DELETE | chatId |
 | GROUP_ADD / GROUP_REMOVE / GROUP_TRANSFER | chatId, username |
 | GROUP_ROLE | chatId, username, role |
 | MESSAGE_SEND | chatId, clientMessageId, content или forwardId или attachmentId; quotes (optional) |
 | MESSAGE_ACK | messageId, read (boolean) |
-| MESSAGE_DETAILS / MESSAGE_HIDE / MESSAGE_DELETE | messageId |
+| MESSAGE_DETAILS | messageId, afterName (optional) |
+| MESSAGE_HIDE / MESSAGE_DELETE | messageId |
 | CHAT_CLEAR | chatId |
 | CHAT_HISTORY | chatId, beforeMessageId (optional), limit (optional) |
+| CHAT_SEARCH | chatId, author, content, dateFrom, dateTo (поне един филтър), beforeMessageId, limit (optional) |
 
 Новите фото операции връщат `PHOTO` с `photo` (Base64 или null). Максимум 24 KiB / 512×512; GET следва видимостта/членството, SET е само за собствен профил или Owner/Admin. `OUTBOX_SCOPE` връща `scope` на текущия удостоверен DB акаунт. Публичен профил не дава право на личен чат.
 
@@ -100,7 +105,7 @@ version (1 B) | type (1 B) | length (4 B) | requestId (8 B) | body
 | STATUS_CLEAR | — | `PRESENCE` |
 | SETTINGS_GET | — | `SETTINGS` settings |
 | SETTINGS_SET | awayAfterMinutes (0–240), showPreview, quietFrom, quietTo ("HH:mm" или null, двете заедно и различни), fontSize (11–20), notifications [{type, enabled, sound, visual}] | `SETTINGS` settings (записаното) |
-| NOTIFICATIONS | limit (optional, 1–100, по подразбиране 50) | `NOTIFICATIONS` unread, items (най-новите първи) |
+| NOTIFICATIONS | limit (optional, 1–100, по подразбиране 50), beforeId (optional) | `NOTIFICATIONS` unread, items (най-новите първи) |
 | NOTIFICATIONS_READ | ids (optional; без него — всички) | `OK` unread |
 | CHAT_MUTE | chatId и точно едно от minutes (1–527 040) или forever: true | `OK` chatId, mutedUntil ("forever" или ISO време) |
 | CHAT_UNMUTE | chatId | `OK` chatId, mutedUntil: null |
@@ -142,3 +147,58 @@ version (1 B) | type (1 B) | length (4 B) | requestId (8 B) | body
 - `GROUP_PHOTO_GET` и `PROFILE_PHOTO_GET` запазват съществуващите ограничения и права. `PhotoPreparation` обработва PNG/JPEG до лимитите преди SET.
 - Файловият достъп се проверява и при следващи части на download; локалният файл се валидира по размер и SHA-256 преди повторно използване.
 - Известията се зареждат на страници; регресията p18 проверява 105 записа (100 + 5), строг ред, липса на дублиране и общ unread.
+
+
+## Step 11 — защитено възстановяване, пагинация и разговори
+
+`RESUME_AUTH` (0x18): `Named(username, 32 bytes)`; след успешно удостоверяване `LOGIN`, после `HELLO {protocol:2}`. Не е парола; токенът се генерира криптографски, в DB се пази хеш с валидност 12 часа. Нов password login заменя предишния токен. `RESUME_TOKEN` е допустим само в реална, password-authenticated, non-resumed protocol-2 сесия; връща `{type:"RESUME_TOKEN",token:<64 hex chars>}`. Клиентът държи токена в RAM, не в логове, outbox или постоянни настройки. Logout при налична връзка анулира токена. Backoff с jitter и ограничени повторни опити. Това не е универсален хронологичен replay на всички временни събития.
+
+| Заявка | Полета | Отговор / поведение |
+|---|---|---|
+| PENDING_HISTORY | afterMessageId (integer >=0, начално 0) | HISTORY_PAGE: messages, hasMore; до 50 и ограничение на байтовете, по възходящ ID; курсорът е последният ID. |
+| MENTION_SUGGEST | chatId, prefix (0–24 ASCII допустими символа) | MENTION_SUGGEST items с username, до 10; canSend и членство. |
+| CHAT_ACTIVITY | chatId, activity: TYPING/RECORDING/STOP | OK + transient CHAT_ACTIVITY за останалите членове; няма offline replay на индикатора; throttle 500 ms, единичен STOP за активния чат е позволен веднага. |
+| CALL_START | chatId, media: AUDIO/VIDEO | CALL_JOINED за започналия; CALL_INVITE за поканените; CALL_STATE. |
+| CALL_JOIN | callId (UUID) | CALL_JOINED и CALL_STATE. |
+| CALL_LEAVE | callId | OK; напускане или отказ на покана. |
+| CALL_END | callId | OK; само инициаторът; CALL_ENDED. |
+
+CALL_JOINED: callId, chatId, media, initiator, endpoint (UUID), up/down (32-byte keys в hex), port (UDP). Ключовете се изпращат само чрез TLS. CALL_INVITE/CALL_ENDED имат callId, chatId, media, initiator. CALL_STATE добавя participants (username → endpoint UUID). Поканата е ограничена до 60 s; един присъединен разговор на акаунт, 2–8 участници, до 16 едновременни разговора и 64 relay endpoints. Permission/disconnect cleanup може да прекрати разговор. При public mode HELLO_OK обявява mediaPort. Живите разговори ползват [UDP спецификацията](UDP_MEDIA_PROTOCOL.md); не са voice-message файлове.
+
+CONTACTS/BLOCKS/GROUP_MEMBERS/MESSAGE_DETAILS: afterName (лексикографски възходящо username); CATEGORIES afterId (възходящо); CHAT_LIST beforeId (низходящо). Страници до 50 + hasMore и nextCursor. MESSAGE_DETAILS страницира receipts, не променя read_at. NOTIFICATIONS beforeId, newest-first, до 100. Клиентът събира последователните страници до безопасен предел; няма произволен скок на курсора.
+
+ReceiptFix: MESSAGE_ACK за видимо преди присъединяване съобщение без receipt е OK/no-op само при проверен исторически случай. Няма нов receipt или RECEIPT event. Подател, скрито/невидимо съобщение или липсващ post-join receipt остават отказани. Съществуващ receipt се обновява идемпотентно.
+
+Public mode: `--public true --bind 0.0.0.0 --port 9000 --media-port 9002`; изисква PostgreSQL и външен PKCS12 (`PMS_TLS_KEYSTORE`, `PMS_TLS_PASSWORD`), доверен сертификат за адреса на клиента, без demo UDP/diagnostics. Не публикувайте demo keys, порт 5432, локалните данни или пароли. Вижте [Step 11](steps/STEP_11.md). Реална интернет приемка все още предстои.
+
+## NEP audit candidate — търсене, препращане и операция за създаване на група
+
+* CHAT_SEARCH използва същата видимост и чат membership като CHAT_HISTORY. `author` е точно потребителско име без разлика в регистъра; `content` е буквален case-insensitive substring до 256 знака (не SQL LIKE pattern); `dateFrom`/`dateTo` са календарни UTC дни YYYY-MM-DD, включително двата дни. Филтрите се комбинират с AND, поне един е необходим. Резултатът е HISTORY_PAGE, до 100 съобщения (20 по подразбиране) и лимит на JSON отговора. beforeMessageId е exclusive, най-малкият ID от предходната страница. Търсенето само по себе си не изпраща ACK в UI. Търсенето е в избрания чат, не глобално.
+* Множествено препращане: клиентът изпраща отделен MESSAGE_SEND с forwardId и отделен clientMessageId към всеки избран чат. Всяка операция има самостоятелна сървърна проверка и Retry; няма атомарна междучатова транзакция. Преди поставяне в опашка се проверява локалният капацитет.
+* GROUP_CREATE с operationId: V10 `group_create_requests` пази (user_id, operation_id) → SHA-256 fingerprint на title/description и първоначален chat_id в същата транзакция. Повторение на идентична заявка връща оригиналния OK/chatId (включително след рестарт), различни данни дават CLIENT_ID_CONFLICT. Ако групата е изтрита, повторение не я създава отново; върнатият стар ID вече няма видим чат. Нов UUID означава нова операция. Legacy заявки без operationId остават допустими, но не са идемпотентни. Новият UI запазва pending заявката за ръчен retry в отворения Groups прозорец; не е трайна опашка между затваряния/рестарти. Това не е обща идемпотентност на всички операции.
+
+
+## NEP consolidated candidate (V10–V12; upgrade server and clients together)
+
+| Type | Fields | Result / behavior |
+|---|---|---|
+| MESSAGE_EDIT | messageId, content, revision | OK; own TEXT only, optimistic revision, EDIT_CONFLICT for stale changed edit. Same content no-op. |
+| MESSAGE_REACTION | messageId, emoji (👍, ❤️, 😂, 😮, 😢, 🎉), active boolean | OK; per-user unique reaction, explicit add/remove. |
+| MESSAGE_PIN | messageId, active boolean | OK; one live pin per chat, group owner/admin, private members. |
+| CHAT_PINNED | chatId | CHAT_PINNED, optional message snapshot; membership and visibility. |
+| PRIVACY_GET | none | PRIVACY with allowCalls and allowGroupAdd. |
+| PRIVACY_SET | allowCalls, allowGroupAdd (booleans) | PRIVACY; new call and group invitation restrictions, not existing calls. |
+| FILE_UPLOAD_START | existing fields plus optional resumable=true | FILE_UPLOAD_READY includes resumeKey UUID and received part-index array; legacy uploads still cancel on disconnect. |
+| FILE_UPLOAD_RESUME | uploadId, resumeKey, sha256 | FILE_UPLOAD_READY, authorized original owner only; detached upload retained up to 120 s idle in live server process. Retry missing parts then FINISH, exact SHA checked. Not durable across server restart. |
+
+MESSAGE_UPDATED event contains `message`, including extras revision, editedAt (optional), pinned, reactions (counts by emoji). Visible members only. Original quotes/forward snapshots remain; edit updates existing notification preview, not a new mention notification. Client file chunks/parts have a lower-priority bounded queue, interactive FIFO retained with a fairness slot after four interactive tasks. FILE_UPLOAD_START unknown first outcome remains non-idempotent; same clientMessageId for actual message send remains required. The preceding paragraph describes the earlier V10–V12 candidate; the V13–V15 amendments below supersede its limits.
+
+
+## NEP local completion — V13–V15 (candidate)
+
+* Durable write operations in `OperationPolicy` accept `operationId` (UUID), assigned before first send and retained for retry after unknown outcome within the same logical login. V13 stores the canonical request hash and reply per user/operation in the transaction; mismatched request -> CLIENT_ID_CONFLICT. Legacy requests without IDs are accepted; do not assume arbitrary legacy/transient requests are replay-safe. MESSAGE_SEND also retains its existing clientMessageId and supports raw-request fingerprint for new messages.
+* `SYNC_EVENTS`: `checkpoint:true` or `afterEventId` (nonnegative), returns `items`, `latestEventId`, `nextEventId`, `hasMore` and snapshot fallback flag. Account journal contains durable invalidation types, no message bodies, keys or tokens; retention 4096/account. Client refreshes authorized snapshots/history and pending messages rather than replaying obsolete typing/call state. `ACCOUNT_SYNC` invalidates sibling-device snapshots. Cursor is session-local.
+* Multi-device is opt-in on the server (`PMS_MULTI_DEVICE=true`, up to four sessions/account); V14 stores independently hashed resume tokens. Same-token concurrent reuse rejected; explicit logout revokes that device, presence follows first/last connected device. Call ownership is bound to the joining device, other devices receive state but cannot manipulate its live media endpoint.
+* V15: FILE_UPLOAD_START with operationId returns the existing live upload grant or completed attachment on same identity, refuses changed data or stale abandoned transfer. Resume partial upload within active process and expiry; download reopens after reconnect with fresh authorization and validates final hash. No durable partial transfer across server restart. CALL_START operationId returns original live call grant for the same device, rejects changed data or ended call; repeat authorized leave/end is no-op.
+* `CALL_RECORD_REQUEST` {callId}: unanimous explicit opt-in of currently joined participants. Event includes consentId and requester. `CALL_RECORD_CONSENT` {callId,consentId,allow:boolean}. `CALL_RECORD_STOP` {callId}: stop/revoke. CALL_RECORD_STATE reports active/reason; CALL_RECORD_SAVED reports recordingId/saved. No capture before unanimous consent; roster change, refusal, disconnect, withdrawal, limit or timeout cancels/stops. Server-local archive (per-source WAV, complete JPEG frames and timing index), not a public download or single MP4. Server filesystem owner is trusted.
+* UDP v2 traffic key epochs and receiver video forwarding mode 2: see UDP_MEDIA_PROTOCOL.md. Upgrade all clients and server together; older UDP implementations are incompatible. See source for exact response keys and limits; DB and UI acceptance still required.

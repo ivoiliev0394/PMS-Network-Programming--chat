@@ -17,6 +17,8 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -52,6 +54,10 @@ public final class ChatService implements AutoCloseable {
         /** Protocol 2: a stored message with its id, chat, sender and recipient. */
         default void chatMessage(ChatMessage message) {}
         default void chatChanged() {}
+        default void accountSync() {}
+        default void messageUpdated(ChatMessage message) {}
+        default void activity(long chatId,String user,String activity) {}
+        default void callEvent(JsonNode event) {}
         default void groupPhotoChanged(long chatId) {}
         default void messageDeleted(long messageId) {}
         default void chatCleared(long chatId,long cutoff) {}
@@ -116,11 +122,17 @@ public final class ChatService implements AutoCloseable {
     private volatile long generalChatId;
     private volatile long maxFileBytes;         // Step 9, from HELLO_OK; 0 = the server has no file support
     private volatile int filePartBytes;
+    private volatile int mediaPort;
     /** File transfers share two of the four in-flight slots, so chat requests always find room. */
     final Semaphore fileSlots = new Semaphore(FileTransfer.MAX_FILE_REQUESTS);
     private volatile long lastSent = System.nanoTime();   // Step 10: last frame written, for the heartbeat
     private volatile long pingEveryMs = HEARTBEAT_MS;
     private final java.util.concurrent.atomic.AtomicBoolean pinging = new java.util.concurrent.atomic.AtomicBoolean();
+    private boolean autoReconnect; // only the JavaFX client opts in; legacy tests retain their old lifecycle
+    private byte[] resumeSecret;
+    private int reconnectAttempts;
+    private long connectionEpoch;
+    private ScheduledFuture<?> reconnectTask;
     private ScheduledFuture<?> heartbeat;                 // guarded by this
 
     /**
@@ -148,6 +160,9 @@ public final class ChatService implements AutoCloseable {
                 JsonNode event = JsonCodec.parse(Frame.bytes(body));
                 if ("CHAT_CLEARED".equals(event.path("type").asText())) { post(() -> listener.chatCleared(event.path("chatId").asLong(),event.path("cutoff").asLong())); return; }
                 if ("MESSAGE_DELETED".equals(event.path("type").asText())) { post(() -> listener.messageDeleted(event.path("messageId").asLong())); return; }
+                if("CHAT_ACTIVITY".equals(event.path("type").asText())){post(()->listener.activity(event.path("chatId").asLong(),event.path("username").asText(),event.path("activity").asText()));return;}
+                if(Set.of("CALL_INVITE","CALL_STATE","CALL_ENDED","CALL_RECORD_REQUEST","CALL_RECORD_STATE","CALL_RECORD_SAVED").contains(event.path("type").asText())){post(()->listener.callEvent(event));return;}
+                if("ACCOUNT_SYNC".equals(event.path("type").asText())){post(listener::accountSync);return;}
                 if ("CHAT_CHANGED".equals(event.path("type").asText())) { post(listener::chatChanged); return; }
                 if ("GROUP_PHOTO_CHANGED".equals(event.path("type").asText())) {
                     long chatId=event.path("chatId").asLong();
@@ -165,6 +180,10 @@ public final class ChatService implements AutoCloseable {
                     Notification notification = JsonCodec.read(event.get("notification"), Notification.class);
                     boolean sound = event.path("sound").asBoolean(), visual = event.path("visual").asBoolean();
                     post(() -> listener.notification(notification, sound, visual)); return;
+                }
+                if ("MESSAGE_UPDATED".equals(event.path("type").asText())) {
+                    ChatMessage changed=JsonCodec.read(event.get("message"),ChatMessage.class);
+                    post(()->listener.messageUpdated(changed));return;
                 }
                 if (!"MESSAGE".equals(event.get("type").asText())) return;   // newer event types: ignore
                 ChatMessage message = JsonCodec.read(event.get("message"), ChatMessage.class);
@@ -195,8 +214,8 @@ public final class ChatService implements AutoCloseable {
         this.token = token;
         this.callbacks = callbacks;
         this.listener = listener;
-        // One sender keeps the user's order; the bounded queue plus AbortPolicy is the outbox limit.
-        outbox = new ThreadPoolExecutor(1, 1, 0, TimeUnit.SECONDS, new ArrayBlockingQueue<>(OUTBOX),
+        // One sender preserves interactive FIFO; independent file parts use a bounded, fair lower-priority queue.
+        outbox = new ThreadPoolExecutor(1, 1, 0, TimeUnit.SECONDS, new PriorityOutbox(OUTBOX),
                 Thread.ofVirtual().name("chat-outbox-" + name).factory(), new ThreadPoolExecutor.AbortPolicy());
         // Reply timeouts get a timer of their own that close() stops. The JDK's shared delay thread
         // (CompletableFuture.delayedExecutor) would outlive the service.
@@ -212,23 +231,35 @@ public final class ChatService implements AutoCloseable {
     /** Step 9: the largest file the server accepts; 0 when it has no file support (demo mode, older server). */
     public long maxFileBytes() { return maxFileBytes; }
     public int filePartBytes() { return filePartBytes; }
+    public int mediaPort(){return mediaPort;}
 
     /** TLS handshake, AUTH and LOGIN on the outbox thread. Never blocks the caller. */
     public boolean realAccount() { return realAccount; }
+    public synchronized void enableReconnect() { if (realAccount) autoReconnect=true; }
+    private long transportGeneration;
+    /** Logical login identity changes on explicit connect/logout; physical link changes on resume. */
+    public synchronized long loginGeneration(){return connectionEpoch;}
+    public synchronized long transportGeneration(){return transportGeneration;}
+    public synchronized boolean reconnectPending() { return reconnectTask!=null || (autoReconnect && resumeSecret!=null && state==State.CONNECTING); }
+    private void clearResume() { if(resumeSecret!=null) Arrays.fill(resumeSecret,(byte)0); resumeSecret=null; }
+    private void cancelReconnect() { if(reconnectTask!=null)reconnectTask.cancel(false);reconnectTask=null;reconnectAttempts=0; }
     public CompletableFuture<Void> connect() { return connect(null, false); }
     /** Ownership of password is transferred; it is cleared after use or rejection. */
     public CompletableFuture<Void> connect(byte[] password, boolean register) {
+        final long epoch;
         synchronized (this) {
             if (closed || state == State.CONNECTING || state == State.ONLINE) {
                 if (password != null) Arrays.fill(password, (byte)0);
                 return deliver(CompletableFuture.failedFuture(new LocalReject("Already connected or service closed")));
             }
+            cancelReconnect();clearResume();
+            epoch=++connectionEpoch;
             leaving = false;
             setState(State.CONNECTING, null);
         }
         var done = new CompletableFuture<Void>();
         try {
-            outbox.execute(() -> { try { open(done, register, password); } finally { if (password != null) Arrays.fill(password, (byte)0); } });
+            outbox.execute(() -> { try { open(done, register, password, false, epoch); } finally { if (password != null) Arrays.fill(password, (byte)0); } });
         } catch (RejectedExecutionException full) {
             if (password != null) Arrays.fill(password, (byte)0);
             synchronized (this) { setState(State.FAILED, new LocalReject("Too many pending requests")); }
@@ -237,10 +268,11 @@ public final class ChatService implements AutoCloseable {
         return deliver(done);
     }
 
-    private void open(CompletableFuture<Void> done, boolean register, byte[] password) {
+    private void open(CompletableFuture<Void> done, boolean register, byte[] password, boolean resume, long epoch) {
         ChatConnection opened = null;
         int version;
         try {
+            synchronized(this) {if(epoch!=connectionEpoch || leaving || closed)throw new LocalReject("Connection attempt cancelled");}
             var link = new Link();
             SSLContext context = tls.call();
             if (realAccount && context == null) throw new IOException("TLS_REQUIRED");
@@ -254,29 +286,45 @@ public final class ChatService implements AutoCloseable {
                     finally { Arrays.fill(packed, (byte)0); }
                 }
                 byte[] packed = new Named(name, secret).pack();
-                try { expect(opened.request(realAccount ? PASSWORD_AUTH : AUTH, packed), OK); }
+                try { expect(opened.request(resume ? RESUME_AUTH : realAccount ? PASSWORD_AUTH : AUTH, packed), OK); }
                 finally { Arrays.fill(packed, (byte)0); }
             } finally { if (realAccount) Arrays.fill(secret, (byte)0); }
             expect(opened.request(LOGIN, bytes(name)), OK);
             version = hello(opened);
+            if(autoReconnect && !resume && version==2) {
+                Frame response=opened.request(JSON,JsonCodec.encode(JsonCodec.object("RESUME_TOKEN")));
+                expect(response,DATA);
+                var tokenReply=JsonCodec.parse(response.body());
+                if(!"RESUME_TOKEN".equals(tokenReply.path("type").asText()))throw new IOException("Invalid resume reply");
+                byte[] issued=labnet.tls.ResumeSecret.decode(tokenReply.path("token").asText());
+                synchronized(this) { if(epoch!=connectionEpoch||leaving||closed)Arrays.fill(issued,(byte)0);else {clearResume();resumeSecret=issued;} }
+            }
             link.decide(version);
         } catch (Exception failure) {
             if (opened != null) opened.close();
             Throwable cause = unwrap(failure);
             synchronized (this) {
-                setState(leaving || closed ? State.DISCONNECTED : State.FAILED, leaving || closed ? null : cause);
+                if(epoch!=connectionEpoch) {done.completeExceptionally(cause);return;}
+                if(resume && !leaving && !closed) {
+                    boolean terminal=cause instanceof ServerError se && Set.of("AUTH_FAILED","BAD_TYPE","FORBIDDEN","BAD_PAYLOAD").contains(se.code());
+                    if(terminal)clearResume();
+                    if(!terminal && scheduleReconnect()) setState(State.CONNECTING,null);
+                    else {clearResume();setState(State.FAILED,cause);}
+                } else setState(leaving || closed ? State.DISCONNECTED : State.FAILED, leaving || closed ? null : cause);
             }
             done.completeExceptionally(cause);
             return;
         }
         synchronized (this) {
-            if (leaving || closed) {
+            if (epoch!=connectionEpoch || leaving || closed) {
                 opened.close();
-                setState(State.DISCONNECTED, null);
+                if(epoch==connectionEpoch)setState(State.DISCONNECTED, null);
                 done.completeExceptionally(new LocalReject("Connection attempt cancelled"));
                 return;
             }
             connection = opened;
+            transportGeneration++;
+            reconnectAttempts=0;
             protocol = version;
             setState(State.ONLINE, null);
             if (version == 2) startHeartbeat(opened);
@@ -298,6 +346,7 @@ public final class ChatService implements AutoCloseable {
         generalChatId = ok.path("generalChatId").asLong();
         maxFileBytes = ok.path("maxFileBytes").asLong(0);
         filePartBytes = ok.path("filePartBytes").asInt(0);
+        mediaPort=ok.path("mediaPort").asInt(0);
         long serverTimeout = ok.path("heartbeatTimeoutMs").asLong(0);
         pingEveryMs = serverTimeout > 0 ? Math.max(100, Math.min(HEARTBEAT_MS, serverTimeout / 3)) : HEARTBEAT_MS;
         return 2;
@@ -339,6 +388,11 @@ public final class ChatService implements AutoCloseable {
         return deliver(send(JSON, JsonCodec.encode(request), DATA).thenApply(ChatService::historyPage));
     }
 
+    public CompletableFuture<HistoryPage> pendingHistory(long after) {
+        if(after<0)throw new IllegalArgumentException("Negative cursor");
+        return deliver(send(JSON,JsonCodec.encode(JsonCodec.object("PENDING_HISTORY").put("afterMessageId",after)),DATA).thenApply(ChatService::historyPage));
+    }
+
     private static HistoryPage historyPage(Frame frame) {
         try {
             JsonNode page = JsonCodec.parse(frame.body());
@@ -373,14 +427,23 @@ public final class ChatService implements AutoCloseable {
     }
 
     public CompletableFuture<JsonNode> operation(ObjectNode request) {
-        return deliver(send(JSON, JsonCodec.encode(request), DATA).thenApply(frame -> {
-            try { return JsonCodec.parse(frame.body()); }
-            catch (IOException invalid) { throw new UncheckedIOException(invalid); }
-        }));
+        boolean durable=realAccount&&labnet.protocol.OperationPolicy.durable(request.path("type").asText());
+        if(durable&&!request.has("operationId"))request.put("operationId",UUID.randomUUID().toString());
+        byte[] body=JsonCodec.encode(request);long login=loginGeneration();
+        return deliver(operationAttempt(body,durable,login,0));
+    }
+    private CompletableFuture<JsonNode> operationAttempt(byte[] body,boolean durable,long login,int attempt){
+        return send(JSON,body,DATA).thenApply(frame->{try{return JsonCodec.parse(frame.body());}catch(IOException invalid){throw new UncheckedIOException(invalid);}})
+            .exceptionallyCompose(error->{
+                Throwable cause=unwrap(error);
+                if(!durable||attempt>=3||!(cause instanceof UnknownOutcome)||state()!=State.ONLINE||login!=loginGeneration())
+                    return CompletableFuture.failedFuture(cause);
+                return operationAttempt(body,true,login,attempt+1);
+            });
     }
 
     /** For {@link FileTransfer}: completes on a background thread (not the callbacks executor). */
-    CompletableFuture<Frame> request(int type, byte[] body, int expected) { return send(type, body, expected); }
+    CompletableFuture<Frame> request(int type, byte[] body, int expected) { return send(type, body, expected, true); }
 
     CompletableFuture<JsonNode> requestJson(ObjectNode request) {
         return send(JSON, JsonCodec.encode(request), DATA).thenApply(frame -> {
@@ -400,9 +463,10 @@ public final class ChatService implements AutoCloseable {
         ChatConnection target;
         synchronized (this) {
             leaving = true;
+            connectionEpoch++;cancelReconnect();clearResume();
             target = connection;
             if (target == null) {
-                if (state != State.CONNECTING) setState(State.DISCONNECTED, null);
+                setState(State.DISCONNECTED, null);
                 return deliver(CompletableFuture.completedFuture(null));
             }
         }
@@ -433,6 +497,7 @@ public final class ChatService implements AutoCloseable {
             if (closed) return;
             closed = true;
             leaving = true;
+            connectionEpoch++;cancelReconnect();clearResume();
             target = connection;
         }
         if (target != null) {
@@ -444,7 +509,8 @@ public final class ChatService implements AutoCloseable {
         timers.shutdown();
     }
 
-    private CompletableFuture<Frame> send(int type, byte[] body, int expected) {
+    private CompletableFuture<Frame> send(int type, byte[] body, int expected) { return send(type,body,expected,false); }
+    private CompletableFuture<Frame> send(int type, byte[] body, int expected,boolean bulk) {
         ChatConnection target;
         synchronized (this) {
             if (state != State.ONLINE || connection == null || leaving)
@@ -465,7 +531,8 @@ public final class ChatService implements AutoCloseable {
             return CompletableFuture.failedFuture(new LocalReject("Service is closed"));
         }
         try {
-            outbox.execute(() -> write(target, type, body, expected, stage, result));
+            Runnable task=()->write(target,type,body,expected,stage,result);
+            outbox.execute(bulk?PriorityOutbox.bulk(task):task);
         } catch (RejectedExecutionException full) {
             timeout.cancel(false);
             return CompletableFuture.failedFuture(new LocalReject("Too many pending messages"));
@@ -529,11 +596,38 @@ public final class ChatService implements AutoCloseable {
         synchronized (this) {
             if (connection != ended) return;
             connection = null;
-            protocol = 0;
+            protocol = 0;mediaPort=0;
             if (heartbeat != null) { heartbeat.cancel(false); heartbeat = null; }
             if (leaving || closed) setState(State.DISCONNECTED, null);
+            else if(scheduleReconnect()) setState(State.CONNECTING,null);
             else setState(State.FAILED, new ConnectionLost());
         }
+    }
+
+    /** Bounded retries; credentials are held only in this process, never written to disk. Caller holds lock. */
+    private boolean scheduleReconnect() {
+        if(!autoReconnect || resumeSecret==null || closed || leaving || reconnectAttempts>=20)return false;
+        long delay=Math.min(30000L,1000L << Math.min(reconnectAttempts++,5));
+        delay+=java.util.concurrent.ThreadLocalRandom.current().nextLong(250);
+        try {
+            reconnectTask=timers.schedule(()->{
+                final byte[] copy;
+                final long epoch;
+                synchronized(this) {
+                    reconnectTask=null;
+                    if(closed||leaving||resumeSecret==null||connection!=null)return;
+                    copy=resumeSecret.clone();epoch=connectionEpoch;
+                }
+                try {outbox.execute(()->{
+                    try {synchronized(this) {if(closed||leaving||epoch!=connectionEpoch)return;} open(new CompletableFuture<>(),false,copy,true,epoch);}
+                    finally {Arrays.fill(copy,(byte)0);}
+                });} catch(RejectedExecutionException ex) {
+                    Arrays.fill(copy,(byte)0);
+                    synchronized(this) { if(epoch==connectionEpoch && !scheduleReconnect())setState(State.FAILED,ex); }
+                }
+            },delay,TimeUnit.MILLISECONDS);
+            return true;
+        } catch(RejectedExecutionException ex) {return false;}
     }
 
     private void setState(State next, Throwable cause) {   // caller holds the lock

@@ -28,7 +28,7 @@ import java.util.function.Supplier;
  *   <li>a message of the conversation that is on screen in the focused window gives nothing (it is seen);</li>
  *   <li>the sound plays when the notification asks for it;</li>
  *   <li>the pop-up is a toast in the bottom-right corner of the window while the window is in front, and a
- *       Windows notification while it is minimised or another program is in front.</li>
+ *       branded desktop notification while it is minimised or another program is in front.</li>
  * </ul>
  * Every method runs on the JavaFX Application Thread.
  */

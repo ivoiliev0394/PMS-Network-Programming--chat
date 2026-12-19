@@ -270,7 +270,8 @@ public final class FileTransferDemo {
             check(message.path("attachment").path("attachmentId").asLong() == documentId
                     && "application/pdf".equals(message.path("attachment").path("contentType").asText()), "f02 attachment metadata");
             check(alice.op(send).path("message").path("messageId").asLong() == documentMessage, "f02 idempotent MESSAGE_SEND");
-            alice.denied(send.deepCopy().put("attachmentId", documentId + 999), "FORBIDDEN");
+            alice.denied(send.deepCopy().put("attachmentId", documentId + 999), "CLIENT_ID_CONFLICT");
+            alice.denied(send.deepCopy().put("clientMessageId", UUID.randomUUID().toString()).put("attachmentId", documentId + 999), "FORBIDDEN");
             var live = bob.event("MESSAGE", e -> e.path("message").path("messageId").asLong() == documentMessage);
             check(live.path("message").path("attachment").path("size").asLong() == document.length, "f02 live event carries the attachment");
             check(Arrays.equals(bob.download(documentId), document), "f02 bob downloads the same bytes");
@@ -347,9 +348,42 @@ public final class FileTransferDemo {
             eventually(() -> count(folder, "*.part") == before, "f07 partial file deleted");
             System.out.println("PASS f07 disconnect cancels the upload");
 
+            // C03: opt-in upload survives a connection loss, with owner-bound key and part bitmap.
+            long resumedId; String resumeKey;int resumeParts;
+            try(var leaving=new Client(server.port(),a+"r")){
+                leaving.login(true);
+                var resumable=leaving.op(JsonCodec.object("FILE_UPLOAD_START").put("fileName","resume.bin").put("contentType","application/octet-stream").put("size",two.length).put("sha256",sha(two)).put("resumable",true));
+                resumedId=resumable.path("uploadId").asLong();resumeKey=resumable.path("resumeKey").asText();resumeParts=resumable.path("parts").asInt();
+                check(!resumeKey.isBlank()&&resumeParts>1,"C03 resume metadata");leaving.sendPart(resumedId,two,0);
+            }
+            var resumeRequest=JsonCodec.object("FILE_UPLOAD_RESUME").put("uploadId",resumedId).put("resumeKey",resumeKey).put("sha256",sha(two));
+            carol.denied(resumeRequest,"UPLOAD_NOT_FOUND");
+            // Wait for the old session to close before a new login. No sleeps on production threads.
+            eventually(()->"UPLOADING".equals(status(db,resumedId)),"C03 partial retained");
+            Thread.sleep(500);
+            try(var resumed=new Client(server.port(),a+"r")){
+                resumed.login(false);var resumedReady=resumed.op(resumeRequest);
+                check(resumedReady.path("received").size()==1&&resumedReady.path("received").get(0).asInt()==0,"C03 received bitmap");
+                for(int part=1;part<resumeParts;part++)resumed.sendPart(resumedId,two,part);
+                var completed=resumed.finish(resumedId);check(completed.path("sha256").asText().equals(sha(two)),"C03 completed original digest");
+            }
+            System.out.println("PASS C03 opt-in upload resume");
+
             // f08 voice: the server reads the WAV itself
             byte[] voice = wav(1500);
-            var voiceDone = alice.upload("rec.wav", Wav.CONTENT_TYPE, voice, true);
+            var voiceReady = alice.start("rec.wav", Wav.CONTENT_TYPE, voice.length, sha(voice), true);
+            long voiceUpload=voiceReady.path("uploadId").asLong();
+            check(voiceReady.path("parts").asInt()>1,"F01 multipart voice fixture");
+            alice.sendPart(voiceUpload,voice,0);
+            var during=JsonCodec.object("MESSAGE_SEND").put("chatId",group).put("clientMessageId",UUID.randomUUID().toString()).put("content","Text during unfinished voice upload");
+            var duringMessage=alice.op(during).path("message");
+            long duringId=duringMessage.path("messageId").asLong();
+            check(duringId>0&&"UPLOADING".equals(status(db,voiceUpload)),"F01 text accepted while voice upload is unfinished");
+            bob.event("MESSAGE",e->e.path("message").path("messageId").asLong()==duringId);
+            check(alice.op(during).path("message").path("messageId").asLong()==duringId,"F01 text retry preserves ID");
+            bob.op(JsonCodec.object("MESSAGE_ACK").put("messageId",duringId).put("read",true));
+            for(int part=1;part<voiceReady.path("parts").asInt();part++)alice.sendPart(voiceUpload,voice,part);
+            var voiceDone=alice.finish(voiceUpload);
             check(voiceDone.path("durationMs").asInt() == 1500, "f08 duration from the WAV header");
             var voiceMessage = alice.send(group, voiceDone.path("attachmentId").asLong());
             check("VOICE".equals(voiceMessage.path("kind").asText()) && voiceMessage.path("content").asText().equals("Voice message (0:02)"), "f08 VOICE message and label");
@@ -359,6 +393,54 @@ public final class FileTransferDemo {
             long voiceMessageId = voiceMessage.path("messageId").asLong();
             bob.event("MESSAGE", e -> e.path("message").path("messageId").asLong() == voiceMessageId);
             check(carol.noMessage(voiceMessageId), "f08 a non-member gets no event");
+            check(Arrays.equals(bob.download(voiceDone.path("attachmentId").asLong()),voice),"F01 exact voice bytes and SHA-256 after interleaved text");
+            bob.op(JsonCodec.object("MESSAGE_ACK").put("messageId",voiceMessageId).put("read",true));
+            System.out.println("PASS F01 text delivered before unfinished voice upload completes, both ACKed");
+            String day=JsonCodec.read(duringMessage,labnet.protocol.ChatMessage.class).sentAt().atOffset(java.time.ZoneOffset.UTC).toLocalDate().toString();
+            var find=JsonCodec.object("CHAT_SEARCH").put("chatId",group).put("author",a.toUpperCase(java.util.Locale.ROOT)).put("content","UNFINISHED VOICE").put("dateFrom",day).put("dateTo",day);
+            var found=bob.op(find);check(found.path("messages").size()==1&&found.path("messages").get(0).path("messageId").asLong()==duringId,"C02 combined filters");
+            check(bob.op(find.deepCopy().put("beforeMessageId",duringId)).path("messages").isEmpty(),"C02 cursor excludes previous result");
+            check(bob.op(find.deepCopy().put("content","%_")).path("messages").isEmpty(),"C02 literal substring, not SQL wildcard");
+            check(bob.op(find.deepCopy().put("author",b)).path("messages").isEmpty(),"C02 incorrect author excluded");
+            carol.denied(find,"FORBIDDEN");
+            bob.denied(find.deepCopy().put("dateFrom","2026-02-30"),"BAD_PAYLOAD");
+            bob.op(JsonCodec.object("MESSAGE_HIDE").put("messageId",duringId));
+            check(bob.op(find).path("messages").isEmpty(),"C02 hidden message excluded");
+            check(alice.op(find).path("messages").size()==1,"C02 hiding by recipient does not affect sender");
+            System.out.println("PASS C02 history search filters, permissions and cursor");
+            var forwardPrivate=JsonCodec.object("MESSAGE_SEND").put("chatId",chat).put("clientMessageId",UUID.randomUUID().toString()).put("forwardId",duringId);
+            var forwardGroup=JsonCodec.object("MESSAGE_SEND").put("chatId",group).put("clientMessageId",UUID.randomUUID().toString()).put("forwardId",duringId);
+            long privateId=alice.op(forwardPrivate).path("message").path("messageId").asLong();
+            long groupId=alice.op(forwardGroup).path("message").path("messageId").asLong();
+            check(privateId>0&&groupId>0&&privateId!=groupId,"C13 independent destination records");
+            check(alice.op(forwardPrivate).path("message").path("messageId").asLong()==privateId,"C13 private retry idempotent");
+            check(alice.op(forwardGroup).path("message").path("messageId").asLong()==groupId,"C13 group retry idempotent");
+            System.out.println("PASS C13 multi-target forward protocol (UI selection requires manual test)");
+            // C01/C12: own text edit, optimistic revision, idempotent reaction and group pin permissions.
+            long editId=alice.op(JsonCodec.object("MESSAGE_SEND").put("chatId",group).put("clientMessageId",UUID.randomUUID().toString()).put("content","NEP original edit fixture")).path("message").path("messageId").asLong();
+            var edit=JsonCodec.object("MESSAGE_EDIT").put("messageId",editId).put("revision",0).put("content","NEP revised fixture");
+            bob.denied(edit,"FORBIDDEN");alice.op(edit);
+            var updated=bob.event("MESSAGE_UPDATED",e->e.path("message").path("messageId").asLong()==editId).path("message");
+            check(updated.path("content").asText().equals("NEP revised fixture")&&updated.path("extras").path("revision").asLong()==1,"C01 live edited text and revision");
+            alice.op(edit);alice.denied(edit.deepCopy().put("content","stale edit"),"EDIT_CONFLICT");
+            var react=JsonCodec.object("MESSAGE_REACTION").put("messageId",editId).put("emoji","👍").put("active",true);
+            bob.op(react);bob.op(react);
+            var pin=JsonCodec.object("MESSAGE_PIN").put("messageId",editId).put("active",true);
+            bob.denied(pin,"FORBIDDEN");alice.op(pin);
+            var pinned=bob.op(JsonCodec.object("CHAT_PINNED").put("chatId",group)).path("message");
+            check(pinned.path("messageId").asLong()==editId&&pinned.path("extras").path("reactions").path("👍").asLong()==1,"C12 pinned snapshot and no duplicate reaction");
+            carol.denied(react,"FORBIDDEN");bob.op(react.deepCopy().put("active",false));alice.op(pin.deepCopy().put("active",false));
+            check(!bob.op(JsonCodec.object("CHAT_PINNED").put("chatId",group)).has("message"),"C12 unpin");
+            System.out.println("PASS C01 and C12 message enhancement protocol");
+            // C08 group invitation privacy (reset so later fixtures keep their original assumptions).
+            server.enableCalls(0);
+            carol.op(JsonCodec.object("PRIVACY_SET").put("allowCalls",false).put("allowGroupAdd",false));
+            alice.denied(JsonCodec.object("GROUP_ADD").put("chatId",group).put("username",c),"PRIVACY_DENIED");
+            bob.op(JsonCodec.object("PRIVACY_SET").put("allowCalls",false).put("allowGroupAdd",true));
+            alice.denied(JsonCodec.object("CALL_START").put("chatId",chat).put("media","AUDIO"),"PRIVACY_DENIED");
+            bob.op(JsonCodec.object("PRIVACY_SET").put("allowCalls",true).put("allowGroupAdd",true));
+            carol.op(JsonCodec.object("PRIVACY_SET").put("allowCalls",true).put("allowGroupAdd",true));
+            System.out.println("PASS C08 privacy guards");
             byte[] noise = random(5000);
             long fake = alice.start("fake.wav", Wav.CONTENT_TYPE, noise.length, sha(noise), true).path("uploadId").asLong();
             alice.sendPart(fake, noise, 0);

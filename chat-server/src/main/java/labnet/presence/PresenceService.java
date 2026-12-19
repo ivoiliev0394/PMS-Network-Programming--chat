@@ -35,13 +35,13 @@ public final class PresenceService implements AutoCloseable {
 
     private final StoreGateway store;
     private final PostgresChatStore db;
-    private final Function<String, Room.Peer> lookup;
+    private final Function<String, List<Room.Peer>> lookup;
     private final Set<String> live = ConcurrentHashMap.newKeySet();
     private final ScheduledThreadPoolExecutor sweeper = new ScheduledThreadPoolExecutor(1,
             Thread.ofPlatform().name("presence-sweeper").daemon(true).factory());
 
     /** {@code lookup}: the logged-in peer of a username, or null. */
-    public PresenceService(StoreGateway store, PostgresChatStore db, Function<String, Room.Peer> lookup) {
+    public PresenceService(StoreGateway store, PostgresChatStore db, Function<String, List<Room.Peer>> lookup) {
         this.store = store;
         this.db = db;
         this.lookup = lookup;
@@ -96,8 +96,7 @@ public final class PresenceService implements AutoCloseable {
     /** Sends each event to its recipient if that user has a live protocol-2 session now. */
     private void deliver(List<Directed> directed) {
         for (var item : directed) {
-            Room.Peer target = lookup.apply(item.recipient());
-            if (target != null && target.json()) target.send(new Frame(EVENT_JSON, 0, JsonCodec.encode(item.event())));
+            for(Room.Peer target:lookup.apply(item.recipient()))if(target.json()&&!target.retired())target.send(new Frame(EVENT_JSON,0,JsonCodec.encode(item.event())));
         }
     }
 

@@ -1,4 +1,4 @@
-# PostgreSQL — схема и работа (стъпки 1–10)
+# PostgreSQL — схема и работа (Step 11 + NEP audit candidate)
 
 [Главен README](../README.md) · [Step 4](steps/STEP_04.md) · [Тестове](TESTING.md)
 
@@ -112,3 +112,11 @@ if ($LASTEXITCODE -ne 0) { throw "Backup validation failed" }
 Архивът съдържа чувствителни данни: пазете го извън Git. Списъкът от `pg_restore -l` проверява четимостта, не е пълен restore test. Пробно възстановяване се прави в отделна празна база. Файлов rollback на Java не връща SQL миграции. Никога не изпълнявайте `flyway clean`, DROP/TRUNCATE или тестов reset върху `pms_chat`.
 
 [Исторически benchmark на Step 4](archive/BENCHMARK_STEP_04.md) — отделен от актуалните приемателни проверки.
+
+
+## Миграции след Step 10
+
+V9 `session_resume_tokens`: хеширани токени с валидност 12 часа. V10 `group_create_requests`: първичен ключ (user_id, operation_id), FK users ON DELETE CASCADE, SHA-256 fingerprint и първоначален chat_id. Няма FK към chats умишлено: след изтриване на групата повторение не трябва да я създава отново. Не пази текст на заявката. Записът се създава в същата транзакция като групата и OWNER членството. V1–V9 остават непроменени; очакваните приложни таблици след V10 са 26 (22 от NEP + 4 допълнителни), без flyway_schema_history. V10 е кандидат и изисква `db01` и E01 тестовете с реална PostgreSQL. Направете backup на реалната база и файловете преди първото стартиране с V10. Никога не използвайте `PMS_TEST_DB_RESET=YES` върху pms_chat.
+
+
+V11: `messages.revision`, `edited_at`, `pinned_at`, partial unique index за един live pin и `message_reactions` с PK (message_id, user_id, emoji), FK cascade. V12: `user_profiles.allow_calls`, `allow_group_add`, default true за съвместимост със съществуващите потребители. Общо 27 приложни таблици след V1–V12, без Flyway history. Миграциите са написани, но не са изпълнени в PostgreSQL тук. Архивирайте основната база и файловете преди миграция; не редактирайте V1–V9.

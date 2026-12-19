@@ -40,7 +40,7 @@ final class AuthDialog {
         Dialog<Credentials> dialog = new Dialog<>();
         dialog.initOwner(owner);
         dialog.initModality(Modality.WINDOW_MODAL);
-        dialog.setTitle(register ? "Create account | PMS Chat" : "Login | PMS Chat");
+        dialog.setTitle(register ? "Create account | Leafgram" : "Login | Leafgram");
         var pane = dialog.getDialogPane();
         pane.getStyleClass().add("auth-dialog");
         FontScale.style(pane);
@@ -49,17 +49,18 @@ final class AuthDialog {
 
         var title = new Label(register ? "Create your account" : "Welcome back");
         title.getStyleClass().add("auth-title");
-        var subtitle = new Label(register ? "Register to start chatting securely." : "Sign in to access your messages and history.");
+        title.setGraphic(Leafgram.logo(34)); title.setGraphicTextGap(10);
+        var subtitle = new Label(register ? "Register to start chatting securely." : "Leafgram remembers usernames on this computer. Passwords are never saved.");
         subtitle.getStyleClass().add("auth-subtitle"); subtitle.setWrapText(true);
         var username = new TextField(initial);
         username.setPromptText("Enter username"); username.setEditable(!fixedName);
         var password = new PasswordField(); password.setPromptText("Enter password");
         var confirm = new PasswordField(); confirm.setPromptText("Repeat password");
         var error = new Label(); error.getStyleClass().add("auth-error"); error.setWrapText(true);
-        error.setMinHeight(44);
-        error.setPrefHeight(44);
+        error.setMinHeight(javafx.scene.layout.Region.USE_PREF_SIZE);
+        error.setPrefWidth(420);
         error.setMaxWidth(Double.MAX_VALUE);
-        error.setManaged(true);
+        error.managedProperty().bind(error.visibleProperty());
         // The reason of the last refusal (the server's or the form's own) and a Caps Lock warning share this line.
         String[] problem = {failed};
         Runnable showProblem = () -> {
@@ -69,10 +70,13 @@ final class AuthDialog {
             if (caps) text = text.isEmpty() ? "Caps Lock is on." : text + (text.endsWith(".") ? " " : ". ") + "Caps Lock is on.";
             error.setText(text);
             error.setVisible(!text.isEmpty());
+            if (dialog.isShowing()) Platform.runLater(() -> {
+                if (dialog.isShowing()) pane.getScene().getWindow().sizeToScene();
+            });
         };
         showProblem.run();
         for (var field : new PasswordField[] {password, confirm}) {
-            field.addEventHandler(KeyEvent.KEY_RELEASED, e -> showProblem.run());
+            field.addEventHandler(KeyEvent.KEY_RELEASED, e -> { if(e.getCode()==KeyCode.CAPS) showProblem.run(); });
             field.focusedProperty().addListener((observable, before, now) -> showProblem.run());
         }
         var fields = new VBox(12, title, subtitle, field("Username", username));

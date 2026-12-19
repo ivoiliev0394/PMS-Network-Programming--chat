@@ -135,3 +135,12 @@ mvn -q -pl chat-client-javafx javafx:run
 [Индекс на документацията](docs/README.md)
 
 [Финален приемателен отчет — 13.12.2026](docs/FINAL_ACCEPTANCE_1_10.md).
+
+### Step 11 integration candidate
+
+See [Step 11](docs/steps/STEP_11.md) for deployment, recovery, live media, limitations and acceptance requirements. Do not deploy until the local and cross-network tests have passed.
+
+
+### NEP local completion candidate (V10–V15)
+
+Виж [приемателния план](docs/steps/STEP_11_NEP_LOCAL_COMPLETION.md) и [регистъра](docs/NEP_AUDIT_BACKLOG.md). Локалният multi-device режим е opt-in `PMS_MULTI_DEVICE=true`; обновете всички клиенти за UDP v2. Не включвайте public mode преди обща регресия и защита на файловете. Backup на основната DB и attachment storage преди миграции.

@@ -30,8 +30,10 @@ final class ConversationActions {
     private static final class View {
         final AccountContext account; final Dialog<Void> dialog=new Dialog<>(); final VBox body=new VBox(12); final Label status=label("");
         boolean busy;
+        // Retained for this management view only; never silently retry a mutation with a new UUID.
+        ObjectNode pendingGroupCreate;
         View(AccountContext a,Window owner,String title,String subtitle) {
-            account=a; dialog.setTitle(title+" | PMS Chat"); dialog.initOwner(owner); dialog.setResizable(true);
+            account=a; dialog.setTitle(title+" | Leafgram"); dialog.initOwner(owner); dialog.setResizable(true);
             var pane=dialog.getDialogPane(); pane.getStyleClass().addAll("auth-dialog","management-dialog"); FontScale.style(pane);
             pane.setPrefWidth(650); body.setPadding(new Insets(0));
             var heading=label(title); heading.getStyleClass().add("auth-title"); var sub=label(subtitle+"  •  "+a.name()); sub.getStyleClass().add("auth-subtitle");
@@ -87,7 +89,7 @@ final class ConversationActions {
         var t=field(title);t.setText(initial);var form=new VBox(10,label(title),t);form.getStyleClass().add("management-form");p.setContent(form);p.setPrefWidth(430);var save=new ButtonType("Save",ButtonBar.ButtonData.OK_DONE);p.getButtonTypes().addAll(save,ButtonType.CANCEL);styleDialogButtons(p);p.lookupButton(save).disableProperty().bind(t.textProperty().isEmpty());d.setResultConverter(b->b==save?t.getText().strip():null);d.showAndWait().ifPresent(done);
     }
     static boolean confirm(Window owner,String title,String explanation,String action){
-        var d=new Dialog<ButtonType>(); d.initOwner(owner);d.setTitle(title+" | PMS Chat");
+        var d=new Dialog<ButtonType>(); d.initOwner(owner);d.setTitle(title+" | Leafgram");
         var p=d.getDialogPane();p.getStyleClass().addAll("auth-dialog","management-dialog");FontScale.style(p);
         var h=label(title);h.getStyleClass().add("auth-title");var content=new VBox(12,h,label(explanation));content.getStyleClass().add("management-form");p.setContent(content);p.setPrefWidth(440);
         var yes=new ButtonType(action,ButtonBar.ButtonData.OK_DONE);p.getButtonTypes().addAll(ButtonType.CANCEL,yes);styleDialogButtons(p);
@@ -157,12 +159,22 @@ final class ConversationActions {
         var leave=button("Leave group",()->selected(v,l,n->{if(confirm(v.window(),"Leave group?","You will lose access to this group.","Leave group"))v.mutate(req("GROUP_LEAVE").put("chatId",n.path("id").asLong()),refresh);}));
         selectionRequired(l,open,membersButton,photo,leave);
         edit.disableProperty().bind(Bindings.createBooleanBinding(()->{var n=l.getSelectionModel().getSelectedItem();return n==null||text(n,"role").equals("MEMBER");},l.getSelectionModel().selectedItemProperty()));
-        v.body.getChildren().addAll(l,section("Conversations",button("New group",()->groupForm(v,null,refresh)),open),section("Manage group",membersButton,photo,edit,leave,button("Refresh",refresh)),section("Owner actions",remove));v.show(refresh);
+        v.body.getChildren().addAll(l,section("Conversations",button("New group / retry",()->groupForm(v,null,refresh)),open,button("Forget pending creation",()->{
+            if(v.pendingGroupCreate!=null&&confirm(v.window(),"Forget pending creation?","The server may already have created this group. Refresh the list before starting a new creation.","Forget")){v.pendingGroupCreate=null;refresh.run();}
+        })),section("Manage group",membersButton,photo,edit,leave,button("Refresh",refresh)),section("Owner actions",remove));v.show(refresh);
+    }
+    private static void sendGroupCreate(View v,ObjectNode request){
+        v.pendingGroupCreate=request;
+        v.call(request,r->{v.pendingGroupCreate=null;v.account.refreshUsers();v.account.openChat(r.path("chatId").asLong());v.dialog.close();});
     }
     private static void groupForm(View v,JsonNode group,Runnable refresh){
+        if(group==null&&v.pendingGroupCreate!=null){
+            if(confirm(v.window(),"Retry group creation?","Retry the previous group creation with its original operation ID. This cannot create a duplicate if the server already accepted it.","Retry"))sendGroupCreate(v,v.pendingGroupCreate);
+            return;
+        }
         var d=new Dialog<ObjectNode>();d.initOwner(v.window());d.setTitle(group==null?"New group":"Edit group");d.setResizable(true);var p=d.getDialogPane();p.getStyleClass().addAll("auth-dialog","management-dialog");FontScale.style(p);
         var name=field("Group name");var desc=new TextArea();desc.setPromptText("Description (optional)");desc.setPrefRowCount(3);if(group!=null){name.setText(text(group,"title"));desc.setText(text(group,"description"));}var form=new VBox(10,label("Group name"),name,label("Description"),desc);form.getStyleClass().add("management-form");p.setContent(form);p.setPrefWidth(460);var save=new ButtonType("Save",ButtonBar.ButtonData.OK_DONE);p.getButtonTypes().addAll(save,ButtonType.CANCEL);styleDialogButtons(p);p.lookupButton(save).disableProperty().bind(name.textProperty().isEmpty());
-        d.setResultConverter(b->{if(b!=save)return null;var n=req(group==null?"GROUP_CREATE":"GROUP_EDIT").put("title",name.getText().strip());if(!desc.getText().isBlank())n.put("description",desc.getText().strip());if(group!=null)n.put("chatId",group.path("id").asLong());return n;});d.showAndWait().ifPresent(n->v.call(n,r->{v.account.refreshUsers();if(group==null){v.account.openChat(r.path("chatId").asLong());v.dialog.close();}else refresh.run();}));
+        d.setResultConverter(b->{if(b!=save)return null;var n=req(group==null?"GROUP_CREATE":"GROUP_EDIT").put("title",name.getText().strip());if(!desc.getText().isBlank())n.put("description",desc.getText().strip());if(group!=null)n.put("chatId",group.path("id").asLong());else n.put("operationId",UUID.randomUUID().toString());return n;});d.showAndWait().ifPresent(n->{if(group==null)sendGroupCreate(v,n);else v.call(n,r->{v.account.refreshUsers();refresh.run();});});
     }
     private static void members(AccountContext a,Window owner,JsonNode group){
         long id=group.path("id").asLong(); var v=new View(a,owner,"Group members",text(group,"title"));
@@ -223,6 +235,7 @@ final class ConversationActions {
         String[][] settings={{"EVERYONE","Everyone","Anyone can see your details. Only accepted contacts can start a chat."},{"CONTACTS","Contacts only","Accepted contacts can see your details and start a chat."},{"NOBODY","Only me","Nobody else can see your details. Accepted contacts can still message you."}};
         for(var setting:settings){var radio=new RadioButton(setting[1]);radio.setUserData(setting[0]);radio.setToggleGroup(visibility);radio.getStyleClass().add("privacy-radio");options.put(setting[0],radio);var hint=label(setting[2]);hint.getStyleClass().add("auth-hint");var option=new VBox(4,radio,hint);option.getStyleClass().add("privacy-option");option.setOnMouseClicked(e->radio.setSelected(true));privacy.getChildren().add(option);}
         privacy.getChildren().add(label("Private messaging requires accepted contacts. Blocking always prevents private messaging."));
+        privacy.getChildren().add(button("Invitation privacy",()->invitationPrivacy(a,v.window())));
         Consumer<JsonNode> read=n->{first.setText(text(n,"first_name"));last.setText(text(n,"last_name"));email.setText(text(n,"email"));String date=text(n,"birth_date");birth.setValue(date.isBlank()?null:java.time.LocalDate.parse(date));about.setText(text(n,"about"));var choice=options.get(text(n,"profile_visibility"));if(choice!=null)choice.setSelected(true);};
         var saveType=new ButtonType("Save profile",ButtonBar.ButtonData.OK_DONE);var pane=v.dialog.getDialogPane();pane.getButtonTypes().addFirst(saveType);styleDialogButtons(pane);
         var save=(Button)pane.lookupButton(saveType);save.setDisable(true);
@@ -242,13 +255,19 @@ final class ConversationActions {
         v.body.disableProperty().addListener((o,old,disabled)->save.setDisable(disabled||visibility.getSelectedToggle()==null));
         v.show(()->v.call(req("PROFILE_GET"),r->{var n=r.path("items").path(0);if(n.isMissingNode()){v.status.setText("Profile unavailable.");return;}read.accept(n);save.setDisable(visibility.getSelectedToggle()==null);}));
     }
+    private static void invitationPrivacy(AccountContext a,Window owner){
+        var v=new View(a,owner,"Invitation privacy","These controls apply on the server to new invitations, not to calls you already joined.");
+        var calls=new CheckBox("Allow incoming audio/video call invitations");var groups=new CheckBox("Allow other users to add me to groups");
+        var save=button("Save privacy",()->v.call(req("PRIVACY_SET").put("allowCalls",calls.isSelected()).put("allowGroupAdd",groups.isSelected()),r->v.status.setText("Invitation privacy saved")));
+        v.body.getChildren().addAll(calls,groups,save);v.show(()->v.call(req("PRIVACY_GET"),r->{calls.setSelected(r.path("allowCalls").asBoolean());groups.setSelected(r.path("allowGroupAdd").asBoolean());}));
+    }
     static void styleMenu(ContextMenu menu) {
         if (!menu.getStyleClass().contains("pms-menu")) menu.getStyleClass().add("pms-menu");
         FontScale.style(menu.getScene());   // Step 10: with the font size of the shown account
     }
     private static DialogPane messagingPane(Dialog<?> dialog, Window owner, String title, double width) {
         if (owner != null) dialog.initOwner(owner);
-        dialog.setTitle(title + " | PMS Chat"); dialog.setResizable(true);
+        dialog.setTitle(title + " | Leafgram"); dialog.setResizable(true);
         var pane = dialog.getDialogPane();
         pane.getStyleClass().addAll("auth-dialog", "management-dialog", "messaging-dialog");
         FontScale.style(pane);
@@ -261,15 +280,23 @@ final class ConversationActions {
     }
     static <T> Optional<T> selectOption(Window owner, String title, String subtitle, String action, List<T> options, Function<T,String> render) {
         if (options.isEmpty()) return Optional.empty();
-        var dialog = new Dialog<T>(); var pane = messagingPane(dialog, owner, title, 460);
+        boolean retry = "Retry sending".equals(title);
+        var dialog = new Dialog<T>(); var pane = messagingPane(dialog, owner, title, retry?650:460);
         var body = messagingBody(title, subtitle);
         var choices = new ListView<T>(); choices.getStyleClass().add("management-list");
-        choices.setPrefHeight(Math.min(250, Math.max(66, options.size()*44+12)));
+        choices.setPrefHeight(retry ? Math.min(390,Math.max(165,options.size()*140+20)) : Math.min(250, Math.max(66, options.size()*44+12)));
+        if (retry) { choices.setMinHeight(160); VBox.setVgrow(choices,Priority.ALWAYS); }
         choices.getItems().setAll(options);
         choices.setCellFactory(v -> new ListCell<>() {
             @Override protected void updateItem(T item, boolean empty) {
                 super.updateItem(item, empty); setText(null); setGraphic(null);
-                if (!empty && item != null) { var value = label(render.apply(item)); value.setMaxWidth(365); setGraphic(value); }
+                if (!empty && item != null) {
+                    var value = label(render.apply(item));
+                    value.prefWidthProperty().bind(Bindings.max(120,choices.widthProperty().subtract(62)));
+                    value.setMinHeight(Region.USE_PREF_SIZE);
+                    if(retry) value.getStyleClass().add("retry-entry");
+                    setGraphic(value);
+                }
             }
         });
         choices.getSelectionModel().selectFirst(); body.getChildren().add(choices); pane.setContent(body);
@@ -277,6 +304,117 @@ final class ConversationActions {
         pane.getButtonTypes().addAll(ButtonType.CANCEL, ok); styleDialogButtons(pane);
         pane.lookupButton(ok).disableProperty().bind(choices.getSelectionModel().selectedItemProperty().isNull());
         dialog.setResultConverter(type -> type == ok ? choices.getSelectionModel().getSelectedItem() : null);
+        return dialog.showAndWait();
+    }
+    static Optional<String> edit(Window owner,String original) {
+        var dialog = new Dialog<String>();
+        var pane = messagingPane(dialog,owner,"Edit message",580);
+        var body = messagingBody("Edit message","Enter starts a new line. Ctrl+Enter saves the changes.");
+        var input = new TextArea(original);
+        input.getStyleClass().add("leaf-editor");
+        input.setAccessibleText("Message text");
+        input.setWrapText(true);
+        input.setPrefRowCount(7);
+        VBox.setVgrow(input,Priority.ALWAYS);
+        var count = label("");
+        var save = new ButtonType("Save changes", ButtonBar.ButtonData.OK_DONE);
+        pane.getButtonTypes().setAll(ButtonType.CANCEL,save);
+        styleDialogButtons(pane);
+        var button=(Button)pane.lookupButton(save);
+        Runnable check=()->{
+            int bytes=labnet.Frame.bytes(input.getText()).length;
+            count.setText(bytes+" / 4096 bytes");
+            count.getStyleClass().setAll("label", bytes>4096?"auth-error":"auth-hint");
+            button.setDisable(input.getText().isBlank() || original.equals(input.getText()) || bytes>4096);
+        };
+        input.textProperty().addListener((v,old,value)->check.run());
+        check.run();
+        input.addEventFilter(javafx.scene.input.KeyEvent.KEY_PRESSED,e->{
+            if(e.isShortcutDown() && e.getCode()==javafx.scene.input.KeyCode.ENTER) {e.consume();button.fire();}
+        });
+        body.getChildren().addAll(input,count);
+        pane.setContent(body);
+        dialog.setResultConverter(b->b==save?input.getText():null);
+        dialog.setOnShown(e->{input.requestFocus();input.end();});
+        return dialog.showAndWait();
+    }
+
+    static Optional<String> reaction(Window owner,String action) {
+        var dialog=new Dialog<String>();
+        var pane=messagingPane(dialog,owner,action,410);
+        var body=messagingBody(action,"Choose a reaction");
+        var keys=new FlowPane(8,8);
+        for(String emoji:EmojiPalette.REACTIONS) keys.getChildren().add(EmojiPalette.key(emoji,v->{
+            dialog.setResult(v);
+            dialog.close();
+        }));
+        body.getChildren().add(keys);
+        pane.setContent(body);
+        pane.getButtonTypes().add(ButtonType.CANCEL);
+        dialog.setResultConverter(b->null);
+        styleDialogButtons(pane);
+        return dialog.showAndWait();
+    }
+
+    static void states(Window owner, AccountContext account) {
+        var d=new Dialog<Void>();
+        var pane=messagingPane(d,owner,"Message states",580);
+        var body=messagingBody("Message states","Fast transitions may only appear briefly. Unconfirmed means the server outcome is unknown.");
+        if (account!=null && account.online()) {
+            var trace=label("");
+            trace.getStyleClass().add("last-send");
+            trace.textProperty().bind(Bindings.concat("Latest send  ·  ",account.lastSendProperty()));
+            trace.managedProperty().bind(trace.visibleProperty());
+            trace.visibleProperty().bind(account.lastSendProperty().isNotEmpty());
+            body.getChildren().add(trace);
+        }
+        String[][] states={
+            {"Created","Prepared on this device."},{"Queued","Saved locally, waiting to send."},
+            {"Sending","Waiting for server confirmation."},{"Accepted","Stored by the server."},
+            {"Pending delivery","No recipient has acknowledged delivery."},
+            {"Partially delivered","Some recipients have received it."},
+            {"Delivered","All recipients have received it."},
+            {"Partially read","Some recipients have read it."},
+            {"Read","All recipients have read it."},{"Failed","Saving failed or the server rejected the request."}};
+        var grid=new GridPane();
+        grid.setHgap(15);grid.setVgap(10);
+        var left=new ColumnConstraints();left.setPercentWidth(38);
+        var right=new ColumnConstraints();right.setPercentWidth(62);
+        grid.getColumnConstraints().addAll(left,right);
+        for(int i=0;i<states.length;i++){
+            var state=label(states[i][0]);
+            state.getStyleClass().add(i==9?"auth-error":"auth-field-label");
+            grid.addRow(i,state,label(states[i][1]));
+        }
+        var scroller=new ScrollPane(grid);scroller.getStyleClass().add("states-scroll");scroller.setFitToWidth(true);scroller.setPrefViewportHeight(350);
+        body.getChildren().add(scroller);
+        pane.setContent(body);
+        pane.getButtonTypes().add(ButtonType.CLOSE);
+        styleDialogButtons(pane);
+        d.show();
+    }
+
+    /** Explicit multi-selection; each target gets its own reliable MESSAGE_SEND request. */
+    static <T> Optional<List<T>> selectOptions(Window owner, String title, String subtitle, String action, List<T> options, Function<T,String> render) {
+        if (options.isEmpty()) return Optional.empty();
+        var dialog = new Dialog<List<T>>(); var pane = messagingPane(dialog, owner, title, 460);
+        var body = messagingBody(title, subtitle);
+        var choices = new VBox(8); var selected = new LinkedHashSet<T>();
+        var count = new javafx.beans.property.SimpleIntegerProperty(0);
+        for (T option : options) {
+            var check = new CheckBox(render.apply(option)); check.setWrapText(true);
+            check.selectedProperty().addListener((o, before, now) -> {
+                if(now) selected.add(option); else selected.remove(option); count.set(selected.size());
+            });
+            choices.getChildren().add(check);
+        }
+        var scroll = new ScrollPane(choices); scroll.setFitToWidth(true); scroll.setPrefViewportHeight(250);
+        var summary = label(""); summary.textProperty().bind(count.asString("Selected: %d"));
+        body.getChildren().addAll(scroll, summary); pane.setContent(body);
+        var ok = new ButtonType(action, ButtonBar.ButtonData.OK_DONE);
+        pane.getButtonTypes().addAll(ButtonType.CANCEL, ok); styleDialogButtons(pane);
+        pane.lookupButton(ok).disableProperty().bind(count.isEqualTo(0));
+        dialog.setResultConverter(type -> type == ok ? List.copyOf(selected) : null);
         return dialog.showAndWait();
     }
     static void renderReferences(VBox target, labnet.fx.model.ChatLine line) {
@@ -308,7 +446,7 @@ final class ConversationActions {
     }
     private static HBox receiptRow(JsonNode n) {
         String read = text(n,"read_at"), delivered = text(n,"delivered_at");
-        String state = !read.isBlank() ? "Read" : !delivered.isBlank() ? "Delivered" : "Awaiting delivery";
+        String state = !read.isBlank() ? "Read" : !delivered.isBlank() ? "Delivered" : "Pending delivery";
         var name = label(text(n,"username")); name.getStyleClass().add("detail-person");
         var spacer = new Region(); HBox.setHgrow(spacer,Priority.ALWAYS);
         var badge = label(state); badge.getStyleClass().addAll("receipt-pill", !read.isBlank()?"pill-read":!delivered.isBlank()?"pill-delivered":"pill-waiting");
@@ -341,55 +479,82 @@ final class ConversationActions {
             pane.getScene().getWindow().sizeToScene();
         })); dialog.show();
     }
-    static void history(AccountContext account) {
+    static void history(AccountContext account, Window owner,
+                        java.util.function.Supplier<ListCell<labnet.fx.model.ChatLine>> cells,
+                        long focusId, Runnable onClose) {
         long chat=account.chatId(account.current()); if(chat==0)return;
-        var owner=Window.getWindows().stream().filter(Window::isFocused).findFirst().orElse(null);
-        var dialog=new Dialog<Void>(); var pane=messagingPane(dialog,owner,"Conversation history",680);
+        var dialog=new Dialog<Void>(); var pane=messagingPane(dialog,owner,"Conversation history",760);
         var body=messagingBody("Conversation history",account.title(account.current())+"  •  "+account.name());
-        var history=new ListView<labnet.fx.model.ChatLine>(); history.setPrefHeight(385); history.getStyleClass().addAll("management-list","history-list"); history.setPlaceholder(label("No messages on this page"));
-        history.setCellFactory(v->new ListCell<>() {
-            @Override protected void updateItem(labnet.fx.model.ChatLine line, boolean empty){
-                super.updateItem(line,empty);setText(null);setGraphic(null);if(empty||line==null)return;
-                var name=label(line.sender().isBlank()?"System":line.sender());name.getStyleClass().add("bubble-author");
-                var time=label(line.timeText());time.getStyleClass().add("bubble-time");var spacer=new Region();HBox.setHgrow(spacer,Priority.ALWAYS);
-                var header=new HBox(8,name,spacer,time);header.setAlignment(Pos.CENTER_LEFT);
-                var refs=new VBox(4);renderReferences(refs,line);var content=label(line.body());content.getStyleClass().add("bubble-content");
-                var card=new VBox(6,header,refs,content);card.getStyleClass().addAll("history-card",line.kind()==labnet.fx.model.ChatLine.Kind.OWN?"history-own":"history-other");
-                card.prefWidthProperty().bind(javafx.beans.binding.Bindings.max(120,widthProperty().subtract(36)));card.setMaxWidth(Region.USE_PREF_SIZE);setGraphic(card);
-            }
+        var history=new ListView<labnet.fx.model.ChatLine>(); history.setPrefHeight(Math.clamp(javafx.stage.Screen.getPrimary().getVisualBounds().getHeight()-505,170,380)); history.getStyleClass().addAll("management-list","history-list"); history.setPlaceholder(label("No messages on this page"));
+        history.setCellFactory(v -> {
+            var cell=cells.get();
+            return cell;
+        });
+        javafx.beans.value.ChangeListener<labnet.client.ChatService.State> watch=(v,old,state)->{
+            if (!account.online()) dialog.close();
+        };
+        account.stateProperty().addListener(watch);
+        dialog.setOnHidden(e -> {
+            account.stateProperty().removeListener(watch);
+            onClose.run();
         });
         var older=button("Older messages",()->{});var newest=button("Newest messages",()->{});
         var summary=label("Loading history...");summary.getStyleClass().add("muted-label");
         var controls=new HBox(8,older,newest); controls.setAlignment(Pos.CENTER_LEFT);
-        body.getChildren().addAll(controls,summary,history);VBox.setVgrow(history,Priority.ALWAYS);pane.setContent(body);
+        var author=field("Exact username (optional)");var contains=field("Text contains (optional)");
+        var from=new DatePicker();from.setEditable(false);from.setPromptText("From (UTC)");
+        var to=new DatePicker();to.setEditable(false);to.setPromptText("Through (UTC)");
+        var search=button("Search",()->{});var clear=button("Clear filters",()->{});
+        var filters=new VBox(6,new HBox(8,author,contains),new HBox(8,from,to),new HBox(8,search,clear));
+        HBox.setHgrow(author,Priority.ALWAYS);HBox.setHgrow(contains,Priority.ALWAYS);
+        body.getChildren().addAll(filters,controls,summary,history);VBox.setVgrow(history,Priority.ALWAYS);pane.setContent(body);
         pane.getButtonTypes().add(ButtonType.CLOSE);styleDialogButtons(pane);
-        var cursor=new long[]{Long.MAX_VALUE};var pageNumber=new int[]{1};
+        var cursor=new long[]{focusId>0 ? focusId+1 : Long.MAX_VALUE};var pageNumber=new int[]{1};
+        var filter=new ObjectNode[]{JsonCodec.object("CHAT_HISTORY")};
         Runnable load=()->{
-            older.setDisable(true);newest.setDisable(true);summary.setText("Loading history...");
-            var request=JsonCodec.object("CHAT_HISTORY").put("chatId",chat).put("limit",20);
+            older.setDisable(true);newest.setDisable(true);filters.setDisable(true);summary.setText("Loading history...");
+            var request=filter[0].deepCopy().put("chatId",chat).put("limit",20);
             if(cursor[0]!=Long.MAX_VALUE)request.put("beforeMessageId",cursor[0]);
             account.operation(request).whenComplete((page,failed)->{
-                if(!dialog.isShowing())return;newest.setDisable(false);
+                if(!dialog.isShowing())return;newest.setDisable(false);filters.setDisable(false);
                 if(failed!=null){summary.setText(UiText.describe(failed));return;}
                 var lines=new ArrayList<labnet.fx.model.ChatLine>();long first=Long.MAX_VALUE;
                 try{
                     for(var item:page.path("messages")){
                         var message=JsonCodec.read(item,labnet.protocol.ChatMessage.class);
-                        first=Math.min(first,message.messageId());lines.add(labnet.fx.model.ChatLine.stored(message,account.name()));account.viewedHistory(message);
+                        first=Math.min(first,message.messageId());lines.add(labnet.fx.model.ChatLine.stored(message,account.name()));
+                        if("CHAT_HISTORY".equals(request.path("type").asText()))account.viewedHistory(message);
                     }
-                    history.getItems().setAll(lines);if(!lines.isEmpty())history.scrollTo(lines.size()-1);
+                    history.getItems().setAll(lines);
+                    if(!lines.isEmpty()) history.scrollTo(lines.size()-1);
+                    if (focusId>0 && request.path("beforeMessageId").asLong()==focusId+1) {
+                        var pin = lines.stream().filter(l -> l.messageId()==focusId).findFirst();
+                        if (pin.isPresent()) history.getSelectionModel().select(pin.get());
+                        else { summary.setText("The pinned message is no longer available."); return; }
+                    }
                     boolean more=first!=Long.MAX_VALUE&&page.path("hasMore").asBoolean();cursor[0]=first;older.setDisable(!more);
-                    summary.setText("Page "+pageNumber[0]+"  •  "+lines.size()+" messages"+(more?"  •  Older messages available":"  •  Beginning of history"));
+                    boolean searching="CHAT_SEARCH".equals(request.path("type").asText());
+                    summary.setText((searching?"Matches · page ":"Page ")+pageNumber[0]+"  •  "+lines.size()+" messages"+(more?"  •  Older results available":"  •  No more results"));
                 }catch(java.io.IOException invalid){summary.setText("Invalid history response");}
             });
         };
-        older.setOnAction(e->{pageNumber[0]++;load.run();});newest.setOnAction(e->{cursor[0]=Long.MAX_VALUE;pageNumber[0]=1;load.run();});
+        Runnable restart=()->{cursor[0]=Long.MAX_VALUE;pageNumber[0]=1;load.run();};
+        search.setOnAction(e->{
+            var q=JsonCodec.object("CHAT_SEARCH");String user=author.getText().strip(),term=contains.getText().strip();
+            if(!user.isEmpty()){if(!labnet.Frame.validName(user)){summary.setText("Enter a valid exact username.");return;}q.put("author",user);}
+            if(!term.isEmpty()){if(term.length()>256){summary.setText("Search text is limited to 256 characters.");return;}q.put("content",term);}
+            if(from.getValue()!=null)q.put("dateFrom",from.getValue().toString());if(to.getValue()!=null)q.put("dateTo",to.getValue().toString());
+            if(from.getValue()!=null&&to.getValue()!=null&&from.getValue().isAfter(to.getValue())){summary.setText("From must not be after Through.");return;}
+            if(q.size()==1){summary.setText("Enter at least one search filter.");return;}filter[0]=q;restart.run();
+        });
+        clear.setOnAction(e->{author.clear();contains.clear();from.setValue(null);to.setValue(null);filter[0]=JsonCodec.object("CHAT_HISTORY");restart.run();});
+        older.setOnAction(e->{pageNumber[0]++;load.run();});newest.setOnAction(e->restart.run());
         dialog.setOnShown(e->load.run());dialog.show();
     }
     static void error(Throwable failure) { error("Unable to continue", UiText.describe(failure)); }
     /** A refused action, in the same dialog as the errors: {@code heading} says what happened, {@code text} why. */
     static void error(String heading, String text) {
-        var dialog=new Dialog<Void>(); dialog.setTitle(heading+" | PMS Chat");
+        var dialog=new Dialog<Void>(); dialog.setTitle(heading+" | Leafgram");
         var owner=javafx.stage.Window.getWindows().stream().filter(javafx.stage.Window::isFocused).findFirst().orElse(null);
         if(owner!=null)dialog.initOwner(owner);
         var pane=dialog.getDialogPane(); pane.getStyleClass().addAll("auth-dialog","management-dialog"); FontScale.style(pane);

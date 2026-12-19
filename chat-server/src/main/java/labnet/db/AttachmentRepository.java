@@ -38,15 +38,24 @@ public final class AttachmentRepository {
         }
     }
 
-    public long create(Connection c, String username, String fileName, String contentType, long size, String sha256,
-                       String storagePath) throws SQLException {
+    public record Started(long id,String storage,String status,boolean fresh){}
+    public long create(Connection c,String username,String fileName,String contentType,long size,String sha256,String storagePath)throws SQLException{
+        return create(c,username,fileName,contentType,size,sha256,storagePath,null,null).id();
+    }
+    public Started create(Connection c,String username,String fileName,String contentType,long size,String sha256,String storagePath,java.util.UUID operation,String fingerprint)throws SQLException{
         long uploader = userId(c, username);
+        try(var lock=c.prepareStatement("SELECT id FROM users WHERE id=? FOR UPDATE")){lock.setLong(1,uploader);try(var row=lock.executeQuery()){if(!row.next())throw new ConversationRepository.Rejected("NO_SUCH_USER");}}
+        if(operation!=null)try(var q=ConversationRepository.query(c,"SELECT id,storage_path,status,start_request_hash FROM attachments WHERE uploader_id=? AND start_operation_id=?",uploader,operation);var rs=q.executeQuery()){
+            if(rs.next()){ConversationRepository.require(fingerprint.equals(rs.getString(4)),"CLIENT_ID_CONFLICT");return new Started(rs.getLong(1),rs.getString(2),rs.getString(3),false);}
+        }
+        long used=ConversationRepository.scalar(c,"SELECT coalesce(sum(size_bytes),0) FROM attachments WHERE uploader_id=? AND status IN ('UPLOADING','READY')",uploader);
+        if(size>1073741824L-used)throw new ConversationRepository.Rejected("FILE_QUOTA");
         try (var q = c.prepareStatement("""
-                INSERT INTO attachments (uploader_id, file_name, content_type, size_bytes, sha256, storage_path)
-                VALUES (?, ?, ?, ?, ?, ?) RETURNING id""")) {
+                INSERT INTO attachments (uploader_id, file_name, content_type, size_bytes, sha256, storage_path,start_operation_id,start_request_hash)
+                VALUES (?, ?, ?, ?, ?, ?,?,?) RETURNING id""")) {
             q.setLong(1, uploader); q.setString(2, fileName); q.setString(3, contentType);
-            q.setLong(4, size); q.setString(5, sha256); q.setString(6, storagePath);
-            try (var rs = q.executeQuery()) { rs.next(); return rs.getLong(1); }
+            q.setLong(4,size);q.setString(5,sha256);q.setString(6,storagePath);q.setObject(7,operation);q.setString(8,fingerprint);
+            try(var rs=q.executeQuery()){rs.next();return new Started(rs.getLong(1),storagePath,"UPLOADING",true);}
         }
     }
 

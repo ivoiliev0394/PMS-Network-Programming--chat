@@ -25,6 +25,10 @@ public final class VoicePlayer implements AutoCloseable {
     private final LongProperty elapsedMillis = new SimpleLongProperty();
     private final Timeline ticker = new Timeline(new KeyFrame(Duration.millis(100), e -> tick()));
     private final Consumer<String> errors;
+    private final ObjectProperty<double[]> waveform=new SimpleObjectProperty<>(new double[0]);
+    private double speed=1.0;private Path currentFile;
+    private final BooleanProperty ready = new SimpleBooleanProperty();
+    private final DoubleProperty playbackSpeed = new SimpleDoubleProperty(1.0);
     private Clip clip;
     private int generation;   // a clip that finishes opening after another message was chosen is closed
 
@@ -34,40 +38,52 @@ public final class VoicePlayer implements AutoCloseable {
     }
 
     /** Play or pause {@code attachmentId}; another message stops the current one first. */
-    public void toggle(long attachmentId, Path file) {
+    public void toggle(long attachmentId, Path file) {toggle(attachmentId,file,1.0);}
+    public void toggle(long attachmentId, Path file,double rate) {
         if (current.get() == attachmentId) {   // still opening (clip == null): wait for it
             if (clip != null && playing.get()) pause();
             else if (clip != null) resume();
             return;
         }
         stop();
-        current.set(attachmentId);
+        currentFile=file;speed=rate;playbackSpeed.set(rate);current.set(attachmentId);
+        open(file, rate, 0, true);
+    }
+
+    private void open(Path file, double rate, double fraction, boolean resumeAfterOpen) {
         int run = ++generation;
         Thread.ofVirtual().name("voice-open").start(() -> {
             Clip opened = null;
             try (var audio = AudioSystem.getAudioInputStream(file.toFile())) {
-                opened = AudioSystem.getClip();
-                opened.open(audio);
+                var original=audio.getFormat();int channels=original.getChannels();
+                var pcmFormat=new javax.sound.sampled.AudioFormat(original.getSampleRate(),16,channels,true,false);
+                byte[] pcm;try(var decoded=AudioSystem.getAudioInputStream(pcmFormat,audio)){pcm=decoded.readNBytes(32*1024*1024+1);}
+                if(pcm.length>32*1024*1024)throw new java.io.IOException("Voice too large to play");
+                double[] peaks=labnet.media.VoiceAnalysis.waveform(pcm,channels,48);
+                byte[] adjusted=labnet.media.VoiceAnalysis.speed(pcm,channels,rate);
+                opened = AudioSystem.getClip();opened.open(pcmFormat,adjusted,0,adjusted.length);
                 Clip ready = opened;
-                Platform.runLater(() -> started(run, ready));
+                Platform.runLater(() -> {if(run==generation)waveform.set(peaks);started(run, ready, fraction, resumeAfterOpen);});
             } catch (Exception failure) {
                 if (opened != null) opened.close();
                 Platform.runLater(() -> {
                     if (run != generation) return;
-                    current.set(0);
+                    stop();
                     errors.accept("Cannot play this voice message (" + failure.getClass().getSimpleName() + ")");
                 });
             }
         });
     }
 
-    private void started(int run, Clip opened) {
+    private void started(int run, Clip opened, double fraction, boolean resumeAfterOpen) {
         if (run != generation) { opened.close(); return; }
         clip = opened;
         opened.addLineListener(event -> {
             if (event.getType() == LineEvent.Type.STOP) Platform.runLater(() -> stopped(opened));
         });
-        resume();
+        seek(fraction);
+        ready.set(true);
+        if (resumeAfterOpen) resume();
     }
 
     /** STOP comes after pause() and at the end; only the end rewinds. */
@@ -96,22 +112,47 @@ public final class VoicePlayer implements AutoCloseable {
     private void tick() {
         if (clip == null) return;
         long length = clip.getMicrosecondLength();
-        long now = clip.getMicrosecondPosition() % Math.max(1, length);
+        long now = Math.min(length, clip.getMicrosecondPosition());
         position.set(length <= 0 ? 0 : (double) now / length);
-        elapsedMillis.set(now / 1000);
+        elapsedMillis.set(Math.round(now * speed / 1000));
     }
 
     /** Stops and forgets the current clip. */
     public void stop() {
         generation++;
+        ready.set(false);
         ticker.stop();
         if (clip != null) { clip.close(); clip = null; }
-        current.set(0);
+        current.set(0);currentFile=null;waveform.set(new double[0]);
         playing.set(false);
         position.set(0);
         elapsedMillis.set(0);
     }
 
+    public void changeSpeed(double rate){
+        if (clip == null || !ready.get() || !Double.isFinite(rate) || rate < 0.5 || rate > 2 || rate == speed) return;
+        boolean wasPlaying = playing.get();
+        double fraction = (double) clip.getFramePosition() / Math.max(1, clip.getFrameLength());
+        ready.set(false);
+        ticker.stop();
+        Clip previous = clip;
+        clip = null;
+        previous.close();
+        playing.set(false);
+        speed = rate;
+        playbackSpeed.set(rate);
+        open(currentFile, rate, fraction, wasPlaying);
+    }
+    /** Seek in original-message time, independent of the selected playback rate. */
+    public void seek(double fraction) {
+        if (clip == null || !Double.isFinite(fraction)) return;
+        int last = Math.max(0, clip.getFrameLength() - 1);
+        clip.setFramePosition((int) Math.round(Math.max(0, Math.min(1, fraction)) * last));
+        tick();
+    }
+    public ReadOnlyBooleanProperty readyProperty() { return ready; }
+    public ReadOnlyDoubleProperty playbackSpeedProperty() { return playbackSpeed; }
+    public ReadOnlyObjectProperty<double[]> waveformProperty(){return waveform;}
     @Override public void close() { stop(); }
 
     public ReadOnlyLongProperty currentProperty() { return current; }

@@ -39,7 +39,7 @@ public final class PersistenceDemo {
             "sessions", "contacts", "contact_categories", "contact_blocks", "chats", "chat_members", "messages",
             "message_mentions", "message_quotes", "message_forwards", "message_receipts", "attachments",
             "voice_messages", "chat_settings", "notifications", "notification_settings", "calls", "call_participants", "message_hidden",
-            "user_settings");
+            "user_settings", "session_resume_tokens", "group_create_requests", "message_reactions", "operation_receipts", "account_events");
 
     private static void check(boolean condition, String label) {
         if (!condition) throw new AssertionError(label);
@@ -138,7 +138,7 @@ public final class PersistenceDemo {
     }
 
     private static void migrations(DbConfig config) throws Exception {
-        ConsoleIO.line("\ndb01. Flyway on an empty schema: V1–V7 create and upgrade the 22 NEP tables, personal message hiding, message attachments and account settings");
+        ConsoleIO.line("\ndb01. Flyway on an empty schema: V1–V15 create and upgrade the 22 NEP tables, account settings and operation receipts");
         try (var database = new Database(config)) {
             database.recreate();
             var tables = database.inTransaction(connection -> query(connection, """

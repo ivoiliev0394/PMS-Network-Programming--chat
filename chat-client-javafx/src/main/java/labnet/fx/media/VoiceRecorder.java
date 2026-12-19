@@ -23,6 +23,7 @@ public final class VoiceRecorder {
     private final CompletableFuture<byte[]> samples = new CompletableFuture<>();
     private final long started = System.nanoTime();
     private volatile boolean running = true, discarded;
+    private boolean released;
 
     private VoiceRecorder(TargetDataLine line) { this.line = line; }
 
@@ -31,9 +32,9 @@ public final class VoiceRecorder {
         var info = new DataLine.Info(TargetDataLine.class, FORMAT);
         if (!AudioSystem.isLineSupported(info)) throw new LineUnavailableException("No microphone supports 16 kHz mono");
         var line = (TargetDataLine) AudioSystem.getLine(info);
-        line.open(FORMAT, BYTES_PER_SECOND / 5);
+        try { line.open(FORMAT, BYTES_PER_SECOND / 5); line.start(); }
+        catch (LineUnavailableException | RuntimeException failure) { line.close(); throw failure; }
         var recorder = new VoiceRecorder(line);
-        line.start();
         Thread.ofVirtual().name("voice-recorder").start(recorder::capture);
         return recorder;
     }
@@ -49,9 +50,7 @@ public final class VoiceRecorder {
                 recorded.write(buffer, 0, read);
             }
         } finally {
-            line.stop();
-            line.close();
-            samples.complete(recorded.toByteArray());
+            try { releaseLine(); samples.complete(discarded ? new byte[0] : recorded.toByteArray()); } catch(RuntimeException failure){samples.completeExceptionally(failure);}
         }
     }
 
@@ -66,11 +65,13 @@ public final class VoiceRecorder {
      */
     public CompletableFuture<Path> stop(Path folder) {
         running = false;
+        releaseAsync();
         return samples.thenApplyAsync(pcm -> {
             if (discarded || pcm.length < BYTES_PER_SECOND * MIN_MILLIS / 1000) return null;
             try {
-                Files.createDirectories(folder);
+                labnet.media.PrivateFiles.directory(folder);
                 Path file = Files.createTempFile(folder, "voice-", ".wav");
+                labnet.media.PrivateFiles.file(file);
                 Files.write(file, Wav.pcm16(pcm, Wav.SAMPLE_RATE, Wav.CHANNELS));
                 return file;
             } catch (IOException failure) {
@@ -79,9 +80,19 @@ public final class VoiceRecorder {
         }, runnable -> Thread.ofVirtual().start(runnable));
     }
 
-    /** Stops without keeping anything. */
-    public void discard() {
+    private synchronized void releaseLine() {
+        if(released)return;
+        try { line.stop(); } finally { line.close(); released=true; }
+    }
+    private void releaseAsync() {
+        Thread.ofVirtual().name("release-voice-recorder").start(()->{try{releaseLine();}catch(RuntimeException failure){samples.completeExceptionally(failure);}});
+    }
+    /** Cancels without writing a file; waits for actual device release off the UI thread. */
+    public CompletableFuture<Void> discardAndRelease() {
         discarded = true;
         running = false;
+        releaseAsync();
+        return samples.thenApply(ignored -> null);
     }
+    public void discard() { discardAndRelease(); }
 }

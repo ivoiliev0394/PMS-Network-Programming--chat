@@ -38,7 +38,7 @@ public final class LocalOutbox {
     public synchronized void save(ObjectNode request) throws IOException {
         UUID id=validate(request);byte[] bytes=JsonCodec.encode(request);
         if(bytes.length>Frame.MAX_PAYLOAD-8) throw new IOException("Outbox entry too large");
-        Files.createDirectories(directory);
+        labnet.media.PrivateFiles.directory(directory);
         if(Files.exists(file(id))) {
             ObjectNode old=load().get(id);
             // Compare the same JSON representation that is persisted. A small long
@@ -49,6 +49,7 @@ public final class LocalOutbox {
         if(load().size()>=LIMIT)throw new IOException("Outbox is full");
         Path tmp=Files.createTempFile(directory,"request-",".tmp");
         try {
+            labnet.media.PrivateFiles.file(tmp);
             try(var channel=java.nio.channels.FileChannel.open(tmp,StandardOpenOption.WRITE)) {
                 var buffer=java.nio.ByteBuffer.wrap(bytes);while(buffer.hasRemaining())channel.write(buffer);channel.force(true);
             }

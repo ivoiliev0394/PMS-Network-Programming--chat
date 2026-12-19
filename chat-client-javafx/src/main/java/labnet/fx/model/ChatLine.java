@@ -12,8 +12,11 @@ import java.time.format.DateTimeFormatter;
  * local notices such as "connected" or errors have {@code messageId == 0}.
  */
 public record ChatLine(long messageId, LocalDateTime time, Kind kind, String text, String sender, String body, String receipt, boolean forwarded, java.util.List<String> quotes,
-                       ChatMessage.Attachment attachment) {
-    public ChatLine { quotes = quotes == null ? java.util.List.of() : java.util.List.copyOf(quotes); }
+                       ChatMessage.Attachment attachment, long revision, boolean edited, boolean pinned, java.util.Map<String,Long> reactions) {
+    public ChatLine(long messageId, LocalDateTime time, Kind kind, String text, String sender, String body, String receipt, boolean forwarded, java.util.List<String> quotes, ChatMessage.Attachment attachment) {
+        this(messageId,time,kind,text,sender,body,receipt,forwarded,quotes,attachment,0,false,false,java.util.Map.of());
+    }
+    public ChatLine { quotes = quotes == null ? java.util.List.of() : java.util.List.copyOf(quotes); reactions=reactions==null?java.util.Map.of():java.util.Map.copyOf(reactions); }
     public ChatLine(long messageId, LocalDateTime time, Kind kind, String text, String sender, String body, String receipt, boolean forwarded, java.util.List<String> quotes) {
         this(messageId, time, kind, text, sender, body, receipt, forwarded, quotes, null);
     }
@@ -28,7 +31,7 @@ public record ChatLine(long messageId, LocalDateTime time, Kind kind, String tex
 
     public ChatLine withReceipt(String state) {
         return new ChatLine(messageId, time, kind, text, sender, body,
-                kind == Kind.OWN ? java.util.Objects.toString(state, "") : "", forwarded, quotes, attachment);
+                kind == Kind.OWN ? java.util.Objects.toString(state, "") : "", forwarded, quotes, attachment,revision,edited,pinned,reactions);
     }
 
     private static final DateTimeFormatter CLOCK = DateTimeFormatter.ofPattern("HH:mm:ss"),
@@ -64,7 +67,9 @@ public record ChatLine(long messageId, LocalDateTime time, Kind kind, String tex
         }
         String text = sender.isEmpty() ? display : sender + ": " + display;
         return new ChatLine(message.messageId(), LocalDateTime.ofInstant(message.sentAt(), ZoneId.systemDefault()),
-                kind, text, sender, body, receipt, forwarded, quotes, message.attachment());
+                kind, text, sender, body, receipt, forwarded, quotes, message.attachment(),
+                message.extras()==null?0:message.extras().revision(),message.extras()!=null&&message.extras().editedAt()!=null,
+                message.extras()!=null&&message.extras().pinned(),message.extras()==null?java.util.Map.of():message.extras().reactions());
     }
 
     private static ChatLine now(Kind kind, String text) { return new ChatLine(0, LocalDateTime.now(), kind, text); }

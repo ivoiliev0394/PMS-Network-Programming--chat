@@ -29,14 +29,21 @@ public final class Room implements AutoCloseable {
         public volatile String remote;
         public volatile String remoteIp;
         private volatile String principal;
-        private boolean authenticating; // guarded by Room monitor
+        private boolean authenticating;
+        private volatile boolean resumeIssued;
+        private byte[] resumeDigest; // guarded by Room monitor; never stored as raw secret
+        private UUID callDevice=UUID.randomUUID();
+        private volatile boolean resumed; // a resumed session may not mint another credential // guarded by Room monitor
         private int authFailures;
-        private boolean retired;
+        private volatile boolean retired;
+        public boolean retired(){return retired;}
         private String retireReason; // guarded by Room monitor
         private UUID session;            // guarded by the Room monitor
         private volatile boolean json;   // after HELLO: MESSAGE events as EVENT_JSON instead of binary EVENT
         private boolean present;         // guarded by the Room monitor; Step 10: announced to PresenceService
         private volatile long lastHeard = System.nanoTime();
+        private long lastActivity;
+        private long activityChat;
         public abstract CompletableFuture<Boolean> send(Frame frame);
         public abstract void close();
         /** Protocol 2 (after HELLO): JSON events, and the heartbeat applies. */
@@ -56,18 +63,33 @@ public final class Room implements AutoCloseable {
             HISTORY_FIELDS = Set.of("type", "beforeMessageId", "limit");
 
     private final labnet.security.LoginLimiter loginLimiter = new labnet.security.LoginLimiter();
-    private final Map<String, Peer> members = new TreeMap<>();
+    private final labnet.security.LoginLimiter registrationLimiter = new labnet.security.LoginLimiter(3, 10);
+    private final Map<String,LinkedHashSet<Peer>> members=new TreeMap<>();
+    private final Map<String,Peer> activeResumeDigests=new HashMap<>();
+    private volatile boolean multipleDevices;
+    /** Opt in before any client connects; preserves the existing demo/single-session behavior otherwise. */
+    public synchronized void enableMultipleDevices(){if(!realAccounts||!connected.isEmpty())throw new IllegalStateException("Enable multi-device before connecting");multipleDevices=true;}
+    private boolean claimDigest(Peer peer,byte[] digest){
+        String key=HexFormat.of().formatHex(digest);Peer active=activeResumeDigests.get(key);if(active!=null&&active!=peer)return false;
+        releaseDigest(peer);activeResumeDigests.put(key,peer);peer.resumeDigest=digest.clone();return true;
+    }
+    private void releaseDigest(Peer peer){if(peer.resumeDigest!=null){activeResumeDigests.remove(HexFormat.of().formatHex(peer.resumeDigest),peer);Arrays.fill(peer.resumeDigest,(byte)0);peer.resumeDigest=null;}}
     private final Map<String, byte[]> tokens;
     private final Set<Peer> connected = new HashSet<>();
     private final LongAdder requests = new LongAdder(), errors = new LongAdder(), rejected = new LongAdder(),
             heartbeatTimeouts = new LongAdder();
+    private final Map<String,LongAdder> errorCodes=new TreeMap<>();
     private volatile long heartbeatTimeoutMs = HEARTBEAT_TIMEOUT_MS;
     private final ThreadPoolExecutor workers = new ThreadPoolExecutor(4, 4, 0, TimeUnit.SECONDS, new ArrayBlockingQueue<>(64));
     private final StoreGateway store;
     private volatile boolean stopping;
+    private volatile boolean publicMode;
+    public void publicMode(){publicMode=true;}
     private final boolean realAccounts;
     private final labnet.store.PostgresChatStore accountStore;
     private final FileService files;   // Step 9: only with real accounts (PostgreSQL)
+    private volatile labnet.calls.CallService calls;
+    private final java.util.concurrent.atomic.AtomicBoolean callTickPending=new java.util.concurrent.atomic.AtomicBoolean();
     private final labnet.presence.PresenceService presence;   // Step 10: only with real accounts
 
     public Room(Map<String, byte[]> tokens) {
@@ -86,9 +108,16 @@ public final class Room implements AutoCloseable {
         this.tokens = new ConcurrentHashMap<>(tokens);
         this.store = store;
         this.files = accountStore == null || filesDir == null ? null : new FileService(filesDir, store, accountStore);
-        this.presence = accountStore == null ? null : new labnet.presence.PresenceService(store, accountStore, this::lookup);
+        this.presence = accountStore == null ? null : new labnet.presence.PresenceService(store, accountStore, this::devices);
         JsonCodec.encode(JsonCodec.object("READY"));   // load Jackson now, not inside the first message (~0.3 s)
     }
+    public void enableCalls(java.net.InetAddress bind,int port)throws IOException {
+        if(!realAccounts || calls!=null)throw new IllegalStateException("Calls require a real database and a single relay");
+        calls=new labnet.calls.CallService(accountStore,new labnet.calls.SecureMediaRelay(bind,port),this::callEvent);
+    }
+    public int mediaPort(){return calls==null?-1:calls.port();}
+    private void callEvent(String user,ObjectNode event){sendUser(user,new Frame(EVENT_JSON,0,JsonCodec.encode(event)));}
+    private synchronized boolean current(Peer peer){return !peer.retired&&peer.name!=null&&members.getOrDefault(peer.name,new LinkedHashSet<>()).contains(peer);}
     public StoreGateway store() { return store; }
     /** Null in demo (memory) mode. */
     public FileService files() { return files; }
@@ -96,14 +125,15 @@ public final class Room implements AutoCloseable {
     public synchronized void enter(Peer peer) { connected.add(peer); }
     public void rejected() { rejected.increment(); }
     public synchronized String stats() {
-        return "active=" + connected.size() + ";loggedIn=" + members.size() + ";requests=" + requests.sum()
-                + ";errors=" + errors.sum() + ";rejected=" + rejected.sum() + ";workQueued=" + workers.getQueue().size()
+        return "active=" + connected.size() + ";loggedIn=" + members.values().stream().mapToInt(Set::size).sum()+ ";requests=" + requests.sum()
+                + ";errors=" + errors.sum() + ";errorCodes=" + errorSummary() + ";rejected=" + rejected.sum() + ";workQueued=" + workers.getQueue().size()
                 + ";" + store.stats() + (files == null ? "" : ";uploads=" + files.activeUploads())
-                + (presence == null ? "" : ";live=" + presence.liveCount()) + ";heartbeatTimeouts=" + heartbeatTimeouts.sum();
+                + (presence == null ? "" : ";live=" + presence.liveCount()) + ";heartbeatTimeouts=" + heartbeatTimeouts.sum() + ";accounts=" + members.size();
     }
     /** The server is shutting down: sessions closed from now on end with reason SERVER_STOP. */
     public void stopping() { stopping = true; }
     public void close() {
+        if(calls!=null)calls.close();
         if (files != null) files.close();   // before the store: no disk task is left to write to it
         if (presence != null) presence.close();
         workers.shutdownNow();
@@ -121,6 +151,7 @@ public final class Room implements AutoCloseable {
      * connection: the other side is gone but no FIN or RST arrived). Called about once a second by the server loop.
      */
     public void checkHeartbeats() {
+        if(calls!=null && callTickPending.compareAndSet(false,true))store.write(s->{calls.tick();return null;}).whenComplete((v,e)->callTickPending.set(false));
         long now = System.nanoTime(), limit = TimeUnit.MILLISECONDS.toNanos(heartbeatTimeoutMs);
         var silent = new ArrayList<Peer>();
         synchronized (this) { for (Peer peer : connected) if (peer.json && now - peer.lastHeard > limit) silent.add(peer); }
@@ -141,37 +172,50 @@ public final class Room implements AutoCloseable {
             connected.remove(peer);
             if (!peer.retired) peer.retireReason = reason;
             peer.retired = true;
-            if (peer.name != null) members.remove(peer.name, peer);
+            if(peer.name!=null){var devices=members.get(peer.name);if(devices!=null){devices.remove(peer);if(devices.isEmpty())members.remove(peer.name);}}
+            releaseDigest(peer);
             session = peer.session;
             peer.session = null;
             // Step 10: inside the monitor, so a new login of the same name is announced only after this.
             // disconnected() only queues a store write; it never waits.
-            if (peer.present && presence != null) presence.disconnected(peer.name);
+            if(peer.present&&presence!=null&&devices(peer.name).stream().noneMatch(p->p.present))presence.disconnected(peer.name);
             peer.present = false;
         }
         // Only a committed open is published here; cleanup is idempotent and retried independently.
         if (session != null) store.endSession(session, reason);
+        if(calls!=null&&peer.name!=null)calls.markDisconnected(peer.name,peer.callDevice);
         if (files != null) files.disconnected(peer);   // its unfinished uploads are cancelled
     }
     /** Step 10: after HELLO the session is live for PresenceService, once, unless it already ended. */
     private synchronized void announce(Peer peer) {
         if (presence == null || peer.retired || peer.present || peer.name == null) return;
-        peer.present = true;
-        presence.connected(peer.name);   // only queues a store write
+        boolean already=devices(peer.name).stream().anyMatch(p->p.present);peer.present=true;
+        if(!already)presence.connected(peer.name);   // only queues a store write
     }
     private synchronized String login(Peer peer, String name) {
         if (peer.retired) return "SESSION_CLOSED";
         if (!validName(name)) return "BAD_PAYLOAD";
         if (peer.name != null) return "ALREADY_LOGGED_IN";
         if (peer.principal != null && !peer.principal.equals(name)) return "FORBIDDEN";
-        if ("server".equals(name) || members.containsKey(name)) return "NAME_IN_USE";
-        members.put(name, peer);
+        if("server".equals(name)||(!multipleDevices&&members.containsKey(name)))return "NAME_IN_USE";
+        var devices=members.computeIfAbsent(name,k->new LinkedHashSet<>());if(devices.size()>=4)return "SESSION_LIMIT";
+        devices.add(peer);
         peer.name = name;
         return null;
     }
-    private synchronized String users() { return String.join("\n", members.keySet()); }
-    private synchronized List<Peer> snapshot() { return List.copyOf(members.values()); }
-    private synchronized Peer lookup(String name) { return members.get(name); }
+    synchronized String users(){return String.join("\n",members.keySet());}
+    synchronized String deviceSummary(){return members.entrySet().stream().map(e->e.getKey()+"  devices="+e.getValue().size()).collect(java.util.stream.Collectors.joining("\n"));}
+    private synchronized List<Peer> snapshot(){return members.values().stream().flatMap(Set::stream).toList();}
+    private synchronized List<Peer> devices(String name){return List.copyOf(members.getOrDefault(name,new LinkedHashSet<>()));}
+    private synchronized Peer lookup(String name){return devices(name).stream().findFirst().orElse(null);}
+    private void sendUser(String name,Frame event){for(Peer target:devices(name))if(target.json&&!target.retired)target.send(event);}
+    /** Local operator only: revoke all account resume tokens before disconnecting its current devices. */
+    CompletableFuture<String> disconnectAccount(String name){
+        if(!realAccounts||!validName(name))return CompletableFuture.failedFuture(new IllegalArgumentException("Invalid account"));
+        return store.write(s->{accountStore.revokeResume(name);return null;}).thenApply(ignored->{
+            var peers=devices(name);for(Peer peer:peers){leave(peer,"ADMIN_DISCONNECT");peer.close();}return "Disconnected "+peers.size()+" device(s); resume tokens revoked";
+        });
+    }
 
     public static boolean validMessage(byte[] message) {
         if (message.length == 0 || message.length > 4096) return false;
@@ -225,17 +269,25 @@ public final class Room implements AutoCloseable {
         byte[] body = request.body();
         try {
             if (type == QUIT && body.length == 0) {
+                if(realAccounts && peer.name!=null && (peer.resumed||peer.resumeIssued)) {
+                    String user=peer.name;byte[] digest; synchronized(this){digest=peer.resumeDigest==null?null:peer.resumeDigest.clone();}
+                    return store.write(s -> {if(!multipleDevices)accountStore.revokeResume(user);else if(digest!=null)accountStore.revokeResume(user,digest);return null;})
+                        .handle((v,failure) -> { leave(peer,"QUIT"); return (failure==null ? peer.send(new Frame(OK,id,EMPTY)) : error(peer,id,codeOf(failure))); })
+                        .thenCompose(Function.identity()).whenComplete((ok,ex)->peer.close());
+                }
                 leave(peer, "QUIT");
                 return peer.send(new Frame(OK, id, EMPTY)).whenComplete((ok, ex) -> peer.close());
             }
             if (type == PING && body.length == 0) return peer.send(new Frame(OK, id, EMPTY));
             if (type == QUIT || type == PING) return error(peer, id, "BAD_PAYLOAD");
+            if(type==RESUME_AUTH) return realAccounts ? resume(peer,id,body) : error(peer,id,"BAD_TYPE");
             if (type == REGISTER || type == PASSWORD_AUTH) {
                 if (!realAccounts) return error(peer, id, "BAD_TYPE");
                 return passwordOperation(peer, id, body, type == REGISTER);
             }
             if (type == AUTH) return realAccounts ? error(peer, id, "PASSWORD_REQUIRED") : authenticate(peer, id, body);
             if (peer.principal == null) return error(peer, id, "AUTH_REQUIRED");
+            if(publicMode && (type==ECHO||type==STATS||type==WORK))return error(peer,id,"FORBIDDEN");
             if (type == ECHO) return peer.send(new Frame(DATA, id, body));
             if (type == LOGIN) {
                 String problem = login(peer, text(body));
@@ -314,14 +366,43 @@ public final class Room implements AutoCloseable {
                 ObjectNode reply = JsonCodec.object("HELLO_OK").put("protocol", 2).put("user", peer.name)
                         .put("generalChatId", store.generalChatId()).put("serverTime", Instant.now().toString());
                 if (files != null) files.describeLimits(reply);
+                if(calls!=null)reply.put("mediaPort",calls.port());
                 reply.put("heartbeatTimeoutMs", heartbeatTimeoutMs);   // Step 10: the client pings well before this
                 var sent = peer.send(new Frame(DATA, id, JsonCodec.encode(reply)));
                 announce(peer);
                 return sent;
             }
+            case "RESUME_TOKEN" -> {
+                if(!realAccounts || !peer.json || peer.resumed || !JsonCodec.onlyFields(request,Set.of("type")))return error(peer,id,"FORBIDDEN");
+                byte[] secret=labnet.tls.ResumeSecret.generate();
+                byte[] hash=labnet.tls.ResumeSecret.digest(secret);
+                String encoded=labnet.tls.ResumeSecret.encode(secret);Arrays.fill(secret,(byte)0);
+                return replyAfter(peer,id,store.write(s -> {if(!current(peer))throw new labnet.db.ConversationRepository.Rejected("SESSION_CLOSED");byte[] previous; synchronized(this){previous=peer.resumeDigest==null?null:peer.resumeDigest.clone();}
+                        accountStore.issueResume(peer.name,hash,previous,multipleDevices);
+                        synchronized(this){if(!peer.retired){if(!claimDigest(peer,hash))throw new labnet.db.ConversationRepository.Rejected("AUTH_STATE");peer.resumeIssued=true;}}
+                        return encoded;}),
+                    value->peer.send(new Frame(DATA,id,JsonCodec.encode(JsonCodec.object("RESUME_TOKEN").put("token",value)))));
+            }
+            case "CALL_START", "CALL_JOIN", "CALL_LEAVE", "CALL_END", "CALL_RECORD_REQUEST", "CALL_RECORD_CONSENT", "CALL_RECORD_STOP" -> {
+                if(calls==null || !peer.json)return error(peer,id,"BAD_TYPE");
+                return replyAfter(peer,id,store.write(s->{if(!current(peer))throw new labnet.db.ConversationRepository.Rejected("SESSION_CLOSED");var result=calls.operation(peer.name,peer.callDevice,request);if(!current(peer))calls.markDisconnected(peer.name,peer.callDevice);return result;}),
+                    value->peer.send(new Frame(DATA,id,JsonCodec.encode(value))));
+            }
             case "PRESENCE_SET", "STATUS_SET", "STATUS_CLEAR", "PRESENCE_LIST" -> {   // Step 10, see PresenceService
                 if (presence == null || !peer.json) return error(peer, id, "BAD_TYPE");
                 return presence.json(peer, id, request);
+            }
+            case "PENDING_HISTORY" -> {
+                var after=request.get("afterMessageId");
+                if(!realAccounts || !peer.json || !JsonCodec.onlyFields(request,Set.of("type","afterMessageId"))
+                    || after==null || !after.isIntegralNumber() || !after.canConvertToLong() || after.longValue()<0)return error(peer,id,"BAD_PAYLOAD");
+                return replyAfter(peer,id,store.read(s->accountStore.pendingHistory(peer.name,after.longValue(),50)),page->{
+                    var data=JsonCodec.object("HISTORY_PAGE");var keep=new ArrayList<ChatMessage>();int budget=MAX_JSON_REPLY-200;
+                    for(var message:page.messages()){int size=JsonCodec.encode(message).length+1;if(size>budget)break;keep.add(message);budget-=size;}
+                    if(keep.isEmpty()&&!page.messages().isEmpty())return error(peer,id,"RESULT_TOO_LARGE");
+                    data.set("messages",JsonCodec.tree(keep));data.put("hasMore",page.hasMore()||keep.size()<page.messages().size());
+                    return peer.send(new Frame(DATA,id,JsonCodec.encode(data)));
+                });
             }
             case "HISTORY" -> {
                 JsonNode before = request.get("beforeMessageId"), limit = request.get("limit");
@@ -335,31 +416,43 @@ public final class Room implements AutoCloseable {
                 return replyAfter(peer, id, (realAccounts ? store.write(s -> accountStore.realHistory(user, beforeId, size)) : store.read(s -> s.history(user, beforeId, size))),
                         page -> peer.send(new Frame(DATA, id, historyReply(page))));
             }
-            case "FILE_UPLOAD_START", "FILE_UPLOAD_FINISH", "FILE_UPLOAD_CANCEL", "FILE_DOWNLOAD_OPEN" -> {
+            case "FILE_UPLOAD_START", "FILE_UPLOAD_RESUME", "FILE_UPLOAD_FINISH", "FILE_UPLOAD_CANCEL", "FILE_DOWNLOAD_OPEN" -> {
                 if (files == null || !peer.json) return error(peer, id, "BAD_TYPE");
                 return files.json(peer, id, request);
             }
             default -> {
                 if (!realAccounts || !peer.json) return error(peer,id,"BAD_TYPE");
+                if("CHAT_ACTIVITY".equals(request.path("type").asText())){
+                    long now=System.nanoTime();boolean stop="STOP".equals(request.path("activity").asText());
+                    synchronized(this){
+                        // A single STOP may follow a just-sent activity immediately; other requests stay rate limited.
+                        long chat=request.path("chatId").asLong();
+                        if(!(stop&&chat>0&&peer.activityChat==chat)&&now-peer.lastActivity<500_000_000L)return error(peer,id,"BUSY");
+                        peer.lastActivity=now;peer.activityChat=stop?0:chat;
+                    }
+                }
                 return replyAfter(peer,id,store.write(s -> {
                     var result = accountStore.conversation(peer.name, request);
+                    if(calls!=null&&!result.replayed())try{calls.permissionChanged(peer.name,request);}catch(java.sql.SQLException ex){System.err.println("Call cleanup: "+ex.getSQLState());}
                     if (result.message() != null) {
                         Frame event = messageEvent(result.message());
                         for (String recipient : result.recipients()) {
-                            Peer target = lookup(recipient);
-                            if (target != null && target.json) target.send(event);
+                            sendUser(recipient,event);
                         }
                     }
                     if (result.event()!=null) {
                         Frame event=new Frame(EVENT_JSON,0,JsonCodec.encode(result.event()));
                         for(String recipient:result.eventRecipients()) {
-                            Peer target=lookup(recipient); if(target!=null && target.json) target.send(event);
+                            sendUser(recipient,event);
                         }
                     }
                     // Step 10: notifications, one recipient each, after the message they are about.
                     for (var directed : result.directed()) {
-                        Peer target = lookup(directed.recipient());
-                        if (target != null && target.json) target.send(new Frame(EVENT_JSON, 0, JsonCodec.encode(directed.event())));
+                        sendUser(directed.recipient(),new Frame(EVENT_JSON,0,JsonCodec.encode(directed.event())));
+                    }
+                    if(multipleDevices&&!result.replayed()&&labnet.protocol.OperationPolicy.durable(request.path("type").asText())){
+                        Frame sync=new Frame(EVENT_JSON,0,JsonCodec.encode(JsonCodec.object("ACCOUNT_SYNC")));
+                        for(Peer sibling:devices(peer.name))if(sibling!=peer&&sibling.json)sibling.send(sync);
                     }
                     return result.reply();
                 }), result -> {
@@ -401,6 +494,28 @@ public final class Room implements AutoCloseable {
         return openAuthenticated(peer, id, credential.name(), false);
     }
 
+    private CompletableFuture<Boolean> resume(Peer peer,long id,byte[] body) throws IOException {
+        Named credential=Named.unpack(body);String user=credential.name();
+        if(credential.value().length!=32)return error(peer,id,"BAD_PAYLOAD");
+        byte[] hash=labnet.tls.ResumeSecret.digest(credential.value());Arrays.fill(credential.value(),(byte)0);Arrays.fill(body,(byte)0);
+        synchronized(this) {
+            if(peer.retired || peer.principal!=null || peer.authenticating)return error(peer,id,"AUTH_STATE");
+            if((!multipleDevices&&members.containsKey(user))||activeResumeDigests.containsKey(HexFormat.of().formatHex(hash)))return error(peer,id,"NAME_IN_USE");
+            if(++peer.authFailures>3 || !loginLimiter.allow(user,Objects.toString(peer.remoteIp,"unknown")))return error(peer,id,"AUTH_LIMIT");
+            peer.authenticating=true;
+        }
+        return store.read(s -> accountStore.verifyResume(user,hash)).handle((valid,failure)-> {
+            synchronized(this) {
+                if(failure!=null || !Boolean.TRUE.equals(valid) || peer.retired)peer.authenticating=false;
+                else if(claimDigest(peer,hash))peer.resumed=true;
+                else {peer.authenticating=false;return error(peer,id,"NAME_IN_USE");}
+            }
+            if(failure!=null)return error(peer,id,codeOf(failure));
+            if(!Boolean.TRUE.equals(valid))return error(peer,id,"AUTH_FAILED");
+            return openAuthenticated(peer,id,user,true);
+        }).thenCompose(Function.identity());
+    }
+
     private CompletableFuture<Boolean> passwordOperation(Peer peer, long id, byte[] body, boolean register) throws IOException {
         Named credential = Named.unpack(body);
         String user = credential.name();
@@ -420,7 +535,7 @@ public final class Room implements AutoCloseable {
                 Arrays.fill(password, '\0');
                 return error(peer, id, "AUTH_LIMIT").whenComplete((ok, ex) -> peer.close());
             }
-            if (!register && !loginLimiter.allow(user,Objects.toString(peer.remoteIp,"unknown"))) {
+            if ((!register || publicMode) && !(register ? registrationLimiter : loginLimiter).allow(user,Objects.toString(peer.remoteIp,"unknown"))) {
                 Arrays.fill(password,'\0');
                 return error(peer,id,"AUTH_LIMIT").whenComplete((ok,ex)->peer.close());
             }
@@ -490,8 +605,11 @@ public final class Room implements AutoCloseable {
             return error(peer, id, "BUSY");
         }
     }
+    private synchronized String errorSummary(){
+        return errorCodes.entrySet().stream().map(e->e.getKey()+":"+e.getValue().sum()).collect(java.util.stream.Collectors.joining(","));
+    }
     private CompletableFuture<Boolean> error(Peer peer, long id, String code) {
-        errors.increment();
+        synchronized(this){errors.increment();String key=code.matches("[A-Z_]{1,48}")&&(errorCodes.containsKey(code)||errorCodes.size()<64)?code:"OTHER";errorCodes.computeIfAbsent(key,k->new LongAdder()).increment();}
         return peer.send(new Frame(ERROR, id, bytes(code)));
     }
 }

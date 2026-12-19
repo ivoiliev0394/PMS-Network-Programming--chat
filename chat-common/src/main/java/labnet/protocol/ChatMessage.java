@@ -22,7 +22,14 @@ public record ChatMessage(long messageId, long chatId, String chatType, String s
                           String content, Instant sentAt, String kind,
                           @JsonInclude(JsonInclude.Include.NON_NULL) Extras extras,
                           @JsonInclude(JsonInclude.Include.NON_NULL) Attachment attachment) {
-    public record Extras(java.util.List<String> quotes, boolean forwarded, java.util.List<String> mentions, String state) {}
+    public record Extras(java.util.List<String> quotes, boolean forwarded, java.util.List<String> mentions, String state,
+                         long revision, @JsonInclude(JsonInclude.Include.NON_NULL) Instant editedAt,
+                         boolean pinned, @JsonInclude(JsonInclude.Include.NON_EMPTY) java.util.Map<String,Long> reactions) {
+        public Extras { reactions = reactions == null ? java.util.Map.of() : java.util.Map.copyOf(reactions); }
+        public Extras(java.util.List<String> quotes, boolean forwarded, java.util.List<String> mentions, String state) {
+            this(quotes,forwarded,mentions,state,0,null,false,java.util.Map.of());
+        }
+    }
 
     /**
      * Step 9: what a client needs to show and download a file. The bytes are fetched separately, in chunks.

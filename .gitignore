@@ -17,3 +17,14 @@ results/*.csv
 # OS
 .DS_Store
 Thumbs.db
+
+# Operator secrets (put deployment keys outside this repository)
+.env
+.env.*
+!.env.example
+*.p12
+*.pfx
+*.jks
+*.key
+*.pem
+*.ppk
