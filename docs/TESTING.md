@@ -1,56 +1,106 @@
-# Тестове и приемателни резултати — Step 1–10
+# Проверки на Leafgram
 
-[Главен README](../README.md) · [Документация](README.md)
+[Начало](../README.md) · [Резултати за етап 12](steps/STEP_12.md) · [Исторически проверки 1–10](archive/TESTING_1_10.md)
 
-Историческа контролна точка `229515d`; финалната контролна точка е 13.12.2026. Резултатите са от предоставени локални логове и потвърждения на разработчика. Този документационен пакет не изпълнява Maven или PostgreSQL. PASS за ръчен тест означава потвърждение от разработчика; не всички ръчни действия имат отделна снимка.
+## 1. Изберете обхвата
 
-| Етап | Автоматични проверки | Ръчни проверки |
+| Цел | Команда от корена | Какво означава успехът |
 |---|---|---|
-| 1–4 | 36 базови сценария: 7 network + 10 async + 5 store + 4 regression + 10 DB | UI, restart, локално натоварване |
-| 5 | Password checks и AuthIntegrationDemo PASS | 22/22 |
-| 6 | MultiAccountDemo PASS | 3 едновременни акаунта и независими сесии |
-| 7 | UpgradeDemo: 126 assertions PASS | 16/16 |
-| 8 | UpgradeDemo: 130 assertions PASS (преди последните UI/Retry промени) | 12/12; финална компилация SUCCESS |
-| 9 | FileTransferDemo: 137 assertions PASS (13.12.2026) | Локално приет |
-| 10 | PresenceDemo: p01–p18, 237 assertions PASS (13.12.2026) | Локално приет |
+| Само компилация и инсталация на модулите | `mvn clean install "-DskipTests" "-Dexec.skip=true"` | Модулите са налични локално. Няма резултат от тестове. |
+| Основни тестове без DB настройки | `mvn clean verify` в чиста среда | Тестовете с PostgreSQL могат да покажат `SKIP`. |
+| Пълен автоматизиран набор | `mvn clean install` със средата от раздел 3 | Проверете за `BUILD SUCCESS`, всички 20 изпълнения в `chat-tests` и липса на пропуснати DB сценарии. |
+| Само финализиране на файл | `mvn -pl chat-tests compile exec:exec@file-finish-recovery-checks` | Пет сценария в отделна JVM. |
+| Натоварване по избор | `mvn -pl chat-tests compile exec:exec@stress "-Dstress=mixed"` | Отделен локален сървър и клиенти. Проверете финалния `PASS stress mixed`. |
 
-Step 8 log: `PASS upgrade TLS/PostgreSQL (130 assertions)`, `BUILD SUCCESS`, 6.600 s на 30.11.2026. Финална компилация след премахване на временния Retry код: 6/6 reactor проекта, `BUILD SUCCESS`, 2.903 s на 01.12.2026. `git grep` за временното test marker не връща резултат. Не сумирайте assertions от версиите 126 и 130; много се припокриват. Тези резултати не заменят нова финална регресия след следващите промени.
+Изпълнете първия ред преди команди с `-pl chat-tests` и отново след промяна на сървъра. Така единичният модул няма да използва стар `SNAPSHOT`. Само `-DskipTests` не изключва демонстрациите на `exec-maven-plugin`. Изпълнението `stress` няма фаза и се стартира изрично.
 
-## Компилация без тестове
+## 2. Създайте изолирана среда
 
-```powershell
-mvn clean install "-DskipTests" "-Dexec.skip=true"
+**Тестовете могат да нулират схемата.** Използвайте отделно копие на проекта без ценни файлове в `.local` и отделна локална база за изхвърляне. Не задавайте продукционни пътища, секрети или адреси. Не стартирайте тестове едновременно върху една база. Локалните тестови сървъри могат да променят състоянието на сесии и файлове.
+
+При чиста инсталация отворете psql като администратор по инструкциите в [README](../README.md). Ако ролята и базата липсват:
+
+```sql
+CREATE ROLE pms_test LOGIN;
+\password pms_test
+CREATE DATABASE pms_chat_test OWNER pms_test;
+\q
 ```
 
-`-DskipTests` сам по себе си не спира exec тестовете. `chat-tests` използва Maven exec plugin, не само Surefire.
+Проверете с `psql -h 127.0.0.1 -U pms_test -d pms_chat_test -W -c "SELECT current_database(), current_user;"`. Очаквайте точно `pms_chat_test` и `pms_test`. В Windows може да използвате SQL Shell или пълния път до `psql.exe`.
 
-## Автоматични проверки с отделна DB
+## 3. Изпълнете избраната команда
 
-Спрете реалния сървър и клиента, за да няма конфликт на портове. Уверете се, че съществува **само тестовата цел** `pms_chat_test`, с отделен собственик `pms_test`. Тестовете могат да нулират схемата. Не използвайте URL на основната база.
+Следващите блокове изпълняват **пълната регресия**. За единичен тест заменете единствено реда `mvn ...` вътре в блока с ред от таблицата. Използвайте нов терминал от корена на тестовото копие.
+
+### PowerShell 5.1
 
 ```powershell
-$env:PMS_TEST_DB_URL = "jdbc:postgresql://localhost:5432/pms_chat_test"
-$env:PMS_TEST_DB_USER = "pms_test"
-$env:PMS_TEST_DB_PASSWORD = Read-Host "Test PostgreSQL password" -AsSecureString | ForEach-Object { [System.Net.NetworkCredential]::new("", $_).Password }
-$env:PMS_TEST_DB_RESET = "YES"
-try {
-    mvn -pl chat-tests exec:java "-Dexec.mainClass=labnet.demo.UpgradeDemo"
-    if ($LASTEXITCODE -ne 0) { throw "UpgradeDemo failed" }
-} finally {
-    Remove-Item Env:PMS_TEST_DB_RESET -ErrorAction SilentlyContinue
+& {
+    $ErrorActionPreference = 'Stop'
+    if (Get-ChildItem Env: | Where-Object { $_.Name -like 'PMS_*' }) {
+        throw 'Use a fresh terminal without PMS_* variables.'
+    }
+    $secret = Read-Host "Password for pms_test" -AsSecureString
+    try {
+        $env:PMS_TEST_DB_URL = 'jdbc:postgresql://127.0.0.1:5432/pms_chat_test'
+        $env:PMS_TEST_DB_USER = 'pms_test'
+        $env:PMS_TEST_DB_PASSWORD = [System.Net.NetworkCredential]::new('', $secret).Password
+        $env:PMS_TEST_DB_RESET = 'YES'
+        mvn -B -ntp clean install
+        if ($LASTEXITCODE -ne 0) { throw 'Maven failed' }
+    } finally {
+        Remove-Item Env:PMS_TEST_DB_* -ErrorAction SilentlyContinue
+        $secret.Dispose()
+    }
 }
 ```
 
-За цялата регресия, със същите тестови настройки и разрешение само за test DB, заменете Maven командата в try блока с `mvn clean install`. Проверете всички PASS/SKIP и exit code; `BUILD SUCCESS` при пропуснати DB проверки не е доказателство за DB PASS. Автоматичен reset никога не се използва с `pms_chat`. Новите destructive/fault-injection тестове се правят в изолирана среда.
+### Bash
 
-## Ръчна проверка
+```bash
+(
+  set -e
+  if compgen -e | grep -q '^PMS_'; then
+    echo 'Use a fresh terminal without PMS_* variables.' >&2
+    exit 1
+  fi
+  export PMS_TEST_DB_URL=jdbc:postgresql://127.0.0.1:5432/pms_chat_test
+  export PMS_TEST_DB_USER=pms_test
+  read -rsp 'Password for pms_test: ' PMS_TEST_DB_PASSWORD
+  echo
+  export PMS_TEST_DB_PASSWORD
+  export PMS_TEST_DB_RESET=YES
+  mvn -B -ntp clean install
+)
+```
 
-Използвайте реалния server/client от [README](../README.md) и специално създадени тестови акаунти. Сценариите са в [Step 5](steps/STEP_05.md), [Step 6](steps/STEP_06.md), [Step 7](steps/STEP_07.md), [Step 8](steps/STEP_08.md), [Step 9](steps/STEP_09.md) и [Step 10](steps/STEP_10.md). При промяна на UI проверявайте реално отваряне на FXML, layout и контекстни менюта. При reconnect проверявайте и получаване на точно едно съобщение, не само Online статус. SQL проверките в основната база са read-only.
+## 4. Четири отделни натоварвания
 
-## Историческо натоварване
+В блока от раздел 3 изберете една от следните команди за всяко изпълнение. Всяка команда създава отделна JVM. Нужни са свободна памет и дисково пространство, особено за `files` и `mixed`. Не изпълнявайте върху работещ продукционен сървър.
 
-[Benchmark от Step 4](archive/BENCHMARK_STEP_04.md): локални тестове при 3, 16, 20 и 32 клиента, Windows 11 / Java 21 / PostgreSQL 17.12. За 20 клиента × 10 публикации са отчетени 4000 събития без липсващи/дублирани. Това не е нов real-mode benchmark на Step 8. Финален локален тест с актуалния протокол е успешен; тест между различни мрежи предстои.
+```shell
+mvn -pl chat-tests compile exec:exec@stress "-Dstress=steady"
+mvn -pl chat-tests compile exec:exec@stress "-Dstress=spike"
+mvn -pl chat-tests compile exec:exec@stress "-Dstress=files"
+mvn -pl chat-tests compile exec:exec@stress "-Dstress=mixed"
+```
 
-## Финална регресия — 13.12.2026
+| Сценарий | Обхват и критерий |
+|---|---|
+| `steady` | 32 клиента × 100 съобщения, старт през 50 ms и пауза 1 s след отговор. 3200 приети публикации и 102 400 доставки, включително към подателя. |
+| `spike` | 32 клиента в три фази по 10, 50 и 10 заявки на човек. Само в средната фаза се допускат `BUSY` и `EXPIRED`. Всеки приет текст трябва да стигне до всички. |
+| `files` | Последователни серии от 5 × 5 MiB и 10 × 20 MiB. Във всяка серия паралелно качване, публикация и паралелно изтегляне. Проверяват се размер, SHA-256, байтове и остатъчни качвания. |
+| `mixed` | 10 податели × 100 текста, 5 качвания и 5 изтегляния × 20 MiB. Проверки за 20 000 текстови събития, 1000 различни UUID в SQL, файлове, heartbeat и липса на изтекли сесии. |
 
-`mvn clean verify` с `pms_chat_test` / `pms_test`: **13/13 тестови групи PASS, 6/6 reactor SUCCESS, 47.062 s**. Backlog 98, Upgrade 697, FileTransfer 137 и Presence 237 assertions (общо 1169 в тези четири групи). [Пълен приемателен отчет и измервания](FINAL_ACCEPTANCE_1_10.md).
+[StressSuite.java](../chat-tests/src/main/java/labnet/demo/StressSuite.java) обединява `StressDemo`, `SpikeDemo`, `ConcurrentFileDemo` и `MixedHeartbeatDemo`. По-ранните `MixedWorkloadDemo` и `MixedRecoveryDemo` служат за диагностика на проблема с heartbeat. Петте теста за FINISH вече са част от [FileFinishRecoveryDemo.java](../chat-tests/src/main/java/labnet/demo/FileFinishRecoveryDemo.java).
+
+Натоварването работи през TLS на loopback с временни портове, отделна директория и уникални потребители. Приключването премахва временната директория. В базата остават тестови редове. Използвайте единствено предназначената за това база. При грешка запазете кода на отговора, фазата, p95 и броя приети и отказани заявки. Не сумирайте assertions от последователни версии на един тест.
+
+## 5. Ръчна проверка след инсталация
+
+1. Регистрация и вход с два акаунта. Изходът от единия оставя другия свързан.
+2. Покана, приемане, личен разговор и група. Историята остава след повторно влизане.
+3. Изтегляне на файл и сравнение чрез `Get-FileHash` или `sha256sum`. Запис и възпроизвеждане на гласово съобщение.
+4. Разговор с два клиента в различни мрежи, после отделен групов разговор. Потвърдете двупосочен звук, картина, напускане и освобождаване на устройствата.
+5. За тестовия сървър прегледайте `/stats`. За хоствана услуга използвайте статуса и лога от [HOSTING.md](HOSTING.md). Не публикувайте лични данни, токени или записи в тестови отчети.

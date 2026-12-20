@@ -1,4 +1,4 @@
-# LabNet — мрежов протокол (Step 11 + NEP audit candidate)
+# Leafgram — протокол LabNet и разширения до V15
 
 [Главен README](../README.md) · [Step 1](steps/STEP_01.md) · [Step 8](steps/STEP_08.md) · [Step 9](steps/STEP_09.md) · [Step 10](steps/STEP_10.md)
 
@@ -163,7 +163,7 @@ version (1 B) | type (1 B) | length (4 B) | requestId (8 B) | body
 | CALL_LEAVE | callId | OK; напускане или отказ на покана. |
 | CALL_END | callId | OK; само инициаторът; CALL_ENDED. |
 
-CALL_JOINED: callId, chatId, media, initiator, endpoint (UUID), up/down (32-byte keys в hex), port (UDP). Ключовете се изпращат само чрез TLS. CALL_INVITE/CALL_ENDED имат callId, chatId, media, initiator. CALL_STATE добавя participants (username → endpoint UUID). Поканата е ограничена до 60 s; един присъединен разговор на акаунт, 2–8 участници, до 16 едновременни разговора и 64 relay endpoints. Permission/disconnect cleanup може да прекрати разговор. При public mode HELLO_OK обявява mediaPort. Живите разговори ползват [UDP спецификацията](UDP_MEDIA_PROTOCOL.md); не са voice-message файлове.
+CALL_JOINED: callId, chatId, media, initiator, endpoint (UUID), up/down (32-byte seeds в hex), port (UDP). Ключовете се изпращат само чрез TLS. CALL_INVITE/CALL_ENDED имат callId, chatId, media, initiator. CALL_STATE добавя participants (username → endpoint UUID). Поканата е ограничена до 60 s; един присъединен разговор на акаунт, 2–8 участници, до 16 едновременни разговора и 64 relay endpoints. Permission/disconnect cleanup може да прекрати разговор. При public mode HELLO_OK обявява mediaPort. Живите разговори ползват [UDP спецификацията](UDP_MEDIA_PROTOCOL.md); не са voice-message файлове.
 
 CONTACTS/BLOCKS/GROUP_MEMBERS/MESSAGE_DETAILS: afterName (лексикографски възходящо username); CATEGORIES afterId (възходящо); CHAT_LIST beforeId (низходящо). Страници до 50 + hasMore и nextCursor. MESSAGE_DETAILS страницира receipts, не променя read_at. NOTIFICATIONS beforeId, newest-first, до 100. Клиентът събира последователните страници до безопасен предел; няма произволен скок на курсора.
 
@@ -171,14 +171,14 @@ ReceiptFix: MESSAGE_ACK за видимо преди присъединяван�
 
 Public mode: `--public true --bind 0.0.0.0 --port 9000 --media-port 9002`; изисква PostgreSQL и външен PKCS12 (`PMS_TLS_KEYSTORE`, `PMS_TLS_PASSWORD`), доверен сертификат за адреса на клиента, без demo UDP/diagnostics. Не публикувайте demo keys, порт 5432, локалните данни или пароли. Вижте [Step 11](steps/STEP_11.md). Реална интернет приемка все още предстои.
 
-## NEP audit candidate — търсене, препращане и операция за създаване на група
+## NEP — търсене, препращане и операция за създаване на група
 
 * CHAT_SEARCH използва същата видимост и чат membership като CHAT_HISTORY. `author` е точно потребителско име без разлика в регистъра; `content` е буквален case-insensitive substring до 256 знака (не SQL LIKE pattern); `dateFrom`/`dateTo` са календарни UTC дни YYYY-MM-DD, включително двата дни. Филтрите се комбинират с AND, поне един е необходим. Резултатът е HISTORY_PAGE, до 100 съобщения (20 по подразбиране) и лимит на JSON отговора. beforeMessageId е exclusive, най-малкият ID от предходната страница. Търсенето само по себе си не изпраща ACK в UI. Търсенето е в избрания чат, не глобално.
 * Множествено препращане: клиентът изпраща отделен MESSAGE_SEND с forwardId и отделен clientMessageId към всеки избран чат. Всяка операция има самостоятелна сървърна проверка и Retry; няма атомарна междучатова транзакция. Преди поставяне в опашка се проверява локалният капацитет.
 * GROUP_CREATE с operationId: V10 `group_create_requests` пази (user_id, operation_id) → SHA-256 fingerprint на title/description и първоначален chat_id в същата транзакция. Повторение на идентична заявка връща оригиналния OK/chatId (включително след рестарт), различни данни дават CLIENT_ID_CONFLICT. Ако групата е изтрита, повторение не я създава отново; върнатият стар ID вече няма видим чат. Нов UUID означава нова операция. Legacy заявки без operationId остават допустими, но не са идемпотентни. Новият UI запазва pending заявката за ръчен retry в отворения Groups прозорец; не е трайна опашка между затваряния/рестарти. Това не е обща идемпотентност на всички операции.
 
 
-## NEP consolidated candidate (V10–V12; upgrade server and clients together)
+## NEP (V10–V12; upgrade server and clients together)
 
 | Type | Fields | Result / behavior |
 |---|---|---|
@@ -194,7 +194,7 @@ Public mode: `--public true --bind 0.0.0.0 --port 9000 --media-port 9002`; из�
 MESSAGE_UPDATED event contains `message`, including extras revision, editedAt (optional), pinned, reactions (counts by emoji). Visible members only. Original quotes/forward snapshots remain; edit updates existing notification preview, not a new mention notification. Client file chunks/parts have a lower-priority bounded queue, interactive FIFO retained with a fairness slot after four interactive tasks. FILE_UPLOAD_START unknown first outcome remains non-idempotent; same clientMessageId for actual message send remains required. The preceding paragraph describes the earlier V10–V12 candidate; the V13–V15 amendments below supersede its limits.
 
 
-## NEP local completion — V13–V15 (candidate)
+## NEP local completion — V13–V15
 
 * Durable write operations in `OperationPolicy` accept `operationId` (UUID), assigned before first send and retained for retry after unknown outcome within the same logical login. V13 stores the canonical request hash and reply per user/operation in the transaction; mismatched request -> CLIENT_ID_CONFLICT. Legacy requests without IDs are accepted; do not assume arbitrary legacy/transient requests are replay-safe. MESSAGE_SEND also retains its existing clientMessageId and supports raw-request fingerprint for new messages.
 * `SYNC_EVENTS`: `checkpoint:true` or `afterEventId` (nonnegative), returns `items`, `latestEventId`, `nextEventId`, `hasMore` and snapshot fallback flag. Account journal contains durable invalidation types, no message bodies, keys or tokens; retention 4096/account. Client refreshes authorized snapshots/history and pending messages rather than replaying obsolete typing/call state. `ACCOUNT_SYNC` invalidates sibling-device snapshots. Cursor is session-local.
@@ -202,3 +202,7 @@ MESSAGE_UPDATED event contains `message`, including extras revision, editedAt (o
 * V15: FILE_UPLOAD_START with operationId returns the existing live upload grant or completed attachment on same identity, refuses changed data or stale abandoned transfer. Resume partial upload within active process and expiry; download reopens after reconnect with fresh authorization and validates final hash. No durable partial transfer across server restart. CALL_START operationId returns original live call grant for the same device, rejects changed data or ended call; repeat authorized leave/end is no-op.
 * `CALL_RECORD_REQUEST` {callId}: unanimous explicit opt-in of currently joined participants. Event includes consentId and requester. `CALL_RECORD_CONSENT` {callId,consentId,allow:boolean}. `CALL_RECORD_STOP` {callId}: stop/revoke. CALL_RECORD_STATE reports active/reason; CALL_RECORD_SAVED reports recordingId/saved. No capture before unanimous consent; roster change, refusal, disconnect, withdrawal, limit or timeout cancels/stops. Server-local archive (per-source WAV, complete JPEG frames and timing index), not a public download or single MP4. Server filesystem owner is trusted.
 * UDP v2 traffic key epochs and receiver video forwarding mode 2: see UDP_MEDIA_PROTOCOL.md. Upgrade all clients and server together; older UDP implementations are incompatible. See source for exact response keys and limits; DB and UI acceptance still required.
+
+## Финализиране на файл при временна заетост на базата
+
+В `901403e` форматът на `FILE_UPLOAD_FINISH` и `FILE_UPLOAD_DONE` е запазен. След успешна проверка на файла `FileService.persistReady` повтаря само DB операцията при `BUSY` или `EXPIRED` до пет опита общо. Повторенията спират при затваряне на услугата. При изчерпване на опитите се освобождава слотът и се прави опит за маркиране на неуспеха. Ако и той бъде отказан, следващото стартиране обработва незавършения запис. [Проверки](steps/STEP_12.md).

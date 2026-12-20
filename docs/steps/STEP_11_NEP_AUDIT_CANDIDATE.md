@@ -1,5 +1,7 @@
 # NEP audit — обединен кандидат след ReceiptFix
 
+> Исторически документ за съответния етап. За работа с текущия код вижте [индекса](../README.md), [тестовете](../TESTING.md) и [резултатите](../steps/STEP_12.md). Старите инструкции за прилагане на пакети и списъците с оставащи задачи се отнасят за тогавашната версия.
+
 ## Scope
 
 Based on f1645ba plus Step11, MediaFix, FinalFix, ReceiptFix; reconstructed from original archive and verified each changed-file and payload SHA-256. This is a consolidated candidate superseding Candidate 1, not the complete NEP III implementation. See [backlog](../NEP_AUDIT_BACKLOG.md) for all 27 original work positions.

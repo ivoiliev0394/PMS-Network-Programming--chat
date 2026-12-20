@@ -1,36 +1,35 @@
-# Документация на PMS Chat
+# Leafgram — документация
 
-[Към главния README](../README.md) · Контролна точка `229515d` (стъпки 1–8).
+[Инсталиране от нулата](../README.md) · [Локален и облачен сървър](HOSTING.md) · [Архитектура](ARCHITECTURE.md) · [Тестове](TESTING.md) · [Предаване](HANDOFF.md)
 
-## По етапи
+Стъпките проследяват разработката. При инсталация започнете от общия README. Всички модули са в едно хранилище и се компилират заедно. Не се налага прилагане на архиви от по-ранни етапи.
 
-| Документ | Обхват |
-|---|---|
-| [Step 1](steps/STEP_01.md) | Maven, TCP, TLS, NIO, UDP и демонстрации |
-| [Step 2](steps/STEP_02.md) | JavaFX, FXML, CSS и дизайн |
-| [Step 3](steps/STEP_03.md) | ChatService, futures и нишки |
-| [Step 4](steps/STEP_04.md) | PostgreSQL, repository, миграции и тестове |
-| [Step 5](steps/STEP_05.md) | Регистрация и пароли |
-| [Step 6](steps/STEP_06.md) | Независими акаунти |
-| [Step 7](steps/STEP_07.md) | Контакти, групи, privacy и изтриване |
-| [Step 8](steps/STEP_08.md) | UUID, цитати, препращане, mentions, history и Retry |
-| [Step 9](steps/STEP_09.md) | Файлове и гласови съобщения: протокол на части, SHA-256, запис и възпроизвеждане |
-| [Step 10](steps/STEP_10.md) | Присъствие, heartbeat, статуси, известия, непрочетени, заглушаване и настройки на акаунта |
+| Стъпка | Какво покрива | Къде да погледнете в кода |
+|---|---|---|
+| [01](steps/STEP_01.md) | TCP, TLS, NIO, UDP и демонстрации | `Frame`, `ChatServer`, `SelectorSession` |
+| [02](steps/STEP_02.md) | JavaFX, FXML и потребителски интерфейс | `ChatApplication`, `MainController` |
+| [03](steps/STEP_03.md) | Асинхронно изпращане и получаване | `ChatService`, `ChatConnection` |
+| [04](steps/STEP_04.md) | PostgreSQL, опашки, транзакции и миграции | `StoreGateway`, `PostgresChatStore` |
+| [05](steps/STEP_05.md) | Регистрация, удостоверяване и сесии | `AccountRepository`, `PasswordHasher` |
+| [06](steps/STEP_06.md) | Няколко акаунта и устройства | `AccountManager`, `AccountContext` |
+| [07](steps/STEP_07.md) | Контакти, групи, права и поверителност | `Room` и хранилищата в `labnet.db` |
+| [08](steps/STEP_08.md) | История, доставка, редакция и повторно изпращане | `ConversationRepository`, `OperationJournal` |
+| [09](steps/STEP_09.md) | Файлове и гласови съобщения | `FileService`, `FileTransfer` |
+| [10](steps/STEP_10.md) | Присъствие, известия, настройки и heartbeat | `PresenceService`, `AccountDialogs` |
+| [11](steps/STEP_11.md) | Връзка през интернет, аудио и видео | `CallService`, `SecureMediaRelay` |
+| [12](steps/STEP_12.md) | Измервания, поведение при претоварване и внедряване | `FileFinishRecoveryDemo`, `StressSuite` |
 
-## Общи технически справки
+## Технически справки
 
-- [DATABASE.md](DATABASE.md) — актуална схема, роли, backup и read-only проверки.
-- [PROTOCOL.md](PROTOCOL.md) — актуален протокол и legacy режим.
-- [STEP34_UPGRADE.md](STEP34_UPGRADE.md) — обобщение на основата 1–4.
-- [STEP_5_8_UPGRADE.md](STEP_5_8_UPGRADE.md) — текущо стартиране и интеграция 5–8; старите ZIP инструкции вече не са нужни.
-- [STEP_5_8_AUDIT.md](STEP_5_8_AUDIT.md) — архитектура, права, транзакции и ограничения.
-- [TESTING.md](TESTING.md) — доказателства, приемане и възпроизводимост.
-- [HANDOFF.md](HANDOFF.md) — предаване към следващия разработчик.
-- [Исторически benchmark](archive/BENCHMARK_STEP_04.md) — оригинални локални измервания от 24–25.11.2026.
+- [Схема, миграции и архивиране](DATABASE.md)
+- [TCP рамки, JSON операции и отговори](PROTOCOL.md)
+- [UDP медия и версия 2](UDP_MEDIA_PROTOCOL.md)
+- [Настройка на защитата на локалните файлове в Windows](../scripts/audit-local-security.ps1)
 
-Предишните версии на документите са запазени в Git history на `229515d`; настоящите файлове са актуалната справка. Исторически измервания не са нови резултати за стъпка 8.
+## История на разработката
 
+- [Надграждане 3–4](STEP34_UPGRADE.md), [надграждане 5–8](STEP_5_8_UPGRADE.md), [одит 5–8](STEP_5_8_AUDIT.md) и [корекции 1–8](STEP_1_8_BACKLOG_FIXES.md).
+- [Приемане 1–10](FINAL_ACCEPTANCE_1_10.md), [резултати 1–10](archive/TESTING_1_10.md), [предаване след 10](archive/HANDOFF_1_10.md) и [измервания от стъпка 4](archive/BENCHMARK_STEP_04.md).
+- [Регистър от одита](NEP_AUDIT_BACKLOG.md), [първоначална приемка](steps/STEP_11_NEP_AUDIT_CANDIDATE.md), [разширение V10–V15](steps/STEP_11_NEP_LOCAL_COMPLETION.md) и [първоначален план за медията](archive/STEP_11_INITIAL.md).
 
-- [Backlog корекции по стъпки 1–8](STEP_1_8_BACKLOG_FIXES.md) — интегрирани и локално приети.
-
-- [Финален приемателен отчет 1–10](FINAL_ACCEPTANCE_1_10.md) — резултати от 13.12.2026 и оставащи ограничения.
+Датите, старите ограничения и броят проверки са валидни за посочените исторически версии.

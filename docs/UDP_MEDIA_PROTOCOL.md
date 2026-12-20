@@ -1,4 +1,6 @@
-# UDP media protocol — Step 11 + NEP audit candidate
+# Leafgram — UDP медия
+
+Текущите клиенти използват UDP v2. Описанието на ротацията на ключовете и HELLO в последния раздел има предимство пред ранния формат. [Стъпка 11](steps/STEP_11.md) · [Хостинг](HOSTING.md)
 
 Източници: `MediaPacket`, `MediaClient`, `VideoFrames`, `SecureMediaRelay`, `CallService`. Това е приложният протокол над UDP, различен от файловите voice messages (TCP/TLS). Всички числови полета са big-endian, UUID = mostSignificantBits (8 B), leastSignificantBits (8 B). PCM payload е little-endian.
 
