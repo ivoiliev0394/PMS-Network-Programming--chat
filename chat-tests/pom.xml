@@ -136,6 +136,22 @@
               <mainClass>labnet.demo.NioRequestLimitDemo</mainClass>
             </configuration>
           </execution>
+          <!-- Explicit only: no lifecycle phase, one fresh JVM per selected workload. -->
+          <execution>
+            <id>stress</id>
+            <goals><goal>exec</goal></goals>
+            <configuration>
+              <executable>${java.home}/bin/java</executable>
+              <classpathScope>runtime</classpathScope>
+              <arguments>
+                <argument>-Dfile.encoding=UTF-8</argument>
+                <argument>-classpath</argument>
+                <classpath/>
+                <argument>labnet.demo.StressSuite</argument>
+                <argument>${stress}</argument>
+              </arguments>
+            </configuration>
+          </execution>
         </executions>
       </plugin>
     </plugins>
