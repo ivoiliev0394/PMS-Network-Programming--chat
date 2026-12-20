@@ -17,21 +17,31 @@ import static labnet.Frame.*;
 
 /** Actual TLS and disposable PostgreSQL; validates independent devices, durable operations, journal and upload/call start receipts. */
 public final class NEPCompletionDbDemo {
-    private static int checks;private static void check(boolean value,String label){if(!value)throw new AssertionError(label);checks++;}
+    private static int checks;
+    /** Counts the labeled check or fails if value is false. */
+    private static void check(boolean value,String label){if(!value)throw new AssertionError(label);checks++;}
     private static final String PASSWORD="nep-completion-test-password";
     private static final class Client implements AutoCloseable{
         final ChatConnection connection;final BlockingQueue<JsonNode> events=new LinkedBlockingQueue<>();
+        /** Connects user to the test server over TLS using the supplied keys. */
         Client(ChatServer server,DemoKeys keys,String user)throws Exception{
             connection=new ChatConnection("localhost",server.port(),keys.clientContext(true),e->{},body->{try{events.offer(JsonCodec.parse(bytes(body)));}catch(Exception ex){throw new RuntimeException(ex);}});
             expect(connection.request(PASSWORD_AUTH,new Named(user,bytes(PASSWORD)).pack()),OK,null);expect(connection.request(LOGIN,bytes(user)),OK,null);op(JsonCodec.object("HELLO").put("protocol",2));
         }
+        /** Sends request n and decodes the expected JSON data frame. */
         JsonNode op(ObjectNode n)throws Exception{Frame f=connection.request(JSON,JsonCodec.encode(n));expect(f,DATA,null);return JsonCodec.parse(f.body());}
+        /** Asserts that request n is rejected with code. */
         void denied(ObjectNode n,String code)throws Exception{expect(connection.request(JSON,JsonCodec.encode(n)),ERROR,code);}
+        /** Waits for an event of the requested type within the test deadline. */
         JsonNode event(String type)throws Exception{long until=System.nanoTime()+TimeUnit.SECONDS.toNanos(5);while(System.nanoTime()<until){var e=events.poll(100,TimeUnit.MILLISECONDS);if(e!=null&&type.equals(e.path("type").asText()))return e;}throw new AssertionError("Missing event "+type);}
+        /** Sends a graceful quit request and verifies the acknowledgement. */
         void quit()throws Exception{expect(connection.request(QUIT,EMPTY),OK,null);}
+        /** Closes the test connection. */
         public void close(){connection.close();}
     }
+    /** Checks frame f against the expected type and optional error code. */
     private static void expect(Frame f,int type,String code)throws Exception{check(f.type()==type&&(code==null||code.equals(text(f.body()))),"frame type "+f.type()+" expected "+type+" "+code+(f.type()==ERROR?" got "+text(f.body()):""));}
+    /** Tests multi-device sessions, operation retries, event sync and call consent against the test database. */
     public static void main(String[] args)throws Exception{
         var config=DbConfig.fromEnvironment(DbConfig.TESTS);if(config.isEmpty()){System.out.println("SKIP NEP completion DB: test configuration absent");return;}
         var db=config.get();if(!"YES".equals(System.getenv("PMS_TEST_DB_RESET"))||db.url().equals(System.getenv("PMS_DB_URL")))throw new IllegalStateException("Disposable test DB required");

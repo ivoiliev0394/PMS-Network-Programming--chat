@@ -14,6 +14,7 @@ import static labnet.Frame.*;
 public final class NioRequestLimitDemo {
     private static final DemoKeys keys = new DemoKeys();
 
+    /** Fails the request-limit check with label when condition is false. */
     private static void check(boolean condition, String label) {
         if (!condition) throw new AssertionError(label);
     }
@@ -23,6 +24,7 @@ public final class NioRequestLimitDemo {
         private final DataInputStream input;
         private final OutputStream output;
 
+        /** Opens a trusted TLS connection to the local test port. */
         Client(int port) throws Exception {
             socket = (SSLSocket) keys.clientContext(true)
                     .getSocketFactory().createSocket("localhost", port);
@@ -36,11 +38,13 @@ public final class NioRequestLimitDemo {
             expect(2, OK);
         }
 
+        /** Writes and flushes a frame with the supplied type, request ID and body. */
         void send(int type, long id, byte[] body) throws IOException {
             output.write(new Frame(type, id, body).encode().array());
             output.flush();
         }
 
+        /** Reads until a response frame arrives, skipping asynchronous events. */
         Frame response() throws IOException {
             while (true) {
                 Frame frame = Frame.read(input);
@@ -48,12 +52,14 @@ public final class NioRequestLimitDemo {
             }
         }
 
+        /** Checks the next response against request id and the expected frame type. */
         void expect(long id, int type) throws IOException {
             Frame frame = response();
             check(frame.id() == id && frame.type() == type,
                     "Unexpected response for request " + id);
         }
 
+        /** Pipelines count pings starting at first and checks that every request receives a reply. */
         void batch(long first, int count) throws IOException {
             Set<Long> pending = new HashSet<>();
             for (long id = first; id < first + count; id++) {
@@ -67,12 +73,14 @@ public final class NioRequestLimitDemo {
             }
         }
 
+        /** Closes the test socket. */
         @Override
         public void close() throws IOException {
             socket.close();
         }
     }
 
+    /** Exercises NIO request accounting across consecutive batches on a local server. */
     public static void main(String[] args) throws Exception {
         try (var server = new ChatServer(0, 0)) {
             try (var client = new Client(server.port())) {

@@ -8,7 +8,9 @@ import java.util.Arrays;
 
 /** Separate deployment TLS from the shared classroom keys. No trust-all mode. */
 public final class DeploymentTls {
+    /** Prevents construction of this deployment TLS utility. */
     private DeploymentTls() {}
+    /** Loads the PKCS12 store at path using password and builds a server TLS context. */
     public static SSLContext server(Path path, char[] password) throws Exception {
         try {
             var store = KeyStore.getInstance("PKCS12");

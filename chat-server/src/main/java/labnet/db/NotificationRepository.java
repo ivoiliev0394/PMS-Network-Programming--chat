@@ -43,6 +43,7 @@ public final class NotificationRepository {
 
     // ------------------------------------------------------------------ requests
 
+    /** Dispatches notification and preference request n for user me on connection c. */
     public Result execute(Connection c, long me, JsonNode n) throws SQLException {
         switch (n.path("type").asText()) {
             case "SETTINGS_GET" -> { fields(n); return reply(settingsReply(load(c, me))); }
@@ -54,15 +55,17 @@ public final class NotificationRepository {
         }
     }
 
+    /** Wraps reply as a result with no directed notifications. */
     private static Result reply(ObjectNode reply) { return Result.of(reply, List.of()); }
 
+    /** Encodes the supplied account settings in a settings response. */
     private static ObjectNode settingsReply(AccountSettings settings) {
         var reply = JsonCodec.object("SETTINGS");
         reply.set("settings", JsonCodec.tree(settings));
         return reply;
     }
 
-    /** The saved settings, with defaults for anything the account never saved. */
+    /** Loads preferences for user me on c and supplies defaults for settings the account has never saved. */
     public AccountSettings load(Connection c, long me) throws SQLException {
         var defaults = AccountSettings.defaults();
         int away = defaults.awayAfterMinutes(), font = defaults.fontSize();
@@ -78,7 +81,8 @@ public final class NotificationRepository {
         return new AccountSettings(away, preview, from, to, font, List.copyOf(all));
     }
 
-    /** SETTINGS_SET replaces everything; a field that is missing or out of range refuses the whole request. */
+    /** Replaces all settings for user me on c after validating the complete request n. Missing or invalid fields
+     * reject the update. */
     private AccountSettings save(Connection c, long me, JsonNode n) throws SQLException {
         fields(n, "awayAfterMinutes", "showPreview", "quietFrom", "quietTo", "fontSize", "notifications");
         int away = small(n, "awayAfterMinutes", 0, 240), font = small(n, "fontSize", AccountSettings.MIN_FONT, AccountSettings.MAX_FONT);
@@ -109,6 +113,7 @@ public final class NotificationRepository {
         return load(c, me);
     }
 
+    /** Reads an integer field from n and enforces the inclusive min and max bounds. */
     private static int small(JsonNode n, String field, int min, int max) {
         var v = n.get(field);
         require(v != null && v.isInt() && v.intValue() >= min && v.intValue() <= max, "BAD_PAYLOAD");
@@ -122,7 +127,8 @@ public final class NotificationRepository {
         return LocalTime.parse(v.asText());
     }
 
-    /** NOTIFICATIONS: the newest stored notifications, read or not, and how many are unread. */
+    /** Fetches the latest stored notifications for user me on c using the cursor in n and includes the unread
+     * count. */
     private ObjectNode list(Connection c, long me, JsonNode n) throws SQLException {
         fields(n, "limit", "beforeId");
         long before = n.has("beforeId") ? number(n, "beforeId") : Long.MAX_VALUE;
@@ -143,11 +149,12 @@ public final class NotificationRepository {
         return reply;
     }
 
+    /** Counts unread notifications for user me on c. */
     private static long unread(Connection c, long me) throws SQLException {
         return scalar(c, "SELECT count(*) FROM notifications WHERE user_id=? AND read_at IS NULL", me);
     }
 
-    /** NOTIFICATIONS_READ {ids?}: the listed ones, or all; only the user's own. Idempotent. */
+    /** Marks the IDs in n or all notifications as read on c for user me only. Repeating the operation is safe. */
     private ObjectNode markRead(Connection c, long me, JsonNode n) throws SQLException {
         fields(n, "ids");
         if (n.has("ids")) {
@@ -164,10 +171,8 @@ public final class NotificationRepository {
         return JsonCodec.object("OK").put("unread", unread(c, me));
     }
 
-    /**
-     * CHAT_MUTE {chatId, minutes} or {chatId, forever: true}; CHAT_UNMUTE {chatId}. Only for a member, only for
-     * that member: the other participants and the stored messages are not affected.
-     */
+    /** Applies a timed mute, permanent mute or unmute from n on c for member me only. Other members and stored
+     * messages are unaffected. */
     private ObjectNode mute(Connection c, long me, JsonNode n) throws SQLException {
         boolean unmute = "CHAT_UNMUTE".equals(n.path("type").asText());
         if (unmute) fields(n, "chatId"); else fields(n, "chatId", "minutes", "forever");
@@ -194,6 +199,7 @@ public final class NotificationRepository {
         return reply;
     }
 
+    /** Stores the mute expiry for user me in chat on c, updating any existing deadline. */
     private static void upsertMute(Connection c, long chat, long me, String until) throws SQLException {
         update(c, """
             INSERT INTO chat_settings(chat_id,user_id,muted_until) VALUES (?,?,cast(? AS timestamptz))
@@ -202,7 +208,7 @@ public final class NotificationRepository {
 
     // ------------------------------------------------------------------ alerts
 
-    /** MESSAGE, FILE or VOICE_MESSAGE for every other member; MENTION (stored) for the mentioned ones. */
+    /** Builds alerts for message on c, excluding sender and storing mentions for the users named in the message. */
     public List<Directed> forMessage(Connection c, ChatMessage message, long sender) throws SQLException {
         var others = new ArrayList<Long>();
         try (var q = query(c, "SELECT user_id FROM chat_members WHERE chat_id=? AND user_id<>?", message.chatId(), sender); var rs = q.executeQuery()) {
@@ -237,7 +243,7 @@ public final class NotificationRepository {
         return out;
     }
 
-    /** CONTACT_REQUEST (stored) for {@code target}: a new request, or the answer to one. */
+    /** Stores a contact request or reply on c for target with the actor's ID, name and notification text. */
     public List<Directed> forContact(Connection c, long actor, String actorName, long target, String text) throws SQLException {
         var out = new ArrayList<Directed>();
         var settings = settings(c, List.of(target));
@@ -248,6 +254,7 @@ public final class NotificationRepository {
         return out;
     }
 
+    /** Builds call alerts on c for the chat recipients using the caller's ID and name, excluding the actor. */
     public List<Directed> forCall(Connection c,long chat,long actor,String name,Collection<String> recipients)throws SQLException {
         var ids=new ArrayList<Long>();
         try(var q=query(c,"SELECT id FROM users WHERE username=ANY(?) AND id<>?",c.createArrayOf("varchar",recipients.toArray()),actor);var rs=q.executeQuery()) {
@@ -261,7 +268,7 @@ public final class NotificationRepository {
         return out;
     }
 
-    /** GROUP_CHANGE (stored) for everybody affected except the user who made the change. */
+    /** Stores a group change for chat on c with the supplied text for all affected recipients except the actor. */
     public List<Directed> forGroup(Connection c, Long chat, long actor, String text, Collection<String> recipients) throws SQLException {
         var ids = new ArrayList<Long>();
         try (var q = query(c, "SELECT id FROM users WHERE username=ANY(?) AND id<>?", c.createArrayOf("varchar", recipients.toArray()), actor);
@@ -279,10 +286,8 @@ public final class NotificationRepository {
         return out;
     }
 
-    /**
-     * After a presence change: the user's own copy, the copy for everybody who may see it (only when what they
-     * see changed) and CONTACT_ONLINE / CONTACT_OFFLINE for mutual contacts when the user appears or disappears.
-     */
+    /** Builds events for the presence change on c, including the user's own view, changed public views and mutual
+     * contacts' online or offline alerts. */
     public List<Directed> forPresence(Connection c, PresenceRepository.Change change) throws SQLException {
         var out = new ArrayList<Directed>();
         out.add(new Directed(change.self().username(), presenceEvent(change.self())));
@@ -302,13 +307,15 @@ public final class NotificationRepository {
         return out;
     }
 
+    /** Wraps the supplied presence in a protocol event. */
     static ObjectNode presenceEvent(Presence presence) {
         var event = JsonCodec.object("PRESENCE");
         event.set("presence", JsonCodec.tree(presence));
         return event;
     }
 
-    /** Stores the notification if its type is stored, then queues the event unless it would do nothing. */
+    /** Uses c to persist eligible notifications and adds useful events to out. The target, type, chat, message,
+     * actor identity, alert and preview rules determine delivery. */
     private void notify(Connection c, List<Directed> out, Target target, String type, Long chat, Long message, long actor,
                         String actorName, String text, Alert alert, boolean previewDependent) throws SQLException {
         Long id = null;
@@ -329,19 +336,22 @@ public final class NotificationRepository {
         out.add(new Directed(target.username(), event(new Notification(id, type, chat, message, actorName, shown, at, false), alert)));
     }
 
+    /** Combines a stored notification and its alert preferences in an event. */
     private static ObjectNode event(Notification notification, Alert alert) {
         var event = JsonCodec.object("NOTIFICATION");
         event.set("notification", JsonCodec.tree(notification));
         return event.put("sound", alert.sound()).put("visual", alert.visual());
     }
 
-    /** Off: nothing. DO_NOT_DISTURB, or a muted chat (mentions excepted): silent, but stored types are still kept. */
+    /** Combines the target's status and setting with the throughMute flag to decide whether to suppress, store or
+     * announce an alert. */
     private static Alert decide(Target target, AccountSettings.Setting setting, boolean throughMute) {
         if (!setting.enabled()) return null;
         boolean silent = Presence.DO_NOT_DISTURB.equals(target.state()) || (target.muted() && !throughMute);
         return new Alert(setting.sound() && !silent, setting.visual() && !silent);
     }
 
+    /** Looks up the target's saved setting for type and falls back to the default. */
     private static AccountSettings.Setting setting(Map<Long, Map<String, AccountSettings.Setting>> settings, Target target, String type) {
         var saved = settings.get(target.id());
         var setting = saved == null ? null : saved.get(type);

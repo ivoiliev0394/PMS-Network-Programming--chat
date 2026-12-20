@@ -32,6 +32,7 @@ public final class VoicePlayer implements AutoCloseable {
     private Clip clip;
     private int generation;   // a clip that finishes opening after another message was chosen is closed
 
+    /** Configures the playback ticker and stores the error reporting callback. */
     public VoicePlayer(Consumer<String> errors) {
         this.errors = errors;
         ticker.setCycleCount(Animation.INDEFINITE);
@@ -39,6 +40,7 @@ public final class VoicePlayer implements AutoCloseable {
 
     /** Play or pause {@code attachmentId}; another message stops the current one first. */
     public void toggle(long attachmentId, Path file) {toggle(attachmentId,file,1.0);}
+    /** Toggles playback for attachmentId or loads its file at the requested rate. */
     public void toggle(long attachmentId, Path file,double rate) {
         if (current.get() == attachmentId) {   // still opening (clip == null): wait for it
             if (clip != null && playing.get()) pause();
@@ -50,6 +52,7 @@ public final class VoicePlayer implements AutoCloseable {
         open(file, rate, 0, true);
     }
 
+    /** Opens file in the background at rate and restores the requested position fraction and playback state. */
     private void open(Path file, double rate, double fraction, boolean resumeAfterOpen) {
         int run = ++generation;
         Thread.ofVirtual().name("voice-open").start(() -> {
@@ -75,6 +78,7 @@ public final class VoicePlayer implements AutoCloseable {
         });
     }
 
+    /** Installs the opened clip only for the current run, seeks to fraction and resumes when requested. */
     private void started(int run, Clip opened, double fraction, boolean resumeAfterOpen) {
         if (run != generation) { opened.close(); return; }
         clip = opened;
@@ -96,12 +100,14 @@ public final class VoicePlayer implements AutoCloseable {
         elapsedMillis.set(0);
     }
 
+    /** Starts the clip and resumes progress updates. */
     private void resume() {
         clip.start();
         playing.set(true);
         ticker.play();
     }
 
+    /** Pauses playback and records the current position. */
     private void pause() {
         clip.stop();
         playing.set(false);
@@ -109,6 +115,7 @@ public final class VoicePlayer implements AutoCloseable {
         tick();
     }
 
+    /** Updates elapsed time and playback position from the current clip. */
     private void tick() {
         if (clip == null) return;
         long length = clip.getMicrosecondLength();
@@ -129,6 +136,7 @@ public final class VoicePlayer implements AutoCloseable {
         elapsedMillis.set(0);
     }
 
+    /** Changes playback rate while retaining the current position. */
     public void changeSpeed(double rate){
         if (clip == null || !ready.get() || !Double.isFinite(rate) || rate < 0.5 || rate > 2 || rate == speed) return;
         boolean wasPlaying = playing.get();
@@ -150,13 +158,21 @@ public final class VoicePlayer implements AutoCloseable {
         clip.setFramePosition((int) Math.round(Math.max(0, Math.min(1, fraction)) * last));
         tick();
     }
+    /** Exposes whether the current audio clip is ready. */
     public ReadOnlyBooleanProperty readyProperty() { return ready; }
+    /** Exposes the selected playback speed. */
     public ReadOnlyDoubleProperty playbackSpeedProperty() { return playbackSpeed; }
+    /** Exposes waveform samples for the voice message display. */
     public ReadOnlyObjectProperty<double[]> waveformProperty(){return waveform;}
+    /** Stops playback and releases the current clip. */
     @Override public void close() { stop(); }
 
+    /** Exposes the current voice attachment ID. */
     public ReadOnlyLongProperty currentProperty() { return current; }
+    /** Exposes whether audio is actively playing. */
     public ReadOnlyBooleanProperty playingProperty() { return playing; }
+    /** Exposes the fractional playback position for the seek control. */
     public ReadOnlyDoubleProperty positionProperty() { return position; }
+    /** Exposes the elapsed playback time in milliseconds. */
     public ReadOnlyLongProperty elapsedMillisProperty() { return elapsedMillis; }
 }

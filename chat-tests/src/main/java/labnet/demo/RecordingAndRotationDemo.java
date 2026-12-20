@@ -17,10 +17,15 @@ import java.security.GeneralSecurityException;
 
 public final class RecordingAndRotationDemo {
     private static int checks;
+    /** Counts the named check or raises an assertion when ok is false. */
     private static void check(boolean ok,String name){if(!ok)throw new AssertionError(name);checks++;}
+    /** Builds a test packet for call and endpoint with the supplied counter, kind, frame and payload. */
     private static MediaPacket packet(UUID call,UUID endpoint,long count,byte kind,long frame,byte[] payload){return new MediaPacket(call,endpoint,count,endpoint,frame,System.currentTimeMillis(),kind,0,1,payload);}
+    /** Encodes packet p with key and sends it through socket. */
     private static void send(DatagramSocket socket,MediaPacket p,byte[] key)throws Exception{byte[] data=p.encode(key);socket.send(new DatagramPacket(data,data.length));}
+    /** Receives one datagram on socket and decodes it with key. */
     private static MediaPacket receive(DatagramSocket socket,byte[] key)throws Exception{byte[] data=new byte[1201];var d=new DatagramPacket(data,data.length);socket.receive(d);return MediaPacket.decode(data,d.getLength(),key);}
+    /** Checks recording behavior and media key rotation using local test endpoints. */
     public static void main(String[] args)throws Exception{
         UUID call=UUID.randomUUID(),a=UUID.randomUUID(),b=UUID.randomUUID();byte[] seed=ResumeSecret.generate();long boundary=MediaPacket.KEY_EPOCH_PACKETS;
         check(MediaPacket.keyEpoch(boundary)==0&&MediaPacket.keyEpoch(boundary+1)==1,"epoch boundary");

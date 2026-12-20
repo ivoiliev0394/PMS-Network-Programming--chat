@@ -11,8 +11,10 @@ import java.util.Objects;
 final class Leafgram {
     private static final String LOGO = Objects.requireNonNull(Leafgram.class.getResource("leafgram.png")).toExternalForm();
     private static final Image ICON = new Image(LOGO);
+    /** Prevents construction of this branding utility. */
     private Leafgram() {}
 
+    /** Creates a logo view fitted to the requested size. */
     static ImageView logo(int size) {
         var view = new ImageView(ICON);
         view.setFitWidth(size);
@@ -21,6 +23,7 @@ final class Leafgram {
         return view;
     }
 
+    /** Installs the Leafgram title and application icon on the primary stage. */
     static void install(Stage primary) {
         primary.setTitle("Leafgram");
         primary.getIcons().setAll(ICON);

@@ -6,10 +6,8 @@ import java.util.Optional;
 
 /** Table {@code users} (+ the 1:1 {@code user_profiles}). */
 public final class UserRepository {
-    /**
-     * Returns the id of {@code username}, creating the user and an empty profile on first use. One atomic
-     * statement instead of check-then-act, so two connections of a new user cannot create it twice.
-     */
+    /** Resolves username on connection, creating the account and empty profile atomically on first use to handle
+     * concurrent sign-ins. */
     public long ensure(Connection connection, String username) throws SQLException {
         long id;
         try (var upsert = connection.prepareStatement("""
@@ -30,6 +28,7 @@ public final class UserRepository {
         return id;
     }
 
+    /** Looks up the database ID for username using the supplied connection. */
     public Optional<Long> find(Connection connection, String username) throws SQLException {
         try (var query = connection.prepareStatement("SELECT id FROM users WHERE username = ?")) {
             query.setString(1, username);

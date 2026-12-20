@@ -78,6 +78,8 @@ public final class FileService implements AutoCloseable {
         State state = State.RECEIVING;          // guarded by this
         volatile long touched = System.nanoTime();
 
+        /** Tracks an upload ID, peer, owner, file and storage names, size, digest and voice flag. The resume flag,
+         * operation ID and fingerprint govern retries. */
         Upload(long id, Room.Peer peer, String owner, String fileName, String storage, long size, String sha256,
                boolean voice,boolean resumable,UUID operationId,String fingerprint) throws IOException {
             this.id = id; this.peer = peer; this.owner = owner; this.fileName = fileName; this.storage = storage;
@@ -87,10 +89,12 @@ public final class FileService implements AutoCloseable {
             try{labnet.media.PrivateFiles.file(partFile(storage));}catch(IOException failure){channel.close();throw failure;}
         }
 
+        /** Calculates the byte length of part, allowing a shorter final chunk. */
         int partLength(int part) {
             return part < parts - 1 ? PART_BYTES : (int) (size - (long) (parts - 1) * PART_BYTES);
         }
 
+        /** Checks actor and part before writing length bytes from body at the supplied offset. */
         synchronized void write(Room.Peer actor,int part, byte[] body, int offset, int length) throws IOException {
             if (state != State.RECEIVING || peer!=actor) throw refuse("UPLOAD_NOT_FOUND");
             var bytes = ByteBuffer.wrap(body, offset, length);
@@ -142,6 +146,7 @@ public final class FileService implements AutoCloseable {
         return Path.of(configured == null || configured.isBlank() ? ".local/files" : configured.trim()).toAbsolutePath();
     }
 
+    /** Initializes upload storage under root with the store gateway and PostgreSQL backend db. */
     public FileService(Path root, StoreGateway store, PostgresChatStore db) {
         this.root = root.toAbsolutePath();
         this.store = store;
@@ -156,7 +161,9 @@ public final class FileService implements AutoCloseable {
         sweeper.scheduleWithFixedDelay(this::sweep, SWEEP_MS, SWEEP_MS, TimeUnit.MILLISECONDS);
     }
 
+    /** Resolves the temporary upload path for a storage key. */
     private Path partFile(String storage) { return root.resolve(storage + ".part"); }
+    /** Resolves the completed file path for a storage key. */
     private Path finalFile(String storage) { return root.resolve(storage + ".bin"); }
 
     /** For HELLO_OK: the client checks the size before it starts and splits files with this part size. */
@@ -166,7 +173,7 @@ public final class FileService implements AutoCloseable {
 
     // ---------------------------------------------------------------- requests (called on the selector thread)
 
-    /** FILE_UPLOAD_START, FILE_UPLOAD_FINISH, FILE_UPLOAD_CANCEL and FILE_DOWNLOAD_OPEN. */
+    /** Dispatches peer's JSON upload or download request and correlates the result with id. */
     public CompletableFuture<Boolean> json(Room.Peer peer, long id, JsonNode request) {
         try {
             return switch (request.path("type").asText()) {
@@ -182,6 +189,7 @@ public final class FileService implements AutoCloseable {
         }
     }
 
+    /** Validates upload metadata in n and prepares a new or repeated start reply for peer and request id. */
     private CompletableFuture<Boolean> start(Room.Peer peer, long id, JsonNode n) {
         require(JsonCodec.onlyFields(n, START_FIELDS), "BAD_PAYLOAD");
         String fileName = fileName(n.get("fileName")), contentType = contentType(n.get("contentType"));
@@ -221,17 +229,20 @@ public final class FileService implements AutoCloseable {
             }).thenCompose(Function.identity());
         return answer(peer,id,work);
     }
+    /** Reattaches peer to an existing receiving upload and returns readiness for request id. */
     private Frame reopenStart(Room.Peer peer,long id,Upload upload){
         synchronized(upload){require(upload.state==State.RECEIVING&&!peer.retired(),"BUSY");
             if(upload.peer!=peer){require(upload.peer==null&&upload.resumeKey!=null,"BUSY");attach(peer);upload.peer=peer;}
             upload.touched=System.nanoTime();return reply(id,uploadReady(upload));}
     }
 
+    /** Builds a readiness response from the upload's current part state. */
     private ObjectNode uploadReady(Upload upload){
         synchronized(upload){var out=JsonCodec.object("FILE_UPLOAD_READY").put("uploadId",upload.id).put("partBytes",PART_BYTES).put("parts",upload.parts);
             if(upload.resumeKey!=null){out.put("resumeKey",upload.resumeKey.toString());var parts=out.putArray("received");upload.received.stream().forEach(parts::add);}
             return out;}
     }
+    /** Checks the resume request n and returns upload progress to peer under request id. */
     private CompletableFuture<Boolean> resume(Room.Peer peer,long id,JsonNode n){
         require(JsonCodec.onlyFields(n,Set.of("type","uploadId","resumeKey","sha256")),"BAD_PAYLOAD");
         long uploadId=positive(n.get("uploadId"));Upload upload=uploads.get(uploadId);
@@ -242,7 +253,8 @@ public final class FileService implements AutoCloseable {
             upload.touched=System.nanoTime();return answer(peer,id,CompletableFuture.completedFuture(reply(id,uploadReady(upload))));
         }
     }
-    /** FILE_PART: {@code uploadId (8) | part (4) | bytes}. Reply OK; the client counts the progress from these. */
+    /** Reads the upload ID, part index and bytes from body and acknowledges request id to peer so the client can
+     * advance progress. */
     public CompletableFuture<Boolean> part(Room.Peer peer, long id, byte[] body) {
         if (body.length <= Long.BYTES + Integer.BYTES) return answer(peer, id, CompletableFuture.failedFuture(refuse("BAD_PAYLOAD")));
         var header = ByteBuffer.wrap(body);
@@ -258,6 +270,7 @@ public final class FileService implements AutoCloseable {
         }));
     }
 
+    /** Validates the finish request n and coordinates upload finalization for peer and request id. */
     private CompletableFuture<Boolean> finish(Room.Peer peer, long id, JsonNode n) {
         require(JsonCodec.onlyFields(n, UPLOAD_FIELDS), "BAD_PAYLOAD");
         long uploadId = positive(n.get("uploadId"));
@@ -289,11 +302,8 @@ public final class FileService implements AutoCloseable {
         return answer(peer, id, work);
     }
 
-    /**
-     * Retry only database admission failures after disk verification.
-     * BUSY and EXPIRED allow a bounded retry without uploading or
-     * verifying the file again. Other failures retain normal cleanup.
-     */
+    /** Persists a verified upload with optional voice metadata. The attempt count bounds retries for BUSY and
+     * EXPIRED without repeating disk verification. */
     private CompletableFuture<Optional<Wav.Info>> persistReady(
             Upload upload, Wav.Info voice, int attempt) {
 
@@ -328,6 +338,8 @@ public final class FileService implements AutoCloseable {
                 }).thenCompose(Function.identity());
     }
 
+    /** Builds a completion reply with attachment ID, filename, byte size, digest and optional voice duration in
+     * milliseconds. */
     private static ObjectNode done(long attachmentId, String fileName, long size, String sha256, Integer durationMs) {
         var done = JsonCodec.object("FILE_UPLOAD_DONE").put("attachmentId", attachmentId).put("fileName", fileName)
                 .put("size", size).put("sha256", sha256);
@@ -335,7 +347,7 @@ public final class FileService implements AutoCloseable {
         return done;
     }
 
-    /** Idempotent: cancelling an upload that is not running (any more) is not an error. */
+    /** Cancels the upload in request n for peer and acknowledges id even when the upload has already stopped. */
     private CompletableFuture<Boolean> cancel(Room.Peer peer, long id, JsonNode n) {
         require(JsonCodec.onlyFields(n, UPLOAD_FIELDS), "BAD_PAYLOAD");
         Upload upload = uploads.get(positive(n.get("uploadId")));
@@ -343,6 +355,7 @@ public final class FileService implements AutoCloseable {
         return answer(peer, id, CompletableFuture.completedFuture(reply(id, JsonCodec.object("OK"))));
     }
 
+    /** Checks peer's access to the attachment in n and returns download metadata for request id. */
     private CompletableFuture<Boolean> open(Room.Peer peer, long id, JsonNode n) {
         require(JsonCodec.onlyFields(n, OPEN_FIELDS), "BAD_PAYLOAD");
         long attachmentId = positive(n.get("attachmentId"));
@@ -360,7 +373,8 @@ public final class FileService implements AutoCloseable {
         }));
     }
 
-    /** FILE_CHUNK: {@code attachmentId (8) | offset (8) | length (4)}. Reply DATA with the raw bytes. */
+    /** Reads attachment ID, offset and length from body and sends the requested bytes to peer as a data reply for
+     * id. */
     public CompletableFuture<Boolean> chunk(Room.Peer peer, long id, byte[] body) {
         if (body.length != 2 * Long.BYTES + Integer.BYTES) return answer(peer, id, CompletableFuture.failedFuture(refuse("BAD_PAYLOAD")));
         var request = ByteBuffer.wrap(body);
@@ -400,11 +414,15 @@ public final class FileService implements AutoCloseable {
     private void detach(Upload upload,Room.Peer peer){
         synchronized(upload){if(upload.peer!=peer||upload.state!=State.RECEIVING)return;upload.peer=null;upload.touched=System.nanoTime();synchronized(this){removePeerSlot(peer);}}
     }
+    /** Counts a resumed upload against the peer's connection limit. */
     private synchronized void attach(Room.Peer peer){int mine=slots.getOrDefault(peer,0);require(mine<UPLOADS_PER_CONNECTION,"UPLOAD_LIMIT");slots.put(peer,mine+1);}
+    /** Removes one upload slot from peer without changing the global count. */
     private void removePeerSlot(Room.Peer peer){if(peer==null)return;int mine=slots.getOrDefault(peer,0);if(mine<=1)slots.remove(peer);else slots.put(peer,mine-1);}
+    /** Releases the peer slot and the global reservation for a finished upload. */
     private synchronized void releaseUpload(Room.Peer peer){removePeerSlot(peer);slotsTotal--;}
     // ---------------------------------------------------------------- cleanup
 
+    /** Cancels an upload still receiving data and releases its resources. */
     private void abort(Upload upload) {
         synchronized (upload) {
             if (upload.state != State.RECEIVING) return;
@@ -423,6 +441,7 @@ public final class FileService implements AutoCloseable {
         }).exceptionally(failure -> null);   // left UPLOADING: the next start-up marks it FAILED
     }
 
+    /** Schedules deletion of files associated with the supplied storage keys. */
     private void deleteStored(List<String> storages) {
         if (storages.isEmpty()) return;
         onDisk(() -> {
@@ -431,11 +450,13 @@ public final class FileService implements AutoCloseable {
         });
     }
 
+    /** Attempts to delete file without failing the surrounding cleanup. */
     private static void deleteQuietly(Path file) {
         try { Files.deleteIfExists(file); }
         catch (IOException failure) { System.err.println("files: cannot delete " + file.getFileName()); }
     }
 
+    /** Aborts idle uploads and periodically reconciles stored files. */
     private void sweep() {
         long now = System.nanoTime();
         for (Upload upload : uploads.values())
@@ -443,11 +464,8 @@ public final class FileService implements AutoCloseable {
         if (++sweeps % 10 == 1) cleanup();
     }
 
-    /**
-     * Deletes files nobody can use any more (see {@link AttachmentRepository#expire}). Runs every five minutes;
-     * public for the checks. Partial files of a crashed run need no scan of the folder: their rows are still
-     * UPLOADING, and the start-up cleanup deletes exactly those files.
-     */
+    /** Removes expired files every five minutes. Startup also reconciles unfinished upload rows so partial files
+     * can be removed without scanning the directory. */
     public CompletableFuture<Integer> cleanup() {
         return store.write(s -> db.expireFiles(UNSENT_MINUTES)).thenCompose(expired -> onDisk(() -> {
             for (String storage : expired) { deleteQuietly(partFile(storage)); deleteQuietly(finalFile(storage)); }
@@ -458,6 +476,7 @@ public final class FileService implements AutoCloseable {
     /** Active uploads, for /stats and the checks. */
     public int activeUploads() { return uploads.size(); }
 
+    /** Stops maintenance and disk workers and cleans up outstanding transfer state. */
     @Override
     public void close() {
         closing = true;
@@ -473,6 +492,7 @@ public final class FileService implements AutoCloseable {
 
     // ---------------------------------------------------------------- helpers
 
+    /** Reserves an upload slot after checking both peer and server limits. */
     private synchronized void reserve(Room.Peer peer) {
         int mine = slots.getOrDefault(peer, 0);
         require(mine < UPLOADS_PER_CONNECTION, "UPLOAD_LIMIT");
@@ -481,20 +501,23 @@ public final class FileService implements AutoCloseable {
         slotsTotal++;
     }
 
+    /** Returns a slot for peer and adjusts the global total only if a slot was held. */
     private synchronized void release(Room.Peer peer) {
         int mine = slots.getOrDefault(peer, 0);
         if (mine <= 1) slots.remove(peer); else slots.put(peer, mine - 1);
         if (mine > 0) slotsTotal--;
     }
 
-    /** Exactly one reply for every request: the result, or ERROR with a code. */
+    /** Sends exactly one reply to peer for id, mapping failed work to an error code. */
     private static CompletableFuture<Boolean> answer(Room.Peer peer, long id, CompletableFuture<Frame> work) {
         return work.handle((frame, failure) -> peer.send(failure == null ? frame : new Frame(ERROR, id, bytes(codeOf(failure)))))
                 .thenCompose(Function.identity());
     }
 
+    /** Encodes the JSON body in a data frame correlated with request id. */
     private static Frame reply(long id, ObjectNode body) { return new Frame(DATA, id, JsonCodec.encode(body)); }
 
+    /** Runs disk work on the I/O executor and exposes its result as a future. */
     private <T> CompletableFuture<T> onDisk(Callable<T> work) {
         var result = new CompletableFuture<T>();
         try {
@@ -511,6 +534,7 @@ public final class FileService implements AutoCloseable {
         return result;
     }
 
+    /** Unwraps the failure and selects the file protocol error code. */
     static String codeOf(Throwable failure) {
         Throwable cause = failure;
         while (cause instanceof CompletionException && cause.getCause() != null) cause = cause.getCause();
@@ -519,12 +543,16 @@ public final class FileService implements AutoCloseable {
         return "FAILED";
     }
 
+    /** Creates a protocol rejection carrying code. */
     private static ConversationRepository.Rejected refuse(String code) { return new ConversationRepository.Rejected(code); }
 
+    /** Rejects the request with code unless ok is true. */
     private static void require(boolean ok, String code) { if (!ok) throw refuse(code); }
 
+    /** Reads a textual JSON value or returns null for other node types. */
     private static String text(JsonNode value) { return value != null && value.isTextual() ? value.asText() : null; }
 
+    /** Requires a positive integer in the supplied JSON value. */
     private static long positive(JsonNode value) {
         require(value != null && value.isIntegralNumber() && value.canConvertToLong() && value.longValue() > 0, "BAD_PAYLOAD");
         return value.longValue();
@@ -540,6 +568,7 @@ public final class FileService implements AutoCloseable {
         return name;
     }
 
+    /** Normalizes a media type value and checks its length and type/subtype syntax. */
     static String contentType(JsonNode value) {
         String type = text(value);
         require(type != null, "BAD_PAYLOAD");
@@ -548,6 +577,7 @@ public final class FileService implements AutoCloseable {
         return type;
     }
 
+    /** Streams file through SHA-256 to calculate its content digest. */
     static String sha256(Path file) throws IOException {
         try (InputStream in = Files.newInputStream(file)) {
             var digest = MessageDigest.getInstance("SHA-256");
@@ -559,6 +589,7 @@ public final class FileService implements AutoCloseable {
         }
     }
 
+    /** Reads the leading bytes of file for format inspection. */
     private static byte[] head(Path file) throws IOException {
         try (InputStream in = Files.newInputStream(file)) { return in.readNBytes(Wav.HEADER_LIMIT); }
     }

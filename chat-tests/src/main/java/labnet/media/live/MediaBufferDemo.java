@@ -8,11 +8,14 @@ import java.util.concurrent.atomic.AtomicLong;
 /** Deterministic production-buffer tests; no devices, DB, sleeps or network needed. */
 public final class MediaBufferDemo {
     private static int checks;
+    /** Counts the named buffer check or fails when value is false. */
     private static void check(boolean value,String name){if(!value)throw new AssertionError(name);checks++;}
     private static final UUID CALL=UUID.randomUUID(), ENDPOINT=UUID.randomUUID();
+    /** Builds a marked video fragment for source and frame with its part index and fragment count. */
     private static MediaPacket video(UUID source,long frame,int part,int parts,int marker){
         return new MediaPacket(CALL,ENDPOINT,1,source,frame,0,MediaPacket.VIDEO,part,parts,new byte[]{(byte)marker});
     }
+    /** Exercises audio jitter and video reassembly with deterministic timing and packet ordering. */
     public static void main(String[] args){
         checks=0;
         var time=new AtomicLong();var b=new MediaClient.Jitter(time::get);

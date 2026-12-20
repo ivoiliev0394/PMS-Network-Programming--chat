@@ -38,6 +38,7 @@ public record AccountSettings(int awayAfterMinutes, boolean showPreview, String 
         return DEFAULTS.getOrDefault(type, new Setting(type, true, true, true));
     }
 
+    /** Builds the initial account preferences with a setting for each notification type. */
     public static AccountSettings defaults() {
         var all = new ArrayList<Setting>();
         for (String type : Notification.TYPES) all.add(defaultSetting(type));

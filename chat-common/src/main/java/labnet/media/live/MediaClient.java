@@ -25,24 +25,35 @@ public final class MediaClient implements AutoCloseable {
     private final MediaMetrics metrics=new MediaMetrics();
     private volatile long lastProbe;private long priorUp,priorLost,priorDown,priorDownLost;
     private volatile boolean adaptive,receiveVideo=true;private final AdaptiveQuality quality=new AdaptiveQuality();private long lastLowFrame;
+    /** Enables or disables automatic media quality adjustment. */
     public void adaptive(boolean enabled){adaptive=enabled;}
+    /** Checks whether adaptive mode currently calls for reduced quality. */
     public boolean reducedQuality(){return adaptive&&quality.low();}
+    /** Controls whether incoming video is processed. */
     public void receiveVideo(boolean enabled){receiveVideo=enabled;}
+    /** Uses the matching probe packet p and current time to update latency, interval loss and quality. */
     private void feedback(MediaPacket p,long now){
         if(p.frame()!=lastProbe)return;metrics.rtt(now-lastProbe);
         var snapshot=metrics.snapshot();long down=snapshot.received(),downLost=snapshot.lost();double loss=intervalLoss(down-priorDown,downLost-priorDownLost);priorDown=down;priorDownLost=downLost;
         if(p.payload().length==16){var b=java.nio.ByteBuffer.wrap(p.payload());long up=b.getLong(),lost=b.getLong();if(up>=priorUp&&lost>=priorLost){loss=Math.max(loss,intervalLoss(up-priorUp,lost-priorLost));priorUp=up;priorLost=lost;}}
         quality.observe(snapshot.rttMs(),loss);
     }
+    /** Computes the percentage lost from the interval's received and lost packet counts. */
     private static double intervalLoss(long received,long lost){return received+lost<=0?0:100.0*Math.max(0,lost)/(Math.max(0,received)+Math.max(0,lost));}
+    /** Returns a snapshot of current network measurements. */
     public MediaMetrics.Snapshot metrics(){return metrics.snapshot();}
     private volatile long lastSentCounter, highestReceivedCounter;
     public record EpochDiagnostics(long txCounter,long rxCounter) {
+        /** Returns the transmit key epoch or minus one before the first send. */
         public long txEpoch(){return txCounter==0?-1:MediaPacket.keyEpoch(txCounter);}
+        /** Returns the receive key epoch or minus one before the first received packet. */
         public long rxEpoch(){return rxCounter==0?-1:MediaPacket.keyEpoch(rxCounter);}
     }
+    /** Snapshots both packet counters for key rotation diagnostics. */
     public EpochDiagnostics epochDiagnostics(){return new EpochDiagnostics(lastSentCounter,highestReceivedCounter);}
     private long counter,audioFrame,videoFrame;private volatile long lastRelay;private final java.util.concurrent.atomic.AtomicLong lastWarning=new java.util.concurrent.atomic.AtomicLong();
+    /** Connects the call endpoint to the relay host and port using uplink and downlink keys. The callbacks report
+     * status, video frames and device changes. */
     public MediaClient(String host,int port,UUID call,UUID endpoint,byte[] up,byte[] down,Consumer<String> status,BiConsumer<UUID,byte[]> video,Consumer<DeviceEvent> devices)throws IOException {
         if(up.length!=32||down.length!=32||port<1||port>65535)throw new IllegalArgumentException("Invalid media credentials");
         this.call=call;this.endpoint=endpoint;this.up=up.clone();this.down=down.clone();this.status=status;this.video=video;
@@ -53,15 +64,21 @@ public final class MediaClient implements AutoCloseable {
         speakerWorker=new DeviceWorker<>("media-play",this::play,state->devices.accept(new DeviceEvent(Device.SPEAKER,state)));
         cameraWorker=new DeviceWorker<>("media-camera",this::captureVideo,state->devices.accept(new DeviceEvent(Device.CAMERA,state)));
     }
+    /** Requests the selected microphone device and returns the configuration revision. */
     public long microphone(MediaDevices.AudioDevice device){return micWorker.request(device);}
+    /** Requests the selected speaker device and returns the configuration revision. */
     public long speaker(MediaDevices.AudioDevice device){return speakerWorker.request(device);}
+    /** Configures the camera device, quality, rotation and mirroring, or disables capture for a null device. */
     public long camera(MediaDevices.CameraDevice device,boolean low,int rotation,boolean mirror){return cameraWorker.request(device==null?null:new CameraConfig(device,low,rotation,mirror));}
+    /** Returns the most recent request revision for device. */
     public long revision(Device device){return switch(device){case MICROPHONE->micWorker.revision();case SPEAKER->speakerWorker.revision();case CAMERA->cameraWorker.revision();};}
+    /** Sends a media payload with its kind, frame, part index and total part count using a fresh packet counter. */
     private synchronized void send(byte kind,long frame,int part,int parts,byte[] payload){
         if(closed)return;
         try{var p=new MediaPacket(call,endpoint,++counter,endpoint,frame,System.currentTimeMillis(),kind,part,parts,payload);byte[] bytes=p.encode(up);socket.send(new DatagramPacket(bytes,bytes.length));lastSentCounter=p.counter();metrics.sent(bytes.length);}
         catch(Exception ex){if(!closed)warn("UDP send failed: "+ex.getClass().getSimpleName());}
     }
+    /** Receives relay packets, checks their identity and freshness, then dispatches media or feedback. */
     private void receive(){byte[] bytes=new byte[MediaPacket.MAX_PACKET+1];while(!closed){
         var d=new DatagramPacket(bytes,bytes.length);
         try{socket.receive(d);var p=MediaPacket.decode(bytes,d.getLength(),down);if(!p.call().equals(call)||!p.endpoint().equals(endpoint)||!replay.accept(p.counter()))continue;
@@ -75,17 +92,24 @@ public final class MediaClient implements AutoCloseable {
             else if(p.kind()==MediaPacket.VIDEO&&receiveVideo)receiveVideo(p);
         }catch(IOException ex){if(closed)return;}catch(java.security.GeneralSecurityException|IllegalArgumentException ignored){}
     }}
+    /** Rate-limits warning text sent to the status callback. */
     private void warn(String text){long now=System.nanoTime(),last=lastWarning.get();if(now-last>5_000_000_000L&&lastWarning.compareAndSet(last,now))status.accept(text);}
     /** Small reorder buffer (60ms initial playout), missing packets become silence. */
     static final class Jitter {
         private final LongSupplier clock;
         private final TreeMap<Long,byte[]> queue=new TreeMap<>();private long next=-1,last;
+        /** Starts a jitter buffer using the system's monotonic clock. */
         Jitter(){this(System::nanoTime);}
+        /** Uses clock for arrival timing and initializes the last activity timestamp. */
         Jitter(LongSupplier clock){this.clock=clock;last=clock.getAsLong();}
+        /** Checks whether the source has been silent for more than 15 seconds. */
         synchronized boolean inactive(){return clock.getAsLong()-last>15_000_000_000L;}
+        /** Queues the audio bytes by frame number and resets stale ordering after a long gap. */
         synchronized void offer(long frame,byte[] bytes){long now=clock.getAsLong();if(now-last>1_000_000_000L){queue.clear();next=-1;}last=now;if(next>=0&&frame<next)return;queue.putIfAbsent(frame,bytes);while(queue.size()>12){queue.pollFirstEntry();if(next>=0&&next<queue.firstKey())next=queue.firstKey();}}
+        /** Returns the next playout frame or null during buffering, gaps or inactivity. */
         synchronized byte[] poll(){long now=clock.getAsLong();if(now-last>1_000_000_000L){queue.clear();next=-1;return null;}if(next<0){if(queue.size()<3)return null;next=queue.firstKey();}if(queue.isEmpty()&&now-last>200_000_000L){next=-1;return null;}if(!queue.isEmpty()&&queue.firstKey()>next&&queue.firstKey()-next>12)next=queue.firstKey();return queue.remove(next++);}
     }
+    /** Mixes participant audio on the selected output device while run is current. */
     private void play(MediaDevices.AudioDevice device,DeviceWorker<MediaDevices.AudioDevice>.Run run)throws Exception {
         try(SourceDataLine line=MediaDevices.speaker(device)){
             if(!run.current())return;var format=line.getFormat();int rate=(int)format.getSampleRate(),channels=format.getChannels(),nativeBytes=rate/50*channels*2;line.start();run.active("Speaker ready · "+rate+" Hz");
@@ -97,6 +121,7 @@ public final class MediaClient implements AutoCloseable {
             }
         }catch(LineUnavailableException|IllegalArgumentException ex){throw new IOException("Speaker unavailable or busy. Select another output and retry.",ex);}
     }
+    /** Captures and converts microphone samples from device while run is current. */
     private void capture(MediaDevices.AudioDevice device,DeviceWorker<MediaDevices.AudioDevice>.Run run)throws Exception {
         try(TargetDataLine line=MediaDevices.microphone(device)){
             if(!run.current())return;var format=line.getFormat();int rate=(int)format.getSampleRate(),channels=format.getChannels(),frameSize=format.getFrameSize();line.start();run.active("Microphone live · "+rate+" Hz");
@@ -106,6 +131,7 @@ public final class MediaClient implements AutoCloseable {
             }
         }catch(LineUnavailableException|IllegalArgumentException ex){throw new IOException("Microphone unavailable or busy. Select another input and retry.",ex);}
     }
+    /** Reassembles packet p and forwards a complete validated JPEG to the video callback. */
     private void receiveVideo(MediaPacket p){
         byte[] image=frames.offer(p);
         if(image!=null&&safeJpeg(image))video.accept(p.source(),image);
@@ -116,6 +142,7 @@ public final class MediaClient implements AutoCloseable {
         try(ImageInputStream stream=ImageIO.createImageInputStream(new ByteArrayInputStream(image))){var readers=ImageIO.getImageReaders(stream);if(!readers.hasNext())return false;var reader=readers.next();try{reader.setInput(stream,true,true);return reader.getFormatName().equalsIgnoreCase("JPEG")&&reader.getWidth(0)<=640&&reader.getHeight(0)<=480;}finally{reader.dispose();}}
         catch(IOException|RuntimeException ex){return false;}
     }
+    /** Launches camera capture with config and reads frames while run remains current. */
     private void captureVideo(CameraConfig config,DeviceWorker<CameraConfig>.Run run)throws Exception {
         Process process;
         try{process=new ProcessBuilder(MediaDevices.cameraCommand(config.device(),config.low(),config.rotation(),config.mirror())).start();}
@@ -135,6 +162,7 @@ public final class MediaClient implements AutoCloseable {
         }
         if(run.current()){String detail;synchronized(diagnostic){detail=diagnostic.toString().strip();}throw new IOException("Camera stopped or busy. Retry or select another camera."+(detail.isEmpty()?"":" FFmpeg: "+detail.substring(0,Math.min(detail.length(),400))));}
     }
+    /** Paces and fragments the JPEG for transmission while the camera run is current. */
     private void sendVideo(byte[] jpeg,DeviceWorker<CameraConfig>.Run run){
         if(reducedQuality()){
             long now=System.nanoTime();if(now-lastLowFrame<200_000_000L)return;lastLowFrame=now;
@@ -144,5 +172,6 @@ public final class MediaClient implements AutoCloseable {
             }catch(IOException ex){return;}
         }
         long frame=++videoFrame;int count=(jpeg.length+MediaPacket.MAX_PAYLOAD-1)/MediaPacket.MAX_PAYLOAD;for(int i=0;i<count&&!closed&&run.current();i++)send(MediaPacket.VIDEO,frame,i,count,Arrays.copyOfRange(jpeg,i*MediaPacket.MAX_PAYLOAD,Math.min(jpeg.length,(i+1)*MediaPacket.MAX_PAYLOAD)));}
+    /** Stops keepalives, transport and device workers and releases media resources. */
     @Override public void close(){synchronized(this){if(closed)return;closed=true;keepalive.shutdownNow();socket.close();Arrays.fill(up,(byte)0);Arrays.fill(down,(byte)0);}micWorker.close();speakerWorker.close();cameraWorker.close();}
 }

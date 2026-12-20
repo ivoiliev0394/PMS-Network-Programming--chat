@@ -67,9 +67,12 @@ public final class AccountContext implements ChatService.Listener {
     private final Set<String> queuedGroupPhotos = new LinkedHashSet<>();
     private final ObservableMap<String, javafx.scene.image.Image> groupPhotos = FXCollections.observableHashMap();
     private String loadingGroupPhoto;
+    /** Checks whether key belongs to a group in the current chat list. */
     public boolean isGroupChat(String key) { return groupChats.contains(key); }
+    /** Exposes the observable group avatars indexed by conversation key. */
     public ObservableMap<String, javafx.scene.image.Image> groupPhotos() { return groupPhotos; }
 
+    /** Keeps cached photos for the supplied groups and queues any missing avatars. */
     private void updatePhotoGroups(Set<String> groups) {
         photoGroups.clear(); photoGroups.addAll(groups);
         loadedGroupPhotos.retainAll(groups); queuedGroupPhotos.retainAll(groups);
@@ -78,6 +81,7 @@ public final class AccountContext implements ChatService.Listener {
         pumpGroupPhotos();
     }
 
+    /** Fetches one queued avatar at a time. The refresh generation prevents stale replies from updating the cache. */
     private void pumpGroupPhotos() {
         if(closed || !online() || loadingGroupPhoto!=null || queuedGroupPhotos.isEmpty()) return;
         String key=queuedGroupPhotos.iterator().next(); queuedGroupPhotos.remove(key);
@@ -103,12 +107,15 @@ public final class AccountContext implements ChatService.Listener {
         });
     }
 
+    /** Clears group membership, cached avatars and pending photo requests for this session. */
     private void clearGroupPhotos() {
         groupChats.clear(); photoGroups.clear(); loadedGroupPhotos.clear(); queuedGroupPhotos.clear();
         loadingGroupPhoto=null; groupPhotos.clear();
     }
     private final Map<Long,Long> clearedThrough = new HashMap<>();
+    /** Checks whether key identifies a one-to-one conversation. */
     public boolean isPrivateChat(String key){return privateChats.contains(key);}
+    /** Checks connectivity and, for real accounts, outbox readiness and permission to send to key. */
     public boolean canSend(String key) { return online() && (!realAccount() || (outboxReady && sendable.contains(key))); }
     private final Map<UUID,ObjectNode> failed = new LinkedHashMap<>();
     private final Map<UUID,ChatLine> retryNotices = new HashMap<>();
@@ -116,7 +123,9 @@ public final class AccountContext implements ChatService.Listener {
     private final Set<UUID> sending = new HashSet<>();
     private UUID outboxScope;
     private final StringProperty ownPhoto = new SimpleStringProperty();
+    /** Exposes the current account's avatar for JavaFX bindings. */
     public ReadOnlyStringProperty ownPhotoProperty() { return ownPhoto; }
+    /** Fetches the signed-in user's photo and ignores replies from an earlier session. */
     public void refreshOwnPhoto() {
         if (!online() || !realAccount()) return;
         int run = refreshRun;
@@ -166,8 +175,11 @@ public final class AccountContext implements ChatService.Listener {
 
     /** What the window does with a notification that passed the settings: a pop-up, a sound, a Windows notification. */
     @FunctionalInterface
-    public interface Notifier { void notify(AccountContext account, Notification notification, boolean sound, boolean popup); }
+    public interface Notifier {
+        /** Delivers a notification for account with separate sound and popup preferences. */
+        void notify(AccountContext account, Notification notification, boolean sound, boolean popup); }
 
+    /** Creates the context for name and passes its event listener to serviceFactory. */
     public AccountContext(String name, Function<ChatService.Listener, ChatService> serviceFactory) {
         this.name = name;
         this.service = serviceFactory.apply(this);
@@ -176,37 +188,44 @@ public final class AccountContext implements ChatService.Listener {
     }
 
     private java.util.function.Consumer<JsonNode> callHandler=event->{};
+    /** Installs the handler for call events received by this account. */
     public void setCallHandler(java.util.function.Consumer<JsonNode> handler){callHandler=java.util.Objects.requireNonNull(handler);}
+    /** Checks for an active account session with a media port advertised by the server. */
     public boolean callsSupported(){return online()&&realAccount()&&service.mediaPort()>0;}
+    /** Forwards the call event to the registered handler while the context is open. */
     @Override public void callEvent(JsonNode event){if(!closed)callHandler.accept(event);}
     private record Activity(String kind,long expires){}
     private final Map<Long,Map<String,Activity>> activities=new HashMap<>();
+    /** Tracks user activity in chatId for six seconds. A STOP kind clears it immediately. */
     @Override public void activity(long chatId,String user,String kind){
         if(!online()||chatId<=0||user.equals(name)||!labnet.Frame.validName(user))return;
         var people=activities.computeIfAbsent(chatId,k->new HashMap<>());
         if("STOP".equals(kind))people.remove(user);
         else if(Set.of("TYPING","RECORDING").contains(kind))people.put(user,new Activity(kind,System.nanoTime()+6_000_000_000L));
     }
+    /** Drops expired activity and formats up to three typing or recording indicators for chat. */
     public String activityText(String chat){
         long now=System.nanoTime();for(var people:activities.values())people.values().removeIf(a->a.expires()<now);
         activities.values().removeIf(Map::isEmpty);
         var people=activities.get(chatId(chat));if(people==null)return "";
         return people.entrySet().stream().sorted(Map.Entry.comparingByKey()).limit(3).map(e->e.getKey()+("RECORDING".equals(e.getValue().kind())?" is recording…":" is typing…")).collect(java.util.stream.Collectors.joining(" · "));
     }
+    /** Sends the activity kind only when the account can post to chat. */
     public void signalActivity(String chat,String kind){if(online()&&realAccount()&&chatId(chat)>0&&canSend(chat))operation(JsonCodec.object("CHAT_ACTIVITY").put("chatId",chatId(chat)).put("activity",kind));}
 
+    /** Returns whether the service uses registered accounts. */
     public boolean realAccount() { return service.realAccount(); }
+    /** Starts a connection without requesting registration or supplying a password. */
     public void connect() { connect(null, false); }
-    /**
-     * Signs in; the result completes on the UI thread. A refused sign-in of a real account is shown by the login
-     * window that started it (MainController), not as a line in the chat.
-     */
+    /** Authenticates with password or registers first when requested. The future completes on the UI thread so the
+     * login window can show failures. */
     public CompletableFuture<Void> connect(byte[] password, boolean register) {
         var signedIn = service.connect(password, register);
         signedIn.exceptionally(failure -> null);   // the status line shows the cause as well
         return signedIn;
     }
 
+    /** Resolves the account's outbox scope and restores saved requests for the current connection attempt. */
     private void loadOutbox() {
         int run=++outboxRun;
         outboxReady=false;scopeReady=false;
@@ -247,8 +266,8 @@ public final class AccountContext implements ChatService.Listener {
         });
     }
 
-    /** Journal contains only invalidations; the authoritative history/settings/contacts snapshots are loaded
-     * on every reconnect. The cursor proves which durable changes were missed, not replay of stale media. */
+    /** Advances the event cursor for the current sync run, bounding the number of pages. Reconnection reloads
+     * authoritative snapshots separately. */
     private void synchronizeEvents(int run,int pages){
         if(closed||!online()||run!=syncRun||pages>42)return;
         ObjectNode n=JsonCodec.object("SYNC_EVENTS");if(eventCursor<0)n.put("checkpoint",true);else n.put("afterEventId",eventCursor);
@@ -260,13 +279,17 @@ public final class AccountContext implements ChatService.Listener {
             if(reply.path("hasMore").asBoolean())synchronizeEvents(run,pages+1);
         });
     }
+    /** Cancels active uploads and downloads before disconnecting the chat service. */
     public void disconnect() { for(var transfer:uploads)transfer.cancel();for(var transfer:downloads.values())transfer.cancel();service.disconnect(); }
 
+    /** Sends request and combines supported list responses unless a cursor selects a specific page. */
     public CompletableFuture<JsonNode> operation(ObjectNode request) {
         String type=request.path("type").asText();String cursor=switch(type){case "CHAT_LIST"->"beforeId";case "CATEGORIES"->"afterId";case "CONTACTS","BLOCKS","GROUP_MEMBERS","MESSAGE_DETAILS"->"afterName";default->null;};
         if(cursor==null||request.has(cursor))return service.operation(request);
         var result=new CompletableFuture<JsonNode>();collectPages(request,cursor,"MESSAGE_DETAILS".equals(type)?"receipts":"items",null,new ArrayList<>(),result,0);return result;
     }
+    /** Follows the request cursor, appending field entries to values and retaining the first reply's metadata. The
+     * page limit bounds work before completing done. */
     private void collectPages(ObjectNode request,String cursor,String field,ObjectNode first,List<JsonNode> values,CompletableFuture<JsonNode> done,int page){
         if(page>=200){done.completeExceptionally(new IOException("List exceeds safe client limit; use narrower filters"));return;}
         service.operation(request).whenComplete((reply,error)->{
@@ -279,9 +302,13 @@ public final class AccountContext implements ChatService.Listener {
             }else{root.set(field,JsonCodec.tree(values));root.put("hasMore",false);root.remove("nextCursor");done.complete(root);}
         });
     }
+    /** Looks up the chat title, falling back to key when the title is unknown. */
     public String title(String key) { return chatTitles.getOrDefault(key, key); }
+    /** Extracts the numeric ID from a hash-prefixed key or returns zero for other keys. */
     public long chatId(String key) { return key != null && key.startsWith("#") ? Long.parseLong(key.substring(1)) : 0; }
+    /** Schedules selection of chat id after refreshing the conversation list. */
     public void openChat(long id) { requestedChat = "#" + id; refreshUsers(); }
+    /** Refreshes available chats or demo users and reconciles the selected conversation. */
     public void refreshUsers() {
         if (realAccount()) {
             if (!online()) return;
@@ -349,6 +376,7 @@ public final class AccountContext implements ChatService.Listener {
     }
 
     private final javafx.animation.PauseTransition pendingHistoryDelay=new javafx.animation.PauseTransition(javafx.util.Duration.millis(250));
+    /** Loads pending messages after the given ID for history run, pausing while receipts accumulate. */
     private void loadPending(long after,int run) {
         if(closed||run!=historyRun||!online())return;
         if(acks.size()>100){pendingHistoryDelay.setOnFinished(e->loadPending(after,run));pendingHistoryDelay.playFromStart();return;}
@@ -363,7 +391,8 @@ public final class AccountContext implements ChatService.Listener {
         });
     }
 
-    /** One page, then the next older one while the server has more, the limit allows and we are online. */
+    /** Loads a page below beforeMessageId while run is current and the loaded count remains below the history
+     * limit. */
     private void loadHistory(Long beforeMessageId, int loaded, int run) {
         service.history(beforeMessageId, HISTORY_PAGE).whenComplete((page, error) -> {
             boolean wanted = run == historyRun && state.get() == State.ONLINE;
@@ -387,8 +416,10 @@ public final class AccountContext implements ChatService.Listener {
     private final StringProperty lastSend = new SimpleStringProperty("");
     private UUID lastClient;
     private long lastMessage;
+    /** Exposes the latest outgoing message's progress for display. */
     public ReadOnlyStringProperty lastSendProperty() { return lastSend; }
 
+    /** Starts or extends the stage trail only for the tracked client message id. */
     private void trace(UUID id,String stage) {
         if ("Created".equals(stage)) {
             lastClient=id; lastMessage=0;
@@ -399,12 +430,17 @@ public final class AccountContext implements ChatService.Listener {
     }
 
     private final IntegerProperty retryVersion = new SimpleIntegerProperty();
+    /** Exposes a change counter for controls that display retry options. */
     public ReadOnlyIntegerProperty retryVersionProperty() { return retryVersion; }
+    /** Signals that the list of retryable requests may have changed. */
     private void refreshRetry() { retryVersion.set(retryVersion.get()+1); }
+    /** Counts restored requests that are still waiting for a retry. */
     public int retryCount() { return outboxReady ? Math.max(0,failed.size()-sending.size()) : 0; }
 
+    /** Checks whether the real account's retry queue has reached its entry limit. */
     public boolean outboxFull() { return realAccount() && failed.size()>=labnet.client.LocalOutbox.LIMIT; }
 
+    /** Sends text to recipient using the account outbox or the demo messaging protocol. */
     public void send(String recipient, String text) {
         if (realAccount()) {
             if (!canSend(recipient)) { status.set("Select an available conversation. Check the recipient’s messaging permissions."); return; }
@@ -483,6 +519,7 @@ public final class AccountContext implements ChatService.Listener {
         });
     }
 
+    /** Decodes account settings from reply and reports invalid data in the status line. */
     private void readSettings(JsonNode reply) {
         try { settings.set(JsonCodec.read(reply.get("settings"), AccountSettings.class)); }
         catch (IOException invalid) { status.set("Invalid settings from the server"); }
@@ -503,6 +540,7 @@ public final class AccountContext implements ChatService.Listener {
     private void scheduleUnread() {
         if (!closed && realAccount() && online() && scopeReady) unreadSync.playFromStart();
     }
+    /** Fetches authoritative unread counts for the active account, allowing only one sync at a time. */
     private void refreshUnread() {
         if (closed || !online() || !scopeReady || unreadSyncBusy) return;
         unreadSyncBusy = true; int run = refreshRun; long version = unreadVersion;
@@ -522,6 +560,7 @@ public final class AccountContext implements ChatService.Listener {
         });
     }
 
+    /** Applies changed presence and protects the update from an older list response. */
     @Override public void presenceChanged(Presence changed) {
         presenceTouched.add(changed.username());
         if (!changed.username().equals(name)) { presence.put(changed.username(), changed); return; }
@@ -529,7 +568,8 @@ public final class AccountContext implements ChatService.Listener {
         if (!Presence.AWAY.equals(changed.state())) autoAway = false;
     }
 
-    /** The server applied the per-type settings, muting and DO_NOT_DISTURB; the quiet hours are local time. */
+    /** Applies local quiet hours to the server's sound and visual flags before passing the notification to the
+     * window. */
     @Override public void notification(Notification notification, boolean sound, boolean visual) {
         if (notification.id() != null && !notification.read()) notificationsUnread.set(notificationsUnread.get() + 1);
         if (settings.get().quiet(LocalTime.now())) return;
@@ -542,6 +582,7 @@ public final class AccountContext implements ChatService.Listener {
     /** What this account sees of {@code username}: null when unknown (not related or not visible). */
     public Presence presenceOf(String username) { return username == null ? null : presence.get(username); }
 
+    /** Requests the chosen presence state and clears the automatic away flag. */
     public void setPresence(String state) {
         autoAway = false;
         presenceRequest(JsonCodec.object("PRESENCE_SET").put("state", state), "Status: " + UiText.presence(state));
@@ -554,8 +595,10 @@ public final class AccountContext implements ChatService.Listener {
         presenceRequest(request, "Status message saved");
     }
 
+    /** Asks the server to remove the account's custom status message. */
     public void clearStatusMessage() { presenceRequest(JsonCodec.object("STATUS_CLEAR"), "Status message cleared"); }
 
+    /** Submits a presence request and shows the supplied success text or an error. */
     private void presenceRequest(ObjectNode request, String done) {
         if (!online()) return;
         operation(request).whenComplete((reply, error) -> {
@@ -565,16 +608,14 @@ public final class AccountContext implements ChatService.Listener {
         });
     }
 
+    /** Updates the current user's presence from the server reply. */
     private void readSelf(JsonNode reply) {
         try { self.set(JsonCodec.read(reply.get("presence"), Presence.class)); }
         catch (IOException invalid) { status.set("Invalid presence from the server"); }
     }
 
-    /**
-     * Called by the window every few seconds with the time since the last mouse or keyboard input. After the
-     * account's awayAfterMinutes the state becomes AWAY (only from ONLINE); input sets ONLINE again, but only
-     * when this client chose AWAY. The server applies the same rules ("auto": true).
-     */
+    /** Uses idleMillis to switch an online account to away after its configured timeout. Activity restores online
+     * status only after an automatic transition. */
     public void idle(long idleMillis) {
         var me = self.get();
         if (!online() || !realAccount() || me == null || presenceBusy) return;
@@ -606,6 +647,7 @@ public final class AccountContext implements ChatService.Listener {
 
     /** The newest stored notifications (read or not). */
     public record NotificationPage(List<Notification> items, boolean hasMore) {}
+    /** Requests a page of notifications older than the optional before cursor. */
     public CompletableFuture<NotificationPage> notifications(Long before) {
         var request = JsonCodec.object("NOTIFICATIONS").put("limit", 100);
         if (before != null) request.put("beforeId", before);
@@ -620,6 +662,7 @@ public final class AccountContext implements ChatService.Listener {
         });
     }
 
+    /** Marks the supplied notification ids as read for the connected account. */
     public void markNotificationsRead(List<Long> ids) {
         if (!online() || ids.isEmpty()) return;
         var request = JsonCodec.object("NOTIFICATIONS_READ"); request.set("ids", JsonCodec.tree(ids));
@@ -650,12 +693,14 @@ public final class AccountContext implements ChatService.Listener {
         muteRequest(key, request, "Notifications muted for " + title(key));
     }
 
+    /** Requests removal of the mute for the conversation identified by key. */
     public void unmute(String key) {
         long chat = chatId(key);
         if (chat == 0 || !online()) return;
         muteRequest(key, JsonCodec.object("CHAT_UNMUTE").put("chatId", chat), "Notifications on for " + title(key));
     }
 
+    /** Applies the mute request for key and displays the completion text or failure. */
     private void muteRequest(String key, ObjectNode request, String done) {
         operation(request).whenComplete((reply, error) -> {
             if (error != null) { status.set(UiText.describe(error)); return; }
@@ -669,19 +714,22 @@ public final class AccountContext implements ChatService.Listener {
 
     /** Downloaded voice messages; under .local (ignored by Git), one folder per account. */
     private String cacheScope() { return outboxScope == null ? "unverified-" + name : outboxScope.toString(); }
+    /** Locates the voice message cache for this account's storage scope. */
     public Path voiceCache() { return Path.of(".local", "cache", "voice", cacheScope()).toAbsolutePath(); }
+    /** Returns the absolute local directory for recordings. */
     public static Path recordings() { return Path.of(".local", "cache", "recordings").toAbsolutePath(); }
 
+    /** Checks whether the connected account negotiated a positive file size limit. */
     public boolean filesSupported() { return realAccount() && online() && service.maxFileBytes() > 0; }
+    /** Returns the maximum attachment size in bytes advertised by the service. */
     public long maxFileBytes() { return service.maxFileBytes(); }
+    /** Exposes the observable list of outgoing transfers. */
     public ObservableList<Transfer> uploads() { return uploads; }
+    /** Finds the download associated with attachmentId, if one exists. */
     public Transfer transfer(long attachmentId) { return downloads.get(attachmentId); }
 
-    /**
-     * Uploads the file and then sends it to the conversation {@code key} with MESSAGE_SEND, like a text
-     * (same retry with the same client id). A voice recording is a temporary file: after the upload it is
-     * kept as the cached copy of the new attachment, so playing it needs no download.
-     */
+    /** Uploads file to conversation key and sends it with a stable client ID for retries. A temporary voice
+     * recording becomes the cached attachment. */
     public void sendFile(String key, Path file, boolean voice) {
         long chatId = chatId(key);
         if (!canSend(key) || chatId == 0 || !filesSupported()) {
@@ -738,7 +786,7 @@ public final class AccountContext implements ChatService.Listener {
         return transfer;
     }
 
-    /** A cache entry is trusted only after checking both size and content, off the FX thread. */
+    /** Checks the cached path against the attachment's byte size and digest off the JavaFX thread. */
     private static boolean verified(Path path, ChatMessage.Attachment file) {
         return labnet.media.VerifiedFile.matches(path, file.size(), file.sha256());
     }
@@ -774,9 +822,11 @@ public final class AccountContext implements ChatService.Listener {
         return result;
     }
 
+    /** Checks whether a voice file request for id is still in progress. */
     public boolean voiceLoading(long id) {
         var result = voiceLoads.get(id); return result != null && !result.isDone();
     }
+    /** Resolves the voice attachment on line, sharing an in-flight load for the same ID. */
     public CompletableFuture<Path> voiceFile(ChatLine line) {
         var voice = line.attachment(); long id = voice.attachmentId();
         var previous = voiceLoads.get(id);
@@ -819,6 +869,7 @@ public final class AccountContext implements ChatService.Listener {
     private static final Set<String> IMAGE_FORMATS = Set.of("png", "jpeg", "bmp");
     private final Map<Long, CompletableFuture<Path>> imageLoads = new HashMap<>();
 
+    /** Locates the image cache for this account's storage scope. */
     public Path imageCache() { return Path.of(".local", "cache", "images", cacheScope()).toAbsolutePath(); }
 
     /** True for an attachment the chat shows as a picture (PNG, JPEG, BMP). */
@@ -826,11 +877,8 @@ public final class AccountContext implements ChatService.Listener {
         return file != null && !file.voice() && file.contentType() != null && IMAGE_TYPES.contains(file.contentType().toLowerCase(Locale.ROOT));
     }
 
-    /**
-     * The local copy of an image attachment: the cached one when it is complete, otherwise downloaded once (the
-     * download checks SHA-256 and replaces the file atomically). A failed load stays failed for this connection
-     * unless {@code retry}, so redrawing the message does not ask the server again and again.
-     */
+    /** Resolves line's cached image or downloads and verifies it before atomic replacement. A failed load stays
+     * suppressed until retry or reconnect. */
     public CompletableFuture<Path> imageFile(ChatLine line, boolean retry) {
         var image = line.attachment(); long id = image.attachmentId();
         var loading = imageLoads.get(id);
@@ -849,6 +897,7 @@ public final class AccountContext implements ChatService.Listener {
         }));
         return result;
     }
+    /** Validates the image file off the UI thread and completes result with the outcome. */
     private static void checkedImageAsync(Path file, CompletableFuture<Path> result) {
         CompletableFuture.supplyAsync(()-> {
             try { return checkedImage(file); } catch (IOException error) { throw new java.util.concurrent.CompletionException(error); }
@@ -859,6 +908,7 @@ public final class AccountContext implements ChatService.Listener {
 
     /** The file arrived intact but gets no preview: it is not an image, or it is too big. Trying again cannot help. */
     public static final class NotPreviewable extends IOException {
+        /** Records the reason an image cannot be previewed. */
         NotPreviewable(String reason) { super(reason); }
     }
 
@@ -912,14 +962,18 @@ public final class AccountContext implements ChatService.Listener {
                 +"\n"+retryReasons.getOrDefault(id,"Saved request — previous outcome not recorded. Retry with original ID.");
     }
 
+    /** Attempts to remove file without surfacing cleanup errors. */
     private static void deleteQuietly(Path file) {
         try { Files.deleteIfExists(file); } catch (IOException ignored) { /* a temporary file */ }
     }
 
+    /** Snapshots the selected message ids as quotes for the current conversation. */
     public void quote(List<Long> ids) { quoteSelection.put(current,List.copyOf(ids)); status.set("Selected quotes: "+ids.size()); }
+    /** Forwards one message id to a single destination through the batch path. */
     public void forward(long id,String destination) { forwardMany(id,List.of(destination)); }
-    /** A batch is independent per chat, not a cross-chat atomic transaction. */
+    /** Forwards message id to the supplied destinations. Each chat succeeds or fails independently. */
     public void forwardMany(long id,List<String> destinations) { forwardMany(List.of(id),destinations); }
+    /** Queues the selected message ids for forwarding to the requested destinations. */
     public void forwardMany(List<Long> ids,List<String> destinations) {
         if(closed || !online() || !outboxReady || durableOutbox==null) { status.set("Sign in and wait for the saved retry queue before forwarding."); return; }
         var messages=new LinkedHashSet<Long>(ids);
@@ -931,23 +985,31 @@ public final class AccountContext implements ChatService.Listener {
         for(long chat:chats) for(long id:messages) submitReliable(JsonCodec.object("MESSAGE_SEND").put("chatId",chat)
                 .put("clientMessageId",UUID.randomUUID().toString()).put("forwardId",id));
     }
+    /** Queues a read receipt for an eligible incoming message viewed in history. */
     public void viewedHistory(ChatMessage message) { if(realAccount() && message.extras()!=null && message.sender()!=null && !name.equals(message.sender())) { receiptEligible.add(message.messageId()); ack(message.messageId(),true); } }
+    /** Returns a snapshot of saved requests excluding those already being sent. */
     public Map<UUID,ObjectNode> failedMessages() {
         if(!outboxReady)return Map.of();
         var available=new LinkedHashMap<>(failed);sending.forEach(available::remove);return Map.copyOf(available);
     }
+    /** Resubmits the saved request for id if it exists and the account is online. */
     public void retry(UUID id) { var request=failed.get(id); if(request!=null && online()) submitReliable(request); }
+    /** Removes the local retry notice for id from the displayed conversations. */
     private void clearRetryNotice(UUID id) {
         ChatLine old=retryNotices.remove(id);
         if(old!=null) for(var lines:conversations.values()) lines.removeIf(line -> line==old);
     }
+    /** Records the send state for id and replaces its notice with a preview of the request. */
     private void localMessageState(UUID id,ObjectNode request,String state){
         trace(id,state.split(" — ",2)[0]);
         retryReasons.put(id,state);
         clearRetryNotice(id);ChatLine notice=ChatLine.system(state+" — "+preview(attachmentLabels.getOrDefault(id,request.path("content").asText("Message"))));
         add("#"+request.path("chatId").asLong(),notice);retryNotices.put(id,notice);
     }
+    /** Submits a reliable message request using the normal outbox readiness checks. */
     private void submitReliable(ObjectNode request) { submitReliable(request,false); }
+    /** Persists request for retry and sends it when the session is ready. A completed upload can be queued while
+     * the outbox reloads. */
     private void submitReliable(ObjectNode request,boolean completedUpload) {
         if(closed||durableOutbox==null||(!completedUpload&&!outboxReady&&online())){status.set("Sign in and wait for the saved retry queue before sending.");return;}
         // A completed transfer can be saved to the original durable scope during reconnect, but never sent
@@ -1019,11 +1081,13 @@ public final class AccountContext implements ChatService.Listener {
             });
         }));
     }
+    /** Queues a delivery or read receipt for eligible message id, giving read status priority. */
     private void ack(long id,boolean read) {
         if (!realAccount() || !scopeReady || !receiptEligible.contains(id) || Boolean.TRUE.equals(confirmedAcks.get(id)) || (!read && confirmedAcks.containsKey(id))) return;
         acks.merge(id,read,(oldValue,newValue)->oldValue||newValue);
         pumpAcks();
     }
+    /** Sends one queued receipt at a time and schedules retries within the same account scope. */
     private void pumpAcks() {
         if (closed || (realAccount() && !scopeReady) || ackRunning || !online() || acks.isEmpty() || ackRetry.getStatus()==javafx.animation.Animation.Status.RUNNING) return;
         var entry=acks.entrySet().iterator().next(); long id=entry.getKey(); boolean read=entry.getValue();
@@ -1048,17 +1112,21 @@ public final class AccountContext implements ChatService.Listener {
             pumpAcks();
         });
     }
+    /** Marks eligible messages in the visible conversation as read. */
     private void readVisible() {
         if (!realAccount() || !visible || !online()) return;
         for(var line:conversation(current)) if(line.stored() && line.kind()==ChatLine.Kind.INCOMING) ack(line.messageId(),true);
     }
+    /** Deletes message id for this account or for everyone according to the requested scope. */
     public void deleteMessage(long id,boolean everyone) {
         operation(JsonCodec.object(everyone?"MESSAGE_DELETE":"MESSAGE_HIDE").put("messageId",id)).whenComplete((r,error)->{if(error!=null)status.set(UiText.describe(error));else{messageDeleted(id);status.set(everyone?"Message deleted for everyone":"Message deleted for you");}});
     }
+    /** Requests a personal history clear for the private conversation identified by key. */
     public void clearPrivateChat(String key){
         if(!isPrivateChat(key))return;long id=chatId(key);
         operation(JsonCodec.object("CHAT_CLEAR").put("chatId",id)).whenComplete((r,error)->{if(error!=null)status.set(UiText.describe(error));else{chatCleared(id,r.path("cutoff").asLong());status.set("Conversation deleted for you");}});
     }
+    /** Records the cutoff for chat id and removes cleared messages from the local view. */
     @Override public void chatCleared(long id,long cutoff){
         clearedThrough.merge(id,cutoff,Math::max);String key="#"+id;
         var lines=conversations.get(key);if(lines!=null){for(var line:new ArrayList<>(lines))if(line.stored()&&line.messageId()<=cutoff)messageDeleted(line.messageId());lines.removeIf(line->!line.stored());}
@@ -1066,9 +1134,12 @@ public final class AccountContext implements ChatService.Listener {
     }
     // Notify the header even when the pinned message is outside the 500 visible rows.
     private final LongProperty pinVersion = new SimpleLongProperty();
+    /** Exposes the change counter used by pinned-message controls. */
     public ReadOnlyLongProperty pinVersionProperty() { return pinVersion; }
+    /** Signals that the current pinned message needs refreshing. */
     private void refreshPin() { pinVersion.set(pinVersion.get()+1); }
 
+    /** Removes message id locally and prevents late history pages from restoring it. */
     @Override public void messageDeleted(long id) {
         refreshPin();
         deleted.add(id);seen.add(id);receiptEligible.remove(id);acks.remove(id);confirmedAcks.remove(id);
@@ -1077,6 +1148,7 @@ public final class AccountContext implements ChatService.Listener {
         unreadVersion++; scheduleUnread();
         refreshNotificationCount();   // Step 10: a stored mention of the message is gone too
     }
+    /** Applies a visible message revision without losing its existing receipt state. */
     @Override public void messageUpdated(ChatMessage message) {
         if(deleted.contains(message.messageId())||message.messageId()<=clearedThrough.getOrDefault(message.chatId(),0L))return;
         if (chatId(current)==message.chatId()) refreshPin();
@@ -1087,8 +1159,11 @@ public final class AccountContext implements ChatService.Listener {
         }
     }
     private final javafx.animation.PauseTransition siblingSync=new javafx.animation.PauseTransition(javafx.util.Duration.millis(350));
+    /** Schedules a refresh to pick up changes made by another session of this account. */
     @Override public void accountSync(){if(realAccount()&&online()){siblingSync.setOnFinished(e->{if(!online()||closed)return;for(var lines:conversations.values())lines.removeIf(ChatLine::stored);seen.clear();deleted.clear();clearedThrough.clear();receiptEligible.clear();refreshUsers();loadAccountState();loadHistory();});siblingSync.playFromStart();}}
+    /** Refreshes the chat list after a server-side membership or conversation change. */
     @Override public void chatChanged() { if(realAccount() && online()) refreshUsers(); }
+    /** Invalidates the avatar for chatId and schedules a fresh fetch when applicable. */
     @Override public void groupPhotoChanged(long chatId) {
         if(closed || !realAccount() || !online()) return;
         String key="#"+chatId;
@@ -1096,6 +1171,7 @@ public final class AccountContext implements ChatService.Listener {
         loadedGroupPhotos.remove(key); queuedGroupPhotos.add(key);
         pumpGroupPhotos();
     }
+    /** Applies the receipt state for message id and advances the send trace when it matches. */
     @Override public void receiptChanged(long id,String state) {
         if (id==lastMessage && lastClient!=null) trace(lastClient,"Awaiting delivery".equals(state)?"Pending delivery":state);
         for(var lines:conversations.values()) for(int i=0;i<lines.size();i++) {
@@ -1105,6 +1181,7 @@ public final class AccountContext implements ChatService.Listener {
         }
     }
 
+    /** Applies the next connection state and uses cause to explain failures to the user. */
     @Override
     public void stateChanged(State next, Throwable cause) {
         boolean signingIn = state.get() == State.CONNECTING;
@@ -1149,12 +1226,13 @@ public final class AccountContext implements ChatService.Listener {
         if (!author.equals(name)) countUnread(EVERYONE);
     }
 
-    /** Protocol 2: a live MESSAGE event. */
+    /** Merges a live protocol version two message into the conversation and updates receipts. */
     @Override
     public void chatMessage(ChatMessage message) {
         store(message, true);
     }
 
+    /** Merges a message into local history. The live flag controls how new arrivals affect the view. */
     private void store(ChatMessage message, boolean live) {
         if(deleted.contains(message.messageId())||message.messageId()<=clearedThrough.getOrDefault(message.chatId(),0L))return;
         if(realAccount() && message.extras()!=null && message.sender()!=null && !name.equals(message.sender())) receiptEligible.add(message.messageId());
@@ -1173,17 +1251,15 @@ public final class AccountContext implements ChatService.Listener {
             status.set("You were mentioned by "+message.sender()+" in "+title(key));
     }
 
+    /** Resolves the conversation key from the chat ID or the demo message participants. */
     private String conversationOf(ChatMessage message) {
         if(realAccount()) return "#"+message.chatId();
         if (!ChatMessage.PRIVATE.equals(message.chatType())) return EVERYONE;
         return name.equals(message.sender()) ? message.recipient() : message.sender();
     }
 
-    /**
-     * Stored lines are ordered by message id. A live message normally goes to the end, never above a
-     * notice that came before it. A history message goes above newer messages and above trailing notices
-     * such as "Signed in as …", because it is older than the connection.
-     */
+    /** Inserts line in message ID order. A live arrival follows existing notices, while older history goes before
+     * trailing notices in lines. */
     private static void insert(ObservableList<ChatLine> lines, ChatLine line, boolean live) {
         int at = lines.size();
         while (at > 0) {
@@ -1196,18 +1272,21 @@ public final class AccountContext implements ChatService.Listener {
         if (lines.size() > MAX_LINES) lines.remove(0, lines.size() - MAX_LINES);
     }
 
+    /** Appends a notice to the conversation at key and bounds the displayed history. */
     private void add(String key, ChatLine notice) {
         var lines = conversation(key);
         lines.add(notice);
         if (lines.size() > MAX_LINES) lines.remove(0, lines.size() - MAX_LINES);
     }
 
+    /** Updates unread counts for key and excludes muted chats from the hidden account's badge. */
     private void countUnread(String key) {
         unreadVersion++; scheduleUnread();
         if (!visible && !isMuted(key)) unread.set(unread.get() + 1);   // Step 10: a muted chat does not count on the badge
         if (!visible || !key.equals(current)) unreadByConversation.merge(key, 1, Integer::sum);
     }
 
+    /** Rebuilds the recipient list from online users and known conversation partners. */
     private void rebuildRecipients() {
         var names = new TreeSet<>(online);
         names.addAll(partners);
@@ -1217,6 +1296,7 @@ public final class AccountContext implements ChatService.Listener {
         if (!list.equals(recipients)) recipients.setAll(list);
     }
 
+    /** Shortens text to 40 Unicode code points without splitting a surrogate pair. */
     private static String preview(String text) {
         return text.codePointCount(0,text.length()) <= 40 ? text : text.substring(0, text.offsetByCodePoints(0,40)) + "…";
     }
@@ -1233,6 +1313,7 @@ public final class AccountContext implements ChatService.Listener {
         readVisible();
     }
 
+    /** Updates account visibility and clears the account badge when shown. */
     public void setVisible(boolean value) {
         visible = value;
         if (value) {
@@ -1242,6 +1323,7 @@ public final class AccountContext implements ChatService.Listener {
         }
     }
 
+    /** Stops timers and releases the account's transfer, cache and connection resources. */
     public void close() {
         closed=true; ackRetry.stop(); unreadSync.stop(); clearGroupPhotos();
         for (var transfer : uploads) transfer.cancel();
@@ -1249,20 +1331,36 @@ public final class AccountContext implements ChatService.Listener {
         service.close();
     }
 
+    /** Returns the username associated with this context. */
     public String name() { return name; }
+    /** Returns the key of the selected conversation. */
     public String current() { return current; }
+    /** Checks whether the account has reached the ONLINE state. */
     public boolean online() { return state.get() == State.ONLINE; }
+    /** Checks whether user appears in the current online set. */
     public boolean isOnline(String user) { return online.contains(user); }
+    /** Exposes connection state changes to the UI. */
     public ReadOnlyObjectProperty<State> stateProperty() { return state; }
+    /** Exposes the account's status line for binding. */
     public ReadOnlyStringProperty statusProperty() { return status; }
+    /** Exposes the unread count used by the account badge. */
     public ReadOnlyIntegerProperty unreadProperty() { return unread; }
+    /** Exposes the pending operation count to the UI. */
     public ReadOnlyIntegerProperty pendingProperty() { return pending; }
+    /** Returns observable unread counts indexed by conversation key. */
     public ObservableMap<String, Integer> unreadByConversation() { return unreadByConversation; }
+    /** Exposes the available conversation targets in display order. */
     public ObservableList<String> recipients() { return recipients; }
+    /** Exposes the signed-in user's current presence. */
     public ReadOnlyObjectProperty<Presence> selfProperty() { return self; }
+    /** Returns visible presence information indexed by username. */
     public ObservableMap<String, Presence> presence() { return presence; }
+    /** Exposes the latest account preferences for binding. */
     public ReadOnlyObjectProperty<AccountSettings> settingsProperty() { return settings; }
+    /** Exposes the number of unread stored notifications. */
     public ReadOnlyIntegerProperty notificationsUnreadProperty() { return notificationsUnread; }
+    /** Returns mute expiry values indexed by conversation key. */
     public ObservableMap<String, String> mutedChats() { return mutedUntil; }
+    /** Installs the window's notification callback for this account. */
     public void setNotifier(Notifier value) { notifier = Objects.requireNonNull(value); }
 }

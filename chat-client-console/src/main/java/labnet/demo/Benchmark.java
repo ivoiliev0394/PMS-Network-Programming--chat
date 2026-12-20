@@ -17,6 +17,8 @@ import static labnet.Frame.*;
 public final class Benchmark {
     private static final String HEADER = "mode,clients,messages_each,published,expected_events,received,missing,duplicates,unexpected,rejected,timeouts,errors,publications_s,events_s,own_samples,p95_own_ms";
 
+    /** Runs a TLS benchmark at host and port using demo keys, a client count, messages per client and millisecond
+     * pacing. Writes results to csv. */
     private static void run(String host, int port, SSLContext tls, DemoKeys keys, int count, int messages, int intervalMs, Path csv) throws Exception {
         List<String> names = new ArrayList<>();
         for (int n = 1; n <= count; n++) names.add("bench" + n);
@@ -104,6 +106,7 @@ public final class Benchmark {
                 throw new IllegalStateException("Delivery check failed: " + row);
         } finally { clients.forEach(ChatConnection::close); }
     }
+    /** Appends row to the CSV file under a file lock. */
     private static synchronized void append(Path csv, String row) throws Exception {
         try (var file = FileChannel.open(csv, StandardOpenOption.CREATE, StandardOpenOption.WRITE);
              var lock = file.lock()) {
@@ -115,6 +118,8 @@ public final class Benchmark {
         }
     }
 
+    /** Validates client and message counts and intervalMs, then runs the TLS benchmark with demo keys at host and
+     * port and writes results to csv. */
     public static void measure(String host, int port, SSLContext tls, DemoKeys keys, int clients, int messages, int intervalMs, Path csv) throws Exception {
         if (clients < 1 || clients > DemoKeys.BENCH_CLIENTS || messages < 1 || messages > 100 || intervalMs < 1 || intervalMs > 1000)
             throw new IllegalArgumentException("Benchmark: 1.." + DemoKeys.BENCH_CLIENTS + " clients, 1..100 messages, 1..1000 ms");

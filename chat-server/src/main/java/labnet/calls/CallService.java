@@ -18,6 +18,7 @@ public final class CallService implements AutoCloseable {
         final Map<String,UUID> joined=new LinkedHashMap<>();final Set<String> declined=new HashSet<>();
         final long until=System.nanoTime()+INVITE_NANOS;boolean expired;
         RecordingConsent consent;CallRecording recording;UUID startOperation;
+        /** Stores the call ID, chat, initiator and media mode with a snapshot of invited users. */
         Call(UUID id,long chat,String initiator,String media,List<String> invited){this.id=id;this.chat=chat;this.initiator=initiator;this.media=media;this.invited=Set.copyOf(invited);}
     }
     private final PostgresChatStore db;private final SecureMediaRelay relay;private final BiConsumer<String,ObjectNode> event;
@@ -25,19 +26,28 @@ public final class CallService implements AutoCloseable {
     private record Active(UUID endpoint,UUID device){}
     private final java.util.concurrent.ConcurrentMap<String,Active> activeEndpoints=new java.util.concurrent.ConcurrentHashMap<>();
     private final Set<String> disconnected=java.util.concurrent.ConcurrentHashMap.newKeySet();
-    /** No database access or call-service monitor on a selector disconnect. */
+    /** Revokes the user's matching device endpoint on disconnect and queues cleanup without blocking the selector
+     * on database work. */
     public void markDisconnected(String user,UUID device){Active active=activeEndpoints.get(user);if(active!=null&&active.device().equals(device)&&activeEndpoints.remove(user,active)){relay.remove(active.endpoint());disconnected.add(user);}}
+    /** Connects call persistence, the media relay and the outgoing event callback. */
     public CallService(PostgresChatStore db,SecureMediaRelay relay,BiConsumer<String,ObjectNode> event){this.db=db;this.relay=relay;this.event=event;}
+    /** Returns the UDP port advertised by the media relay. */
     public int port(){return relay.port();}
+    /** Rejects an invalid operation with the supplied protocol code. */
     private static void require(boolean valid,String code){if(!valid)throw new ConversationRepository.Rejected(code);}
+    /** Parses a UUID from the JSON node and maps malformed input to a protocol rejection. */
     private static UUID uuid(JsonNode node){try{return UUID.fromString(node.asText());}catch(IllegalArgumentException ex){throw new ConversationRepository.Rejected("BAD_PAYLOAD");}}
+    /** Checks whether user is awaiting disconnect cleanup or has already joined a call. */
     private boolean busy(String user){return disconnected.contains(user)||calls.values().stream().anyMatch(c->c.joined.containsKey(user));}
+    /** Creates a signaling payload of the given type with call c's shared metadata. */
     private ObjectNode base(String type,Call c){return JsonCodec.object(type).put("callId",c.id.toString()).put("chatId",c.chat).put("media",c.media).put("initiator",c.initiator);}
+    /** Registers the endpoint from key for actor's device in call c and returns the media grant. */
     private ObjectNode grant(Call c,String actor,UUID device,SecureMediaRelay.Credentials key){
         c.joined.put(actor,key.endpoint());activeEndpoints.put(actor,new Active(key.endpoint(),device));
         try{return base("CALL_JOINED",c).put("endpoint",key.endpoint().toString()).put("up",HexFormat.of().formatHex(key.up())).put("down",HexFormat.of().formatHex(key.down())).put("port",port());}
         finally{Arrays.fill(key.up(),(byte)0);Arrays.fill(key.down(),(byte)0);}
     }
+    /** Processes a signaling request in the context of the authenticated user and device. */
     public synchronized ObjectNode operation(String user,UUID device,JsonNode request)throws SQLException {
         String op=request.path("type").asText();
         if("CALL_START".equals(op)){
@@ -100,17 +110,21 @@ public final class CallService implements AutoCloseable {
             default -> throw new ConversationRepository.Rejected("BAD_TYPE");
         }
     }
+    /** Publishes the active flag and recording status reason to participants in call c. */
     private void recordingState(Call c,boolean active,String reason){
         var update=base("CALL_RECORD_STATE",c).put("active",active).put("reason",reason);
         if(c.consent!=null)update.put("recordingId",c.consent.id().toString());
         for(String target:c.joined.keySet())event.accept(target,update);
     }
+    /** Stops recording for call c, announces the reason and clears pending consent. */
     private void stopRecording(Call c,String reason){if(c.consent==null&&c.recording==null)return;relay.stopRecording(c.id,reason);recordingState(c,false,reason);if(c.consent!=null)c.consent.cancel();c.consent=null;c.recording=null;}
+    /** Broadcasts the current member and endpoint roster for call c. */
     private void state(Call c){
         var members=new LinkedHashMap<String,String>();c.joined.forEach((name,id)->members.put(name,id.toString()));
         var update=base("CALL_STATE",c);update.set("participants",JsonCodec.tree(members));
         for(String target:c.invited)event.accept(target,update);
     }
+    /** Removes user from call c and stops any recording affected by the membership change. */
     private void leave(Call c,String user)throws SQLException {
         if(c.joined.containsKey(user))stopRecording(c,"PARTICIPANT_LEFT");
         UUID endpoint=c.joined.remove(user);if(endpoint!=null){activeEndpoints.remove(user);relay.remove(endpoint); }c.declined.add(user);
@@ -118,14 +132,17 @@ public final class CallService implements AutoCloseable {
             if(c.joined.isEmpty() || (c.joined.size()==1 && (c.expired||c.invited.size()<=c.declined.size()+1)))end(c);else state(c);
         }
     }
+    /** Ends call c, releases its media endpoints and notifies participants. */
     private void end(Call c)throws SQLException {
         stopRecording(c,"CALL_ENDED");calls.remove(c.id);c.joined.forEach((user,endpoint)->{activeEndpoints.remove(user);relay.remove(endpoint);});c.joined.clear();
         for(String target:c.invited)event.accept(target,base("CALL_ENDED",c));db.endCall(c.id);
     }
+    /** Removes user from joined calls after a disconnect. */
     public synchronized void disconnected(String user)throws SQLException {
         for(Call c:List.copyOf(calls.values()))if(c.joined.containsKey(user))leave(c,user);
     }
-    /** Conservative policy: stop an affected call immediately when conversation permissions change. */
+    /** Ends affected calls when the user's request n changes access through group removal, departure, deletion,
+     * blocking or contact removal. */
     public synchronized void permissionChanged(String user,JsonNode n)throws SQLException {
         String op=n.path("type").asText();long chat=n.path("chatId").asLong();String target=n.path("username").asText();
         for(Call c:List.copyOf(calls.values())) {
@@ -133,6 +150,7 @@ public final class CallService implements AutoCloseable {
                Set.of("BLOCK","CONTACT_REMOVE").contains(op)&&c.invited.contains(user)&&c.invited.contains(target))end(c);
         }
     }
+    /** Processes pending disconnects and time-dependent call transitions. */
     public synchronized void tick()throws SQLException {
         for(String user:List.copyOf(disconnected)) { disconnected(user);disconnected.remove(user); }
         long now=System.nanoTime();for(Call c:List.copyOf(calls.values())){
@@ -145,5 +163,6 @@ public final class CallService implements AutoCloseable {
             if(c.joined.size()<2)end(c);
         }
     }
+    /** Closes the relay and clears in-memory calls, endpoints and pending disconnects. */
     @Override public synchronized void close(){relay.close();calls.clear();activeEndpoints.clear();disconnected.clear();}
 }

@@ -17,45 +17,57 @@ import static labnet.Frame.*;
 public final class UpgradeDemo {
     private static final String PASSWORD="test-password-2026-long";
     private static int checks;
+    /** Counts a successful regression check or fails with reason when ok is false. */
     private static void check(boolean ok,String reason) { if(!ok)throw new AssertionError(reason); checks++; }
     private static final class Client implements AutoCloseable {
         final ChatConnection conn; final String name;
         final BlockingQueue<JsonNode> events=new LinkedBlockingQueue<>();
+        /** Connects the named test account to the local TLS port. */
         Client(int port,String name) throws Exception {
             this.name=name;
             conn=new ChatConnection("localhost",port,new DemoKeys().clientContext(true),e->{},e->{
                 try{events.add(JsonCodec.parse(bytes(e)));}catch(Exception bad){throw new IllegalStateException(bad);}
             });
         }
+        /** Sends the requested frame type and body and waits for its reply. */
         Frame request(int type,byte[] body)throws Exception {return conn.request(type,body);}
+        /** Packs the test username with the secret value and sends it under the supplied credential type. */
         Frame secret(int type,String value)throws Exception{return request(type,new Named(name,bytes(value)).pack());}
+        /** Optionally registers the client before authenticating and negotiating protocol version two. */
         void login(boolean create)throws Exception {
             if(create)check(secret(REGISTER,PASSWORD).type()==OK,"register "+name);
             check(secret(PASSWORD_AUTH,PASSWORD).type()==OK,"auth "+name);
             check(request(LOGIN,bytes(name)).type()==OK,"login "+name);
             check(op(JsonCodec.object("HELLO").put("protocol",2)).path("protocol").asInt()==2,"HELLO");
         }
+        /** Submits JSON request n and reads the successful response. */
         JsonNode op(ObjectNode n)throws Exception {
             Frame response=request(JSON,JsonCodec.encode(n));
             if(response.type()!=DATA)throw new AssertionError(n.path("type").asText()+": "+text(response.body()));
             return JsonCodec.parse(response.body());
         }
+        /** Checks that the server refuses request n with the expected code. */
         void denied(ObjectNode n,String code)throws Exception {
             var response=request(JSON,JsonCodec.encode(n)); check(response.type()==ERROR&&text(response.body()).equals(code),n.path("type").asText()+" expected "+code);
         }
+        /** Builds a request for operation op targeting user. */
         ObjectNode user(String op,String user){return JsonCodec.object(op).put("username",user);}
+        /** Waits for an incoming message matching id. */
         JsonNode message(long id)throws Exception {
             long end=System.nanoTime()+TimeUnit.SECONDS.toNanos(4);
             while(System.nanoTime()<end){var e=events.poll(200,TimeUnit.MILLISECONDS);if(e!=null&&e.path("message").path("messageId").asLong()==id)return e;}
             throw new AssertionError("Missing event "+id+" for "+name);
         }
+        /** Waits for an event of type whose specified field matches id. */
         void awaitEvent(String type,String field,long id)throws Exception {
             long end=System.nanoTime()+TimeUnit.SECONDS.toNanos(4);
             while(System.nanoTime()<end){var event=events.poll(200,TimeUnit.MILLISECONDS);if(event!=null&&type.equals(event.path("type").asText())&&event.path(field).asLong()==id)return;}
             throw new AssertionError("Missing "+type+" event for "+name);
         }
+        /** Closes the test client's connection. */
         public void close(){conn.close();}
     }
+    /** Runs database-backed upgrade checks when test configuration is present. */
     public static void main(String[] args)throws Exception {
         var config=DbConfig.fromEnvironment(DbConfig.TESTS);
         if(config.isEmpty()){System.out.println("SKIP upgrade TLS/DB checks: PMS_TEST_DB_* absent");return;}
@@ -128,6 +140,7 @@ public final class UpgradeDemo {
         System.out.println("PASS upgrade TLS/PostgreSQL ("+checks+" assertions)");
     }
 
+    /** Checks offline delivery against db using suffix to isolate test accounts. */
     private static void offlineMessaging(DbConfig db,String suffix) throws Exception {
         String a="offa_"+suffix,b="offb_"+suffix;
         long id;
@@ -154,6 +167,7 @@ public final class UpgradeDemo {
         }
         System.out.println("PASS offline delivery, restart and reply");
     }
+    /** Tests private messaging permissions for public profiles in db using names isolated by suffix. */
     private static void publicMessaging(DbConfig db,String suffix) throws Exception {
         String a="puba_"+suffix,b="pubb_"+suffix,d="pubc_"+suffix;
         try(var server=new ChatServer(0,0,PostgresChatStore.open(db),true);
@@ -182,6 +196,7 @@ public final class UpgradeDemo {
         }
         System.out.println("PASS public profile visibility separated from mutual-contact messaging");
     }
+    /** Checks profile and deletion behavior in db for accounts identified by suffix. */
     private static void profileAndDeletion(DbConfig db,String suffix) throws Exception {
         String a="prfa_"+suffix,b="prfb_"+suffix;long savedChat=0, hiddenId=0, clearedId=0, reopenedId=0;
         try(var server=new ChatServer(0,0,PostgresChatStore.open(db),true);var alice=new Client(server.port(),a);var bob=new Client(server.port(),b)){
@@ -217,6 +232,7 @@ public final class UpgradeDemo {
         }
         System.out.println("PASS profile persistence, privacy, category/contact/group/message deletion");
     }
+    /** Tests profile and conversation photos in db with distinct usernames based on suffix. */
     private static void photos(DbConfig db,String suffix)throws Exception {
         String a="photoa_"+suffix,b="photob_"+suffix;
         var png=new java.awt.image.BufferedImage(16,16,java.awt.image.BufferedImage.TYPE_INT_RGB);
@@ -269,6 +285,7 @@ public final class UpgradeDemo {
         System.out.println("PASS profile/group photo permissions, persistence and removal");
     }
 
+    /** Exercises login rate limits against db using a dedicated account named with suffix. */
     private static void loginBudget(DbConfig db,String suffix)throws Exception {
         String a="limiter_"+suffix;
         try(var server=new ChatServer(0,0,PostgresChatStore.open(db),true)) {
@@ -322,9 +339,13 @@ public final class UpgradeDemo {
         }
     }
 
+    /** Checks whether the login history returned to client c contains message id. */
     private static boolean loginHistoryContains(Client c,long id)throws Exception {return java.util.stream.StreamSupport.stream(c.op(JsonCodec.object("HISTORY").put("limit",100)).path("messages").spliterator(),false).anyMatch(n->n.path("messageId").asLong()==id);}
+    /** Checks whether client c can find message id in the history of chat. */
     private static boolean historyContains(Client c,long chat,long id)throws Exception {return java.util.stream.StreamSupport.stream(c.op(JsonCodec.object("CHAT_HISTORY").put("chatId",chat)).path("messages").spliterator(),false).anyMatch(n->n.path("messageId").asLong()==id);}
+    /** Checks whether chat appears in client c's conversation list. */
     private static boolean chatListed(Client c,long chat)throws Exception {return java.util.stream.StreamSupport.stream(c.op(JsonCodec.object("CHAT_LIST")).path("items").spliterator(),false).anyMatch(n->n.path("id").asLong()==chat);}
+    /** Reads the client's permission to send from the list entry for chat. */
     private static boolean chatSendable(Client client,long chat)throws Exception {
         for(var item:client.op(JsonCodec.object("CHAT_LIST")).path("items"))
             if(item.path("id").asLong()==chat)return item.path("can_send").asBoolean();

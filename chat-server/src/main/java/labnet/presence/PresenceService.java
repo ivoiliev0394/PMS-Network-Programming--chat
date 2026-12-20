@@ -40,7 +40,7 @@ public final class PresenceService implements AutoCloseable {
     private final ScheduledThreadPoolExecutor sweeper = new ScheduledThreadPoolExecutor(1,
             Thread.ofPlatform().name("presence-sweeper").daemon(true).factory());
 
-    /** {@code lookup}: the logged-in peer of a username, or null. */
+    /** Connects the store gateway and database to a lookup that resolves a username to its logged-in peer or null. */
     public PresenceService(StoreGateway store, PostgresChatStore db, Function<String, List<Room.Peer>> lookup) {
         this.store = store;
         this.db = db;
@@ -49,6 +49,7 @@ public final class PresenceService implements AutoCloseable {
         sweeper.scheduleWithFixedDelay(this::sweep, 0, SWEEP_MS, TimeUnit.MILLISECONDS);
     }
 
+    /** Checks whether this service handles the supplied request type. */
     public static boolean handles(String type) { return REQUESTS.contains(type); }
 
     /** Called once per session after HELLO (Room keeps this exactly once). */
@@ -63,10 +64,12 @@ public final class PresenceService implements AutoCloseable {
         quietly(store.write(s -> db.presenceDisconnected(user)));
     }
 
+    /** Checks whether user belongs to the in-memory set of connected accounts. */
     public boolean live(String user) { return live.contains(user); }
+    /** Counts distinct accounts in the live presence set. */
     public int liveCount() { return live.size(); }
 
-    /** PRESENCE_SET, STATUS_SET, STATUS_CLEAR, PRESENCE_LIST: exactly one reply, then the events. */
+    /** Processes peer's presence request, sends one reply for id and then delivers resulting events. */
     public CompletableFuture<Boolean> json(Room.Peer peer, long id, JsonNode request) {
         String user = peer.name;
         // The live set is read inside the transaction, on the writer: the newest connects and disconnects count.
@@ -88,6 +91,7 @@ public final class PresenceService implements AutoCloseable {
         return store.write(s -> db.presenceSweep(Set.copyOf(live))).thenAccept(this::deliver);
     }
 
+    /** Submits a best-effort presence write, leaving failed updates for the next sweep. */
     private void quietly(CompletableFuture<List<Directed>> write) {
         // A refused or failed write is repaired by the next sweep; nobody waits for it.
         write.whenComplete((directed, failure) -> { if (failure == null) deliver(directed); });
@@ -100,12 +104,14 @@ public final class PresenceService implements AutoCloseable {
         }
     }
 
+    /** Unwraps the failure and maps it to a presence protocol error code. */
     private static String codeOf(Throwable failure) {
         Throwable cause = failure;
         while (cause instanceof CompletionException && cause.getCause() != null) cause = cause.getCause();
         return cause instanceof StoreGateway.StoreException stored ? stored.code() : "FAILED";
     }
 
+    /** Stops the scheduled presence reconciliation worker. */
     @Override
     public void close() { sweeper.shutdownNow(); }
 }

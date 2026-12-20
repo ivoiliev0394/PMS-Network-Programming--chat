@@ -25,7 +25,10 @@ public record ChatMessage(long messageId, long chatId, String chatType, String s
     public record Extras(java.util.List<String> quotes, boolean forwarded, java.util.List<String> mentions, String state,
                          long revision, @JsonInclude(JsonInclude.Include.NON_NULL) Instant editedAt,
                          boolean pinned, @JsonInclude(JsonInclude.Include.NON_EMPTY) java.util.Map<String,Long> reactions) {
+        /** Copies reaction counts into a stable map alongside quotes, forwarding, mentions, delivery state and
+         * edit and pin metadata. */
         public Extras { reactions = reactions == null ? java.util.Map.of() : java.util.Map.copyOf(reactions); }
+        /** Initializes quotes, forwarding, mentions and state for an unedited, unpinned message without reactions. */
         public Extras(java.util.List<String> quotes, boolean forwarded, java.util.List<String> mentions, String state) {
             this(quotes,forwarded,mentions,state,0,null,false,java.util.Map.of());
         }
@@ -41,13 +44,18 @@ public record ChatMessage(long messageId, long chatId, String chatType, String s
                              @JsonInclude(JsonInclude.Include.NON_NULL) Integer durationMs,
                              @JsonInclude(JsonInclude.Include.NON_NULL) String codec,
                              @JsonInclude(JsonInclude.Include.NON_NULL) Integer sampleRate) {
+        /** Identifies voice attachments by the presence of a duration. */
         public boolean voice() { return durationMs != null; }
     }
 
+    /** Builds a message from its ID, chat ID and type, sender, recipient, content, time and kind with no extras or
+     * attachment. */
     public ChatMessage(long messageId,long chatId,String chatType,String sender,String recipient,String content,Instant sentAt,String kind) {
         this(messageId,chatId,chatType,sender,recipient,content,sentAt,kind,null,null);
     }
+    /** Returns the same message with the supplied metadata in extras. */
     public ChatMessage withExtras(Extras extras) { return new ChatMessage(messageId,chatId,chatType,sender,recipient,content,sentAt,kind,extras,attachment); }
+    /** Returns the same message with the supplied attachment. */
     public ChatMessage withAttachment(Attachment attachment) { return new ChatMessage(messageId,chatId,chatType,sender,recipient,content,sentAt,kind,extras,attachment); }
     public static final String GROUP = "GROUP", PRIVATE = "PRIVATE";
     public static final String TEXT = "TEXT", SYSTEM = "SYSTEM", FILE = "FILE", VOICE = "VOICE";

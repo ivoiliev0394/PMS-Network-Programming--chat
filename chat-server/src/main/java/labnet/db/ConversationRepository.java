@@ -18,12 +18,18 @@ public final class ConversationRepository {
      */
     public record Result(ObjectNode reply, ChatMessage message, List<String> recipients, ObjectNode event, List<String> eventRecipients,
                          List<Directed> directed,boolean replayed) {
+        /** Combines a fresh reply, message and event with their respective recipients and individually directed
+         * updates. */
         public Result(ObjectNode reply,ChatMessage message,List<String> recipients,ObjectNode event,List<String> eventRecipients,List<Directed> directed){this(reply,message,recipients,event,eventRecipients,directed,false);}
+        /** Returns a stored reply marked as replayed so prior deliveries need not be repeated. */
         public static Result replay(ObjectNode reply){return new Result(reply,null,List.of(),null,List.of(),List.of(),true);}
+        /** Builds a reply with message and event recipient lists but no directed updates. */
         public Result(ObjectNode reply,ChatMessage message,List<String> recipients,ObjectNode event,List<String> eventRecipients) { this(reply,message,recipients,event,eventRecipients,List.of()); }
+        /** Builds a reply carrying only the message and its recipients. */
         public Result(ObjectNode reply,ChatMessage message,List<String> recipients) { this(reply,message,recipients,null,List.of()); }
         /** Step 10: a reply plus events for single recipients. */
         public static Result of(ObjectNode reply,List<Directed> directed) { return new Result(reply,null,List.of(),null,List.of(),List.copyOf(directed)); }
+        /** Returns a result with more directed updates appended to the current list. */
         public Result with(List<Directed> more) {
             var all=new ArrayList<>(directed); all.addAll(more);
             return new Result(reply,message,recipients,event,eventRecipients,List.copyOf(all));
@@ -33,61 +39,76 @@ public final class ConversationRepository {
     public record Directed(String recipient, ObjectNode event) {}
     public static final class Rejected extends RuntimeException {
         public final String code;
+        /** Carries a protocol rejection code without constructing a stack trace. */
         public Rejected(String code) { super(code, null, false, false); this.code=code; }
     }
     // Package-private: the Step 10 repositories validate and query the same way.
+    /** Rejects the operation with code when ok is false. */
     static void require(boolean ok, String code) { if (!ok) throw new Rejected(code); }
+    /** Reads a required nonblank text field from n, rejecting NUL characters and values longer than max. */
     static String text(JsonNode n, String field, int max) {
         var v=n.get(field); require(v!=null && v.isTextual(),"BAD_PAYLOAD");
         String s=v.asText(); require(!s.isBlank() && s.length()<=max && s.indexOf(0)<0,"BAD_PAYLOAD"); return s;
     }
+    /** Reads an optional text field from n with the given maximum length, preserving null. */
     private static String optional(JsonNode n,String field,int max) {
         var v=n.get(field); if(v==null || v.isNull())return null;
         require(v.isTextual() && v.asText().length()<=max && v.asText().indexOf(0)<0,"BAD_PAYLOAD");
         return v.asText().isBlank()?null:v.asText().strip();
     }
-    /** Dates are UTC calendar days; the upper filter is inclusive. */
+    /** Parses the request's date field as a UTC calendar day for search, including the upper boundary day. */
     private static java.time.LocalDate searchDate(JsonNode n,String field){
         if(!n.has(field))return null;
         String raw=text(n,field,10);require(raw.matches("[0-9]{4}-[0-9]{2}-[0-9]{2}"),"BAD_PAYLOAD");
         try{var date=java.time.LocalDate.parse(raw);require(date.getYear()>=1,"BAD_PAYLOAD");return date;}
         catch(java.time.DateTimeException invalid){throw new Rejected("BAD_PAYLOAD");}
     }
+    /** Requires field in n to be a positive integer representable as a long. */
     static long number(JsonNode n,String field) {
         var v=n.get(field); require(v!=null && v.isIntegralNumber() && v.canConvertToLong() && v.longValue()>0,"BAD_PAYLOAD"); return v.longValue();
     }
+    /** Restricts node n to the listed fields and the operation type. */
     static void fields(JsonNode n,String... fields) {
         var allowed=new HashSet<>(List.of(fields)); allowed.add("type"); require(JsonCodec.onlyFields(n,allowed),"BAD_PAYLOAD");
     }
+    /** Prepares sql on connection c and binds args in positional order. */
     static PreparedStatement query(Connection c,String sql,Object... args) throws SQLException {
         var p=c.prepareStatement(sql);
         try { for(int i=0;i<args.length;i++) p.setObject(i+1,args[i]); return p; }
         catch(SQLException ex) { p.close(); throw ex; }
     }
+    /** Executes sql with args on c and returns the affected row count. */
     static int update(Connection c,String sql,Object... args) throws SQLException {
         try(var p=query(c,sql,args)) { return p.executeUpdate(); }
     }
+    /** Reads the first numeric value from sql with args on c, defaulting to zero when no row matches. */
     static long scalar(Connection c,String sql,Object... args) throws SQLException {
         try(var p=query(c,sql,args);var rs=p.executeQuery()) { return rs.next()?rs.getLong(1):0; }
     }
+    /** Reads the first string from sql with args on c, returning null when no row matches. */
     static String string(Connection c,String sql,Object... args) throws SQLException {
         try(var p=query(c,sql,args);var rs=p.executeQuery()) { return rs.next()?rs.getString(1):null; }
     }
+    /** Validates name and resolves the user ID on connection c. */
     static long user(Connection c,String name) throws SQLException {
         require(Frame.validName(name),"BAD_PAYLOAD");
         long id=scalar(c,"SELECT id FROM users WHERE username=? AND password_hash IS NOT NULL AND disabled_at IS NULL",name);
         require(id>0,"NO_SUCH_USER"); return id;
     }
+    /** Resolves the username in n on c and rejects a reference to the caller me. */
     private static long other(Connection c,JsonNode n,long me) throws SQLException {
         long id=user(c,text(n,"username",24)); require(me!=id,"BAD_PAYLOAD"); return id;
     }
+    /** Checks on c whether a has blocked b or b has blocked a. */
     private static boolean blocked(Connection c,long a,long b) throws SQLException {
         return scalar(c,"SELECT count(*) FROM contact_blocks WHERE (blocker_id=? AND blocked_id=?) OR (blocker_id=? AND blocked_id=?)",a,b,b,a)>0;
     }
+    /** Requires distinct users a and b to be unblocked mutual contacts on c. */
     private static void contact(Connection c,long a,long b) throws SQLException {
         require(a!=b && !blocked(c,a,b) && scalar(c,"SELECT count(*) FROM contacts WHERE status='ACCEPTED' AND ((owner_id=? AND contact_id=?) OR (owner_id=? AND contact_id=?))",a,b,b,a)==2,"CONTACT_REQUIRED");
     }
     // Profile visibility and private messaging are separate permissions (NEP 4.1.6).
+    /** Builds the SQL predicate for private messaging between sender and recipient expressions. */
     private static String privatePermission(String sender, String recipient) {
         return """
             (%1$s <> %2$s
@@ -97,6 +118,7 @@ public final class ConversationRepository {
              AND EXISTS (SELECT 1 FROM contacts co WHERE co.owner_id=%2$s AND co.contact_id=%1$s AND co.status='ACCEPTED'))
             """.formatted(sender, recipient);
     }
+    /** Checks on c whether viewer me may see target's profile. */
     private static boolean profileAllowed(Connection c,long me,long target) throws SQLException {
         if(me==target)return true;
         if(blocked(c,me,target))return false;
@@ -105,22 +127,27 @@ public final class ConversationRepository {
         return "CONTACTS".equals(visibility) && scalar(c,"SELECT count(*) FROM contacts WHERE status='ACCEPTED' AND ((owner_id=? AND contact_id=?) OR (owner_id=? AND contact_id=?))",me,target,target,me)==2;
     }
     private static final String PROFILE_ROW="SELECT u.username,p.first_name,p.last_name,p.email,p.birth_date::text AS birth_date,p.about,coalesce(p.profile_visibility,'CONTACTS') AS profile_visibility FROM users u LEFT JOIN user_profiles p ON p.user_id=u.id WHERE u.id=?";
+    /** Enforces private messaging permissions between me and them on connection c. */
     private static void privateAccess(Connection c,long me,long them) throws SQLException {
         require(scalar(c,"SELECT CASE WHEN "+privatePermission("actor.sender_id","actor.recipient_id")+
                 " THEN 1 ELSE 0 END FROM (SELECT cast(? AS bigint) AS sender_id, cast(? AS bigint) AS recipient_id) actor",me,them)==1,"CONTACT_REQUIRED");
     }
+    /** Requires membership and returns the role of user me in chat on c. */
     private static String role(Connection c,long chat,long me) throws SQLException {
         String role=string(c,"SELECT role FROM chat_members WHERE chat_id=? AND user_id=?",chat,me);
         require(role!=null,"FORBIDDEN"); return role;
     }
+    /** Checks that chat is a group and returns the caller's role using connection c. */
     private static String group(Connection c,long chat,long me) throws SQLException {
         String role=role(c,chat,me);
         require(scalar(c,"SELECT count(*) FROM chats WHERE id=? AND type='GROUP' AND system_key IS NULL",chat)==1,"FORBIDDEN"); return role;
     }
+    /** Reads an allowed invitation setting for user on connection c. */
     static boolean allows(Connection c,long user,String setting)throws SQLException{
         require(Set.of("allow_calls","allow_group_add").contains(setting),"BAD_PAYLOAD");
         return scalar(c,"SELECT count(*) FROM user_profiles WHERE user_id=? AND NOT "+setting,user)==0;
     }
+    /** Verifies that me can send to chat on c, including private conversation restrictions. */
     static void canSend(Connection c,long chat,long me) throws SQLException {
         role(c,chat,me);
         try(var p=query(c,"SELECT type,private_low,private_high FROM chats WHERE id=?",chat);var rs=p.executeQuery()) {
@@ -132,11 +159,15 @@ public final class ConversationRepository {
     static String visibleMessage(String alias,String user) {
         return "("+alias+".deleted_at IS NULL AND "+alias+".id>coalesce((SELECT s.cleared_through_id FROM chat_settings s WHERE s.chat_id="+alias+".chat_id AND s.user_id="+user+"),0) AND NOT EXISTS (SELECT 1 FROM message_hidden h WHERE h.message_id="+alias+".id AND h.user_id="+user+"))";
     }
+    /** Resolves message id to a chat visible to me on connection c. */
     private static long visibleChat(Connection c,long me,long id) throws SQLException {
         long chat=scalar(c,"SELECT m.chat_id FROM messages m CROSS JOIN (SELECT cast(? AS bigint) AS uid) actor WHERE m.id=? AND "+visibleMessage("m","actor.uid"),me,id);role(c,chat,me);return chat;
     }
+    /** Wraps response node n without scheduling a message delivery. */
     private static Result reply(ObjectNode n) { return new Result(n,null,List.of()); }
+    /** Creates a protocol success response. */
     private static ObjectNode ok() { return JsonCodec.object("OK"); }
+    /** Executes sql with args on c and maps each result row by column label. */
     static List<Map<String,Object>> rows(Connection c,String sql,Object... args) throws SQLException {
         List<Map<String,Object>> list=new ArrayList<>();
         try(var p=query(c,sql,args);var rs=p.executeQuery()) {
@@ -149,17 +180,21 @@ public final class ConversationRepository {
         }
         return list;
     }
+    /** Builds a response of the requested type from the rows returned by sql and args on c. */
     private static Result list(Connection c,String type,String sql,Object... args) throws SQLException {
         ObjectNode n=JsonCodec.object(type); n.set("items",JsonCodec.tree(rows(c,sql,args))); return reply(n);
     }
     /** Cursor pages keep every response below the frame budget, even with Unicode descriptions. */
     private static String afterName(JsonNode n){if(!n.has("afterName"))return "";var v=n.get("afterName");require(v.isTextual()&&Frame.validName(v.asText()),"BAD_PAYLOAD");return v.asText();}
+    /** Fits up to 50 rows in the byte budget of out under field. Uses the last retained row's cursor column when
+     * more remain. */
     private static Result page(ObjectNode out,String field,List<Map<String,Object>> rows,String cursor){
         var keep=new ArrayList<Map<String,Object>>();int budget=52000-JsonCodec.encode(out).length;
         for(var row:rows){int size=JsonCodec.encode(row).length+1;if(keep.size()==50||size>budget)break;keep.add(row);budget-=size;}
         require(rows.isEmpty()||!keep.isEmpty(),"RESULT_TOO_LARGE");out.set(field,JsonCodec.tree(keep));
         boolean more=keep.size()<rows.size();out.put("hasMore",more);if(more)out.set("nextCursor",JsonCodec.tree(keep.getLast().get(cursor)));return reply(out);
     }
+    /** Dispatches request n as username within the caller's transaction on c. */
     public Result execute(Connection c,String username,JsonNode n) throws SQLException {
         long me=user(c,username);
         String op=n.path("type").asText();
@@ -479,7 +514,8 @@ public final class ConversationRepository {
     private static final NotificationRepository NOTIFY=new NotificationRepository();
     private static final PresenceRepository PRESENCE=new PresenceRepository();
     private static final Pattern MENTION=Pattern.compile("(?<![A-Za-z0-9_@-])@([A-Za-z0-9_-]{1,24})(?![A-Za-z0-9_-])");
-    /** Send an updated snapshot only to members who can actually see this row (hidden/cleared excluded). */
+    /** Builds updated snapshots for the supplied message IDs on c, excluding recipients who hid or cleared the
+     * messages. */
     private static Result enhancementEvents(Connection c,Collection<Long> ids) throws SQLException {
         var events=new ArrayList<Directed>();
         for(long id:ids){
@@ -490,6 +526,7 @@ public final class ConversationRepository {
         }
         return Result.of(ok(),events);
     }
+    /** Applies the requested message change op from n after checking the rights of user me on c. */
     private Result enhance(Connection c,long me,JsonNode n,String op) throws SQLException {
         if(op.equals("MESSAGE_EDIT"))fields(n,"messageId","content","revision");
         else if(op.equals("MESSAGE_REACTION"))fields(n,"messageId","emoji","active");
@@ -527,6 +564,7 @@ public final class ConversationRepository {
         }
         return enhancementEvents(c,changed);
     }
+    /** Validates message request n for username and user ID me, then stores it on c and prepares deliveries. */
     private Result send(Connection c,long me,String username,JsonNode n) throws SQLException {
         fields(n,"chatId","clientMessageId","content","quotes","forwardId","attachmentId");
         long chat=number(n,"chatId"); canSend(c,chat,me);
@@ -582,17 +620,20 @@ public final class ConversationRepository {
         ChatMessage saved=message(c,id);
         return new Result(accepted(c,id,uuid),saved,members(c,chat),null,List.of(),NOTIFY.forMessage(c,saved,me));
     }
+    /** Lists recipient usernames for chat on connection c. */
     static List<String> members(Connection c,long chat) throws SQLException {
         List<String> recipients=new ArrayList<>();
         try(var p=query(c,"SELECT u.username FROM chat_members cm JOIN users u ON u.id=cm.user_id WHERE cm.chat_id=?",chat);var rs=p.executeQuery()) {while(rs.next()) recipients.add(rs.getString(1));}
         return List.copyOf(recipients);
     }
+    /** Stores a group notice in chat on c and prepares the actor's text and extra updates for delivery. */
     private static Result groupNotice(Connection c,long chat,long actor,String text,List<String> extra) throws SQLException {
         long id=scalar(c,"INSERT INTO messages(chat_id,kind,content) VALUES (?,'SYSTEM',?) RETURNING id",chat,text);
         var recipients=members(c,chat); var eventRecipients=new LinkedHashSet<>(recipients); eventRecipients.addAll(extra);
         return new Result(ok(),message(c,id),recipients,JsonCodec.object("CHAT_CHANGED"),List.copyOf(eventRecipients))
                 .with(NOTIFY.forGroup(c,chat,actor,text,eventRecipients));   // Step 10: GROUP_CHANGE
     }
+    /** Summarizes delivery and read receipts for message id on connection c. */
     private static String receiptState(Connection c,long id) throws SQLException {
         try(var q=query(c,"SELECT count(*),count(delivered_at),count(read_at) FROM message_receipts WHERE message_id=?",id);var rs=q.executeQuery()) {
             rs.next(); long all=rs.getLong(1),delivered=rs.getLong(2),read=rs.getLong(3);
@@ -605,6 +646,7 @@ public final class ConversationRepository {
         }
     }
     private static final AttachmentRepository FILES=new AttachmentRepository();
+    /** Enriches message with stored attachment and message details from c. */
     public static ChatMessage decorate(Connection c,ChatMessage message) throws SQLException {
         long id=message.messageId();
         if(ChatMessage.FILE.equals(message.kind()) || ChatMessage.VOICE.equals(message.kind())) message=message.withAttachment(FILES.describe(c,id));
@@ -622,9 +664,11 @@ public final class ConversationRepository {
         try(var q=query(c,"SELECT emoji,count(*) FROM message_reactions WHERE message_id=? GROUP BY emoji ORDER BY emoji",id);var rs=q.executeQuery()){while(rs.next())reactions.put(rs.getString(1),rs.getLong(2));}
         return message.withExtras(new ChatMessage.Extras(List.copyOf(quotes),forwarded,List.copyOf(mentions),receiptState(c,id),revision,edited,pinned,reactions));
     }
+    /** Builds the acceptance reply linking the client UUID to stored message id on c. */
     private static ObjectNode accepted(Connection c,long id,UUID uuid) throws SQLException {
         ObjectNode n=JsonCodec.object("MESSAGE_ACCEPTED").put("clientMessageId",uuid.toString()); n.set("message",JsonCodec.tree(message(c,id))); return n;
     }
+    /** Loads the stored message and conversation fields for id on connection c. */
     private static ChatMessage message(Connection c,long id) throws SQLException {
         try(var p=query(c,"""
             SELECT m.id,m.chat_id,c.type,u.username,case when c.private_low=m.sender_id then high.username else low.username end,

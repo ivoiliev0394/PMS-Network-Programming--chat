@@ -16,10 +16,12 @@ import java.util.zip.*;
 public final class CallRecording implements AutoCloseable {
     private static final long MAX_BYTES=100L*1024*1024,MAX_NANOS=600_000_000_000L,RESERVE=450L*1024*1024;
     private static long reserved;
+    /** Checks recording space under root and reserves capacity for another writer. */
     private static synchronized void reserve(Path root)throws IOException{
         long used;try(var files=Files.list(root)){used=files.filter(Files::isRegularFile).mapToLong(p->{try{return Files.size(p);}catch(IOException e){return RESERVE;}}).sum();}
         if(used+reserved+RESERVE>1024L*1024*1024||Files.getFileStore(root).getUsableSpace()<reserved+RESERVE+100L*1024*1024)throw new IOException("Recording disk quota");reserved+=RESERVE;
     }
+    /** Returns one recording's capacity to the shared budget. */
     private static synchronized void release(){reserved-=RESERVE;}
     private record Entry(MediaPacket packet,long elapsed){}
     private final ArrayBlockingQueue<Entry> queue=new ArrayBlockingQueue<>(512);
@@ -27,15 +29,21 @@ public final class CallRecording implements AutoCloseable {
     private final UUID id;private final Path root;private final Map<UUID,String> members;
     private final CompletableFuture<Path> completed=new CompletableFuture<>();
     private boolean accepting=true;private String reason="STOPPED";private long bytes;private final Thread writer;
+    /** Prepares a recording under root for id with a fixed set of consenting members. */
     public CallRecording(Path root,UUID id,Map<UUID,String> members){
         if(members.size()<2||members.size()>8)throw new IllegalArgumentException("Invalid consent roster");
         this.root=root.toAbsolutePath().normalize();this.id=id;this.members=Map.copyOf(members);
         writer=Thread.ofPlatform().daemon().name("pms-recording-"+id).start(this::write);
     }
+    /** Returns the recording identifier. */
     public UUID id(){return id;}
+    /** Reports whether the writer still accepts media packets. */
     public synchronized boolean accepting(){return accepting;}
+    /** Returns the recorded reason for stopping capture. */
     public synchronized String reason(){return reason;}
+    /** Exposes the asynchronous outcome of finalizing the recording. */
     public CompletableFuture<Path> completed(){return completed;}
+    /** Queues an eligible member's media packet while recording is active. */
     public synchronized boolean offer(MediaPacket packet){
         if(!accepting||packet.kind()==MediaPacket.HELLO||!members.containsKey(packet.source()))return false;
         long elapsed=System.nanoTime()-started;
@@ -44,11 +52,15 @@ public final class CallRecording implements AutoCloseable {
         if(!queue.offer(new Entry(copy,elapsed))){stop("QUEUE_LIMIT");return false;}
         bytes+=copy.payload().length;return true;
     }
+    /** Stops accepting packets and retains the first reason supplied in why. */
     public synchronized void stop(String why){if(accepting){accepting=false;reason=why;}}
+    /** Requests a normal stop so the writer can finish the archive. */
     @Override public void close(){stop("STOPPED");}
     private static final class Audio implements AutoCloseable {
         final Path path;final RandomAccessFile file;long anchorFrame=-1,anchorBin;long lastElapsed=-1,lastFrame=-1;
+        /** Opens a private audio file at path and reserves room for its WAV header. */
         Audio(Path path)throws IOException{this.path=path;file=new RandomAccessFile(path.toFile(),"rw");file.setLength(44);PrivateFiles.file(path);}
+        /** Places packet p on the audio timeline using elapsed nanoseconds and 20 ms slots. */
         void add(MediaPacket p,long elapsed)throws IOException{
             long bin=elapsed/20_000_000L;
             // Re-anchor when microphone restarts after silence. Never trust a client timestamp for file offsets.
@@ -59,6 +71,7 @@ public final class CallRecording implements AutoCloseable {
             byte[] pcm=p.payload();if(pcm.length==320)pcm=MediaDevices.convertPcm(pcm,8000,1,16000,1);
             file.seek(44+at*640);file.write(pcm);lastElapsed=Math.max(lastElapsed,elapsed);lastFrame=Math.max(lastFrame,p.frame());
         }
+        /** Writes the final WAV sizes into the reserved header and closes the track. */
         @Override public void close()throws IOException{
             long length=file.length()-44;file.seek(0);
             var h=ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN);
@@ -66,7 +79,9 @@ public final class CallRecording implements AutoCloseable {
             try{file.write(h.array());}finally{file.close();}
         }
     }
+    /** Adds content to the open ZIP stream under the given entry name. */
     private static void add(ZipOutputStream zip,String name,byte[] content)throws IOException{zip.putNextEntry(new ZipEntry(name));zip.write(content);zip.closeEntry();}
+    /** Drains recorded media into per-member tracks, finalizes the archive and releases reserved space. */
     private void write(){Path temp=null;boolean reservation=false;Map<UUID,Audio> audio=new HashMap<>();
         try{
             PrivateFiles.directory(root);reserve(root);reservation=true;

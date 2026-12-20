@@ -46,10 +46,8 @@ final class Alerts implements AccountContext.Notifier, AutoCloseable {
     private AccountContext lastAccount;      // the last Windows notification, opened by a click on it
     private Notification lastNotification;
 
-    /**
-     * @param layer  the toast column over the window (bottom right)
-     * @param open   shows the account and what the notification is about (its chat or the notification list)
-     */
+    /** Displays toasts in layer using stage and active to check window focus and the selected account. The open
+     * callback handles clicks. */
     Alerts(VBox layer, Supplier<Stage> stage, Supplier<AccountContext> active, BiConsumer<AccountContext, Notification> open) {
         this.layer = layer;
         this.stage = stage;
@@ -58,6 +56,7 @@ final class Alerts implements AccountContext.Notifier, AutoCloseable {
         this.desktop = new DesktopNotifier(() -> Platform.runLater(this::openLast));
     }
 
+    /** Routes the account notification according to window focus and the sound and popup flags. */
     @Override
     public void notify(AccountContext account, Notification notification, boolean withSound, boolean popup) {
         Stage window = stage.get();
@@ -74,6 +73,7 @@ final class Alerts implements AccountContext.Notifier, AutoCloseable {
         desktop.show(title, text + "\n" + "To: " + account.name());
     }
 
+    /** Restores the window and opens the destination of the last desktop alert. */
     private void openLast() {
         Stage window = stage.get();
         if (window != null) {
@@ -84,7 +84,8 @@ final class Alerts implements AccountContext.Notifier, AutoCloseable {
         if (lastAccount != null) open.accept(lastAccount, lastNotification);
     }
 
-    /** A card in the corner: account, headline and text; a click opens it, × or six seconds close it. */
+    /** Displays the account's notification title and text in a toast. Clicking opens it, while dismissal or a
+     * six-second timeout removes it. */
     private void toast(AccountContext account, Notification notification, String title, String text) {
         var to = new Label(account.name());
         to.getStyleClass().add("toast-account");
@@ -132,6 +133,7 @@ final class Alerts implements AccountContext.Notifier, AutoCloseable {
         timer.play();
     }
 
+    /** Clears visible toasts and releases the desktop notifier. */
     @Override public void close() {
         layer.getChildren().clear();
         desktop.close();

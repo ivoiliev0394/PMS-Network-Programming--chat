@@ -17,9 +17,11 @@ import static labnet.Frame.*;
 public final class Demo {
     private static final DemoKeys keys = new DemoKeys();
     private static SSLContext tls;
+    /** Fails the demonstration with label if condition is false. */
     private static void check(boolean condition, String label) {
         if (!condition) throw new AssertionError(label);
     }
+    /** Checks both the type and body of the received frame. */
     private static void reply(Frame frame, int type, String body) throws IOException {
         check(frame.type() == type && Arrays.equals(frame.body(), bytes(body)), "Unexpected response #" + frame.id() + ": " + text(frame.body()));
     }
@@ -27,6 +29,7 @@ public final class Demo {
         final String name;
         final ChatConnection client;
         final BlockingQueue<ChatConnection.Message> inbox = new LinkedBlockingQueue<>();
+        /** Connects name to the local TLS port and attaches the supplied counter monitor. */
         Participant(String name, int port, SSLContext tls, Counter.Monitor monitor) throws IOException {
             this.name = name;
             client = new ChatConnection("localhost", port, tls, message -> {
@@ -34,21 +37,26 @@ public final class Demo {
                 if (monitor != null) monitor.displayed();
             });
         }
+        /** Authenticates with the participant's demo token and signs in. */
         void login() throws Exception {
             reply(client.request(AUTH, new Named(name, keys.token(name)).pack()), OK, "");
             reply(client.request(LOGIN, bytes(name)), OK, "");
         }
+        /** Checks that the next message has the expected author and content. */
         void expect(String author, String content) throws Exception {
             var wanted = new ChatConnection.Message(author, content);
             check(wanted.equals(inbox.poll(3, TimeUnit.SECONDS)), name + " missing " + author + ": " + content);
         }
+        /** Uses a ping as a processing barrier and checks for unexpected messages. */
         void barrier() throws Exception {
             reply(client.request(PING, EMPTY), OK, "");
             check(inbox.isEmpty(), name + ": unexpected event " + inbox.peek());
         }
+        /** Closes the participant's chat connection. */
         public void close() { client.close(); }
     }
 
+    /** Checks framing and echo replies against server using fragmented input. */
     private static void stage1(ChatServer server) throws Exception {
         try (var socket = (SSLSocket) tls.getSocketFactory().createSocket("localhost", server.port())) {
             socket.setSoTimeout(3000);
@@ -61,6 +69,7 @@ public final class Demo {
             out.write(fragmented, 0, 2);
             out.write(fragmented, 2, fragmented.length - 2);
             var shortReads = new ByteArrayInputStream(fragmented) {
+                /** Reads at most one byte into b at off to simulate a short read of the requested length. */
                 public synchronized int read(byte[] b, int off, int len) { return super.read(b, off, Math.min(1, len)); }
             };
             Frame decoded = Frame.read(new DataInputStream(shortReads));
@@ -79,6 +88,7 @@ public final class Demo {
         }
     }
 
+    /** Exercises login, broadcast delivery, validation and reconnection on server. */
     private static void chat(ChatServer server) throws Exception {
         int port = server.port();
         try (var ana = new Participant("ana", port, tls, null);
@@ -143,6 +153,7 @@ public final class Demo {
         }
     }
 
+    /** Drops an acknowledgement on server to verify UDP retry and counter consistency. */
     private static void stage3(ChatServer server) throws Exception {
         var receipts = new LinkedBlockingQueue<Counter.Receipt>();
         server.console("/drop-ack 3");
@@ -162,6 +173,7 @@ public final class Demo {
         }
     }
 
+    /** Checks communication between clients using different I/O models on server. */
     private static void mixedRoom(ChatServer server) throws Exception {
         List<Participant> people = new ArrayList<>();
         try {
@@ -191,6 +203,7 @@ public final class Demo {
         } finally { people.forEach(Participant::close); }
     }
 
+    /** Slows one server client and checks queue limits and delivery to the remaining participants. */
     private static void stage5(ChatServer server) throws Exception {
         try (var ana = new Participant("ana", server.port(), tls, null);
              var boris = new Participant("boris", server.port(), tls, null);
@@ -212,6 +225,7 @@ public final class Demo {
         }
     }
 
+    /** Tests server authentication, trusted TLS connections and rejection of invalid credentials or certificates. */
     private static void stage6(ChatServer server) throws Exception {
         try (var ana = new Participant("ana", server.port(), tls, null);
              var boris = new Participant("boris", server.port(), tls, null);
@@ -241,6 +255,7 @@ public final class Demo {
             } catch (SSLHandshakeException expected) { System.out.println("Wrong TLS hostname rejected"); }
         }
     }
+    /** Runs the demonstration stage selected by args, defaulting to all stages. */
     public static void main(String[] args) throws Exception {
         String target = args.length == 0 ? "all" : args[0];
         if (!target.matches("all|[1-7]")) throw new IllegalArgumentException("Demo all or 1..7");
@@ -271,6 +286,7 @@ public final class Demo {
             }
         }
     }
+    /** Waits for server statistics to show that all test sessions have closed. */
     private static void awaitCleanup(ChatServer server) throws Exception {
         long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(4);
         while (!server.console("/stats").startsWith("active=0;loggedIn=0;")) {

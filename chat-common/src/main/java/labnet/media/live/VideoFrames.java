@@ -15,9 +15,12 @@ public final class VideoFrames {
     private static final class Source { long lastSeen, closedFrame=-1; Assembly assembly; }
     private static final class Assembly {
         final long frame,created; final byte[][] parts; int received;
+        /** Allocates n fragment slots for frame and records its creation time now. */
         Assembly(long frame,int n,long now){this.frame=frame;this.created=now;parts=new byte[n][];}
     }
+    /** Uses the supplied clock to measure the lifetime of incomplete frames. */
     public VideoFrames(LongSupplier clock){this.clock=clock;}
+    /** Adds video packet p to its source's assembly and returns a complete frame when all fragments arrive. */
     public byte[] offer(MediaPacket p){
         if(p.kind()!=MediaPacket.VIDEO)throw new IllegalArgumentException("Not video");
         long now=clock.getAsLong();

@@ -36,7 +36,9 @@ public final class FileTransfer<T> {
     static final long PROGRESS_EVERY_MS = 100, RETRY_PAUSE_MS = 250;
 
     /** Called on the callbacks executor with the bytes done so far and the total size. */
-    public interface Progress { void update(long done, long total); }
+    public interface Progress {
+        /** Reports completed bytes and total bytes for the transfer. */
+        void update(long done, long total); }
 
     /** A finished upload: send it with MESSAGE_SEND {@code attachmentId}. */
     public record Uploaded(long attachmentId, String fileName, long size, String sha256, Integer durationMs) {}
@@ -48,6 +50,7 @@ public final class FileTransfer<T> {
     private volatile Thread worker;
     private volatile boolean cancelled;
 
+    /** Starts named transfer work and routes its result through the chat service. */
     private FileTransfer(ChatService service, String name, Work<T> work) {
         var outcome = new CompletableFuture<T>();
         result = service.deliver(outcome);
@@ -60,7 +63,9 @@ public final class FileTransfer<T> {
         worker.start();
     }
 
-    private interface Work<T> { T run(FileTransfer<T> transfer) throws Exception; }
+    private interface Work<T> {
+        /** Performs one unit of file work with access to the owning transfer. */
+        T run(FileTransfer<T> transfer) throws Exception; }
 
     /** Completes on the callbacks executor; a cancelled transfer ends with {@link CancellationException}. */
     public CompletableFuture<T> result() { return result; }
@@ -72,26 +77,25 @@ public final class FileTransfer<T> {
         if (running != null) running.interrupt();
     }
 
+    /** Checks whether cancellation has been requested. */
     public boolean cancelled() { return cancelled; }
 
     // ---------------------------------------------------------------- upload
 
-    /**
-     * Uploads {@code file}: FILE_UPLOAD_START, the parts, FILE_UPLOAD_FINISH. The message itself is sent
-     * afterwards with the returned attachment id.
-     *
-     * @param contentType a MIME type, or null to guess it from the file name
-     * @param voice       a voice message: the file must be a WAV ({@link Wav}) and the server reads its duration
-     */
+    /** Uploads file through service and reports progress, inferring contentType when null. Voice uploads require
+     * WAV audio. The returned attachment ID is sent in a separate message. */
     public static FileTransfer<Uploaded> upload(ChatService service, Path file, String contentType, boolean voice,
                                                 Progress progress) {
         return new FileTransfer<>(service, "file-upload-" + service.name(),
                 transfer -> transfer.sendFile(service, file, contentType, voice, progress,false));
     }
 
+    /** Starts a resumable upload of file through service using contentType, voice mode and a progress callback. */
     public static FileTransfer<Uploaded> uploadResumable(ChatService service,Path file,String contentType,boolean voice,Progress progress){
         return new FileTransfer<>(service,"file-resume-"+service.name(),t->t.sendFile(service,file,contentType,voice,progress,true));
     }
+    /** Sends file through service with the requested type and voice flag, reporting progress and honoring the
+     * resume policy. */
     private Uploaded sendFile(ChatService service, Path file, String requestedType, boolean voice, Progress progress,boolean resumable)
             throws Exception {
         final long login = service.loginGeneration();
@@ -155,8 +159,10 @@ public final class FileTransfer<T> {
             throw failure;
         }
     }
+    /** Finishes the progress meter and extracts attachment metadata from the completion reply. */
     private Uploaded completedUpload(JsonNode done,Meter meter){meter.finish();var duration=done.get("durationMs");return new Uploaded(done.path("attachmentId").asLong(),done.path("fileName").asText(),done.path("size").asLong(),done.path("sha256").asText(),duration==null||duration.isNull()?null:duration.asInt());}
-    /** Only an automatic reconnection of the same ChatService can resume. Explicit logout/cancel stops it. */
+    /** Waits for service to replace previousLink within the same login. Logout or cancellation prevents
+     * resumption. */
     private boolean awaitReconnect(ChatService service,long login,long previousLink)throws InterruptedException{
         long until=System.nanoTime()+TimeUnit.SECONDS.toNanos(100);
         while(!cancelled&&System.nanoTime()<until){
@@ -173,6 +179,7 @@ public final class FileTransfer<T> {
         final long bytes;
         CompletableFuture<Frame> reply;
 
+        /** Starts the send operation and retains the byte count for progress accounting. */
         Pending(Callable<CompletableFuture<Frame>> send, long bytes) throws Exception {
             this.send = send;
             this.bytes = bytes;
@@ -180,6 +187,7 @@ public final class FileTransfer<T> {
         }
     }
 
+    /** Reads part of uploadId from channel using partBytes and total size and submits it through service. */
     private Pending sendPart(ChatService service, FileChannel channel, long uploadId, int part, int partBytes, long size)
             throws Exception {
         int length = (int) Math.min(partBytes, size - (long) part * partBytes);
@@ -194,6 +202,7 @@ public final class FileTransfer<T> {
         return new Pending(() -> slotted(service, Frame.FILE_PART, frame, Frame.OK), length);
     }
 
+    /** Waits for the pending part, retrying eligible failures through service before advancing meter. */
     private void settle(ChatService service, Pending pending, Meter meter) throws Exception {
         for (int attempt = 1; ; attempt++) {
             try {
@@ -211,11 +220,14 @@ public final class FileTransfer<T> {
 
     // ---------------------------------------------------------------- download
 
-    /** FILE_DOWNLOAD_OPEN and then the chunks into {@code target}; the SHA-256 is checked before the move. */
+    /** Downloads attachmentId through service with progress reports and verifies SHA-256 before moving the file to
+     * target. */
     public static FileTransfer<Path> download(ChatService service, long attachmentId, Path target, Progress progress) {
         return new FileTransfer<>(service, "file-download-" + service.name(),
                 transfer -> transfer.fetch(service, attachmentId, target, progress, null, null));
     }
+    /** Starts a download of attachmentId to target through service, checking expected size and SHA-256 while
+     * reporting progress. */
     public static FileTransfer<Path> download(ChatService service, long attachmentId, Path target, Progress progress, long expectedSize, String expectedSha256) {
         return new FileTransfer<>(service, "file-download-" + service.name(),
                 transfer -> transfer.fetch(service, attachmentId, target, progress, expectedSize, expectedSha256));
@@ -229,16 +241,20 @@ public final class FileTransfer<T> {
         }));
     }
 
+    /** Builds the download metadata request for attachmentId. */
     private static ObjectNode open(long attachmentId) {
         return JsonCodec.object("FILE_DOWNLOAD_OPEN").put("attachmentId", attachmentId);
     }
 
+    /** Checks the download reply type and extracts remote file metadata. */
     private static Remote remote(JsonNode reply) throws IOException {
         if (!"FILE_DOWNLOAD_READY".equals(reply.path("type").asText())) throw new IOException("Unexpected reply");
         return new Remote(reply.path("attachmentId").asLong(), reply.path("fileName").asText(),
                 reply.path("contentType").asText(), reply.path("size").asLong(), reply.path("sha256").asText());
     }
 
+    /** Fetches attachmentId via service, verifies expected size and digest, reports progress and publishes the
+     * file at target. */
     private Path fetch(ChatService service, long attachmentId, Path target, Progress progress, Long expectedSize, String expectedSha256) throws Exception {
         final long login=service.loginGeneration();
         if (service.maxFileBytes() <= 0) throw new ChatService.LocalReject("The server does not send files");
@@ -302,6 +318,7 @@ public final class FileTransfer<T> {
         }
     }
 
+    /** Waits for the pending chunk reply and retries recoverable failures through service. */
     private byte[] chunk(ChatService service, Pending pending) throws Exception {
         for (int attempt = 1; ; attempt++) {
             try { return pending.reply.get().body(); }
@@ -314,6 +331,7 @@ public final class FileTransfer<T> {
         }
     }
 
+    /** Moves the source file to its destination, replacing the target atomically when supported. */
     private static void move(Path from, Path to) throws IOException {
         try { Files.move(from, to, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE); }
         catch (AtomicMoveNotSupportedException otherDisk) { Files.move(from, to, StandardCopyOption.REPLACE_EXISTING); }
@@ -321,7 +339,7 @@ public final class FileTransfer<T> {
 
     // ---------------------------------------------------------------- shared
 
-    /** Sends one file request inside the account's shared slots; the slot is free again with the reply. */
+    /** Sends type and body through a shared service slot and releases it after the expected reply or a failure. */
     private CompletableFuture<Frame> slotted(ChatService service, int type, byte[] body, int expected)
             throws InterruptedException {
         if (cancelled) throw new InterruptedException("cancelled");
@@ -332,11 +350,13 @@ public final class FileTransfer<T> {
         return reply.whenComplete((frame, failure) -> service.fileSlots.release());
     }
 
+    /** Sends the upload start request through service after checking for cancellation. */
     private JsonNode startReply(ChatService service,ObjectNode request)throws Exception{
         if(cancelled)throw new InterruptedException("cancelled");JsonNode response;
         try{response=service.requestJson(request).get();}catch(ExecutionException failed){throw asException(unwrap(failed));}
         if(!Set.of("FILE_UPLOAD_READY","FILE_UPLOAD_DONE").contains(response.path("type").asText()))throw new IOException("Unexpected upload start reply");return response;
     }
+    /** Submits request through service and validates the expected JSON response type. */
     private JsonNode json(ChatService service, ObjectNode request, String expected) throws Exception {
         if (cancelled) throw new InterruptedException("cancelled");
         JsonNode reply;
@@ -346,9 +366,12 @@ public final class FileTransfer<T> {
         return reply;
     }
 
-    private interface Step<V> { V call() throws Exception; }
+    private interface Step<V> {
+        /** Executes one transfer step and returns its result to the retry loop. */
+        V call() throws Exception; }
 
-    /** A few attempts for refusals that did nothing (BUSY, full outbox) and, if {@code idempotent}, lost replies. */
+    /** Retries a refused step through service within the attempt limit. Lost replies qualify only for idempotent
+     * steps. */
     private <V> V retry(ChatService service, Step<V> step, boolean idempotent) throws Exception {
         for (int attempt = 1; ; attempt++) {
             try { return step.call(); }
@@ -360,6 +383,7 @@ public final class FileTransfer<T> {
         }
     }
 
+    /** Checks the service state, failure type and operation idempotence before retrying. */
     private static boolean retryable(ChatService service, Throwable failure, boolean idempotent) {
         if (service.state() != ChatService.State.ONLINE) return false;
         if (failure instanceof ChatService.ServerError error) return "BUSY".equals(error.code());
@@ -368,6 +392,7 @@ public final class FileTransfer<T> {
         return idempotent && failure instanceof ChatService.UnknownOutcome;
     }
 
+    /** Delays the next attempt according to its number, respecting cancellation. */
     private void pause(int attempt) throws InterruptedException {
         if (cancelled) throw new InterruptedException("cancelled");
         Thread.sleep(RETRY_PAUSE_MS * attempt);
@@ -380,11 +405,13 @@ public final class FileTransfer<T> {
         final long total;
         long done, last;
 
+        /** Tracks total bytes and dispatches progress through service. */
         Meter(ChatService service, Progress progress, long total) {
             this.service = service; this.progress = progress; this.total = total;
             report();
         }
 
+        /** Adds transferred bytes and throttles intermediate progress reports. */
         void add(long bytes) {
             boolean firstPart = done == 0;
             done += bytes;
@@ -393,8 +420,10 @@ public final class FileTransfer<T> {
             if ((firstPart && done < total) || now - last >= TimeUnit.MILLISECONDS.toNanos(PROGRESS_EVERY_MS)) report();
         }
 
+        /** Advances progress to the total and emits the final report. */
         void finish() { done = total; report(); }
 
+        /** Posts a progress update when a callback is present and the transfer remains active. */
         private void report() {
             last = System.nanoTime();
             if (progress == null || cancelled) return;
@@ -416,6 +445,7 @@ public final class FileTransfer<T> {
                 ? type : "application/octet-stream";
     }
 
+    /** Infers the content type from the extension of name. */
     private static String guess(String name) {
         int dot = name.lastIndexOf('.');
         return switch (dot < 0 ? "" : name.substring(dot + 1)) {
@@ -432,6 +462,7 @@ public final class FileTransfer<T> {
         };
     }
 
+    /** Computes a streaming SHA-256 digest of file. */
     public static String sha256(Path file) throws IOException {
         try (InputStream in = Files.newInputStream(file)) {
             var digest = MessageDigest.getInstance("SHA-256");
@@ -443,10 +474,12 @@ public final class FileTransfer<T> {
         }
     }
 
+    /** Returns failure as an exception, wrapping other throwable types when necessary. */
     private static Exception asException(Throwable failure) {
         return failure instanceof Exception exception ? exception : new ExecutionException(failure);
     }
 
+    /** Removes asynchronous exception wrappers from error. */
     private static Throwable unwrap(Throwable error) {
         Throwable current = error;
         while ((current instanceof CompletionException || current instanceof ExecutionException)

@@ -35,6 +35,7 @@ public final class PresenceDemo {
     private static final String PASSWORD = "presence-test-password-2026";
     private static int checks;
 
+    /** Counts a successful check or fails with reason when ok is false. */
     private static void check(boolean ok, String reason) {
         if (!ok) throw new AssertionError(reason);
         checks++;
@@ -47,6 +48,7 @@ public final class PresenceDemo {
         final BlockingQueue<JsonNode> events = new LinkedBlockingQueue<>();
         JsonNode hello;
 
+        /** Opens a named test connection to the local TLS port. */
         Client(int port, String name) throws Exception {
             this.name = name;
             conn = new ChatConnection("localhost", port, new DemoKeys().clientContext(true), e -> {}, e -> {
@@ -54,6 +56,7 @@ public final class PresenceDemo {
             });
         }
 
+        /** Optionally creates the account before signing in. */
         Client login(boolean create) throws Exception {
             if (create) check(conn.request(REGISTER, new Named(name, bytes(PASSWORD)).pack()).type() == OK, "register " + name);
             check(conn.request(PASSWORD_AUTH, new Named(name, bytes(PASSWORD)).pack()).type() == OK, "auth " + name);
@@ -62,12 +65,14 @@ public final class PresenceDemo {
             return this;
         }
 
+        /** Sends request n and returns the decoded JSON reply. */
         JsonNode op(ObjectNode n) throws Exception {
             Frame response = conn.request(JSON, JsonCodec.encode(n));
             if (response.type() != DATA) throw new AssertionError(name + " " + n.path("type").asText() + ": " + text(response.body()));
             return JsonCodec.parse(response.body());
         }
 
+        /** Checks that the server rejects request n with code. */
         void denied(ObjectNode n, String code) throws Exception {
             Frame response = conn.request(JSON, JsonCodec.encode(n));
             check(response.type() == ERROR && text(response.body()).equals(code),
@@ -84,7 +89,7 @@ public final class PresenceDemo {
             throw new AssertionError(name + ": missing " + type + " — " + what);
         }
 
-        /** No matching event within {@code millis}. */
+        /** Checks that no event of type satisfies match within millis and uses what to label a failure. */
         void none(String type, Predicate<JsonNode> match, long millis, String what) throws Exception {
             long end = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(millis);
             while (System.nanoTime() < end) {
@@ -95,55 +100,70 @@ public final class PresenceDemo {
             checks++;
         }
 
+        /** Looks up user in the presence list visible to this client. */
         JsonNode presenceOf(String user) throws Exception {
             for (var item : op(JsonCodec.object("PRESENCE_LIST")).path("items")) if (item.path("username").asText().equals(user)) return item;
             return null;
         }
 
+        /** Requests a manual presence change to state. */
         JsonNode set(String state) throws Exception { return op(JsonCodec.object("PRESENCE_SET").put("state", state)).path("presence"); }
+        /** Submits state as an automatic presence transition. */
         JsonNode auto(String state) throws Exception { return op(JsonCodec.object("PRESENCE_SET").put("state", state).put("auto", true)).path("presence"); }
 
+        /** Sends text to chat with a fresh client message identifier. */
         long send(long chat, String text) throws Exception {
             return op(JsonCodec.object("MESSAGE_SEND").put("chatId", chat).put("clientMessageId", UUID.randomUUID().toString())
                     .put("content", text)).path("message").path("messageId").asLong();
         }
 
+        /** Finds chatId in the client's chat list. */
         JsonNode chat(long chatId) throws Exception {
             for (var item : op(JsonCodec.object("CHAT_LIST")).path("items")) if (item.path("id").asLong() == chatId) return item;
             throw new AssertionError(name + ": chat " + chatId + " not listed");
         }
 
+        /** Fetches the account's stored settings. */
         JsonNode settings() throws Exception { return op(JsonCodec.object("SETTINGS_GET")).path("settings"); }
 
+        /** Saves settings and returns the server's normalized preferences. */
         JsonNode save(AccountSettings settings) throws Exception { return op(request(settings)).path("settings"); }
 
+        /** Closes the test connection. */
         public void close() { conn.close(); }
     }
 
+    /** Encodes settings as a request to update account preferences. */
     static ObjectNode request(AccountSettings settings) {
         var n = (ObjectNode) JsonCodec.tree(settings);
         return n.put("type", "SETTINGS_SET");
     }
 
+    /** Builds test preferences from the away delay, preview flag, quiet hours, font size and changed notification
+     * rules. */
     static AccountSettings settings(int away, boolean preview, String from, String to, int font, AccountSettings.Setting... changed) {
         var all = new AccountSettings(away, preview, from, to, font, AccountSettings.defaults().notifications());
         for (var setting : changed) all = all.with(setting);
         return all;
     }
 
+    /** Creates a rule for type with enabled, sound and visual flags. */
     static AccountSettings.Setting setting(String type, boolean enabled, boolean sound, boolean visual) {
         return new AccountSettings.Setting(type, enabled, sound, visual);
     }
 
+    /** Checks whether event e reports the expected user and presence state. */
     static boolean is(JsonNode e, String user, String state) {
         var p = e.path("presence");
         return p.path("username").asText().equals(user) && p.path("state").asText().equals(state);
     }
 
+    /** Builds a notification filter for the supplied type and actor. */
     static Predicate<JsonNode> note(String type, String actor) {
         return e -> e.path("notification").path("type").asText().equals(type) && e.path("notification").path("actor").asText().equals(actor);
     }
 
+    /** Runs presence and notification scenarios when the test database is configured. */
     public static void main(String[] args) throws Exception {
         var config = DbConfig.fromEnvironment(DbConfig.TESTS);
         if (config.isEmpty()) { System.out.println("SKIP presence checks: PMS_TEST_DB_* absent"); return; }
@@ -165,6 +185,7 @@ public final class PresenceDemo {
         }
     }
 
+    /** Tests account visibility, status and alerts using db and the supplied storage folder. */
     private static void run(DbConfig db, Path folder) throws Exception {
         String suffix = UUID.randomUUID().toString().substring(0, 8);
         String a = "p10a_" + suffix, b = "p10b_" + suffix, c = "p10c_" + suffix, d = "p10d_" + suffix, e = "p10e_" + suffix;
@@ -404,6 +425,7 @@ public final class PresenceDemo {
             SSLContextHolder tls = new SSLContextHolder();
             try (var service = new ChatService("localhost", server.port(), e, tls::get, () -> { throw new IllegalStateException("password login"); },
                     Runnable::run, new ChatService.Listener() {
+                        /** Adds each observed presence update to the test probe. */
                         @Override public void presenceChanged(Presence presence) { probe.add(presence); }
                     }, true)) {
                 service.connect(PASSWORD.getBytes(java.nio.charset.StandardCharsets.UTF_8), true).get(10, TimeUnit.SECONDS);
@@ -482,17 +504,20 @@ public final class PresenceDemo {
     /** Builds the TLS context once (the client trust store in .local/tls). */
     private static final class SSLContextHolder {
         private javax.net.ssl.SSLContext context;
+        /** Lazily creates and reuses the demo client TLS context. */
         synchronized javax.net.ssl.SSLContext get() throws Exception {
             if (context == null) context = new DemoKeys().clientContext(true);
             return context;
         }
     }
 
+    /** Updates profile visibility through the supplied client. */
     private static void profile(Client client, String visibility) throws Exception {
         client.op(JsonCodec.object("PROFILE_UPDATE").put("firstName", "").put("lastName", "").put("email", "")
                 .put("birthDate", "").put("about", "").put("visibility", visibility));
     }
 
+    /** Executes sql against db with the supplied user as a bound parameter. */
     private static void update(DbConfig db, String sql, String user) throws Exception {
         try (var c = DriverManager.getConnection(db.url(), db.user(), db.password()); var q = c.prepareStatement(sql)) {
             q.setString(1, user);

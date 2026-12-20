@@ -20,12 +20,11 @@ public final class Wav {
     /** What the header says. {@code dataBytes} is the size of the audio samples. */
     public record Info(int sampleRate, int channels, int bits, long dataBytes, int durationMs, String codec) {}
 
+    /** Prevents construction of this WAV format utility. */
     private Wav() {}
 
-    /**
-     * Parses the RIFF/WAVE header from the first bytes of a file of {@code fileSize} bytes.
-     * Accepts only PCM, 8 or 16 bits, 1 or 2 channels, 8–192 kHz, 1 ms to 15 minutes of audio.
-     */
+    /** Parses head against the declared file size and validates mono or stereo PCM with 8 or 16 bits, 8 to 192 kHz
+     * and a duration from 1 ms to 15 minutes. */
     public static Info parse(byte[] head, long fileSize) throws IOException {
         var in = ByteBuffer.wrap(head).order(ByteOrder.LITTLE_ENDIAN);
         if (head.length < 12 || in.getInt(0) != 0x46464952 || in.getInt(8) != 0x45564157)   // "RIFF", "WAVE"
@@ -56,7 +55,8 @@ public final class Wav {
         throw new IOException("No audio data in the first " + HEADER_LIMIT + " bytes");
     }
 
-    /** A complete WAV file: 44-byte header plus 16-bit little-endian PCM samples. */
+    /** Wraps 16-bit little-endian PCM samples in a 44-byte WAV header using the supplied sample rate and channel
+     * count. */
     public static byte[] pcm16(byte[] samples, int sampleRate, int channels) {
         var out = ByteBuffer.allocate(44 + samples.length).order(ByteOrder.LITTLE_ENDIAN);
         out.putInt(0x46464952).putInt(36 + samples.length).putInt(0x45564157);

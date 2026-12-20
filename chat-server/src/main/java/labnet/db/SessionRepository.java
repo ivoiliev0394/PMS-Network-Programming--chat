@@ -6,6 +6,7 @@ import java.util.UUID;
 
 /** Table {@code sessions}: one row per authenticated connection. */
 public final class SessionRepository {
+    /** Inserts session with userId, remoteAddress and transport using the supplied connection. */
     public void open(Connection connection, UUID session, long userId, String remoteAddress, String transport)
             throws SQLException {
         try (var insert = connection.prepareStatement(
@@ -18,7 +19,7 @@ public final class SessionRepository {
         }
     }
 
-    /** Ends a session once; a second call changes nothing. */
+    /** Records the close reason for session on connection only once, leaving an already closed session unchanged. */
     public int close(Connection connection, UUID session, String reason) throws SQLException {
         try (var update = connection.prepareStatement("""
                 UPDATE sessions SET ended_at = GREATEST(now(), started_at), end_reason = ?
@@ -29,7 +30,7 @@ public final class SessionRepository {
         }
     }
 
-    /** At start: sessions left open by a server that stopped without closing them. */
+    /** Uses connection to close sessions left open after a server interruption, recording reason for each. */
     public int closeDangling(Connection connection, String reason) throws SQLException {
         try (var update = connection.prepareStatement("""
                 UPDATE sessions SET ended_at = GREATEST(now(), started_at), end_reason = ?

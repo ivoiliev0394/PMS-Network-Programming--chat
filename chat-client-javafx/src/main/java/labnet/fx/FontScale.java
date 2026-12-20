@@ -33,6 +33,7 @@ final class FontScale {
 
     private record Rule(String selectors, double size) {}
 
+    /** Prevents construction of this font scaling utility. */
     private FontScale() {}
 
     /** The theme plus the current size override, for a dialog or pop-up. */
@@ -47,6 +48,7 @@ final class FontScale {
         style(scene);
     }
 
+    /** Replaces outdated font overrides in sheets and ensures the base styles are present. */
     private static void apply(List<String> sheets) {
         sheets.removeIf(sheet -> sheet.startsWith(DATA) && !sheet.equals(current));   // an older size
         if (!sheets.contains(BASE)) sheets.add(BASE);
@@ -64,6 +66,7 @@ final class FontScale {
         return DATA + Base64.getEncoder().encodeToString(css.toString().getBytes(StandardCharsets.UTF_8));
     }
 
+    /** Reads the base stylesheet and extracts the font rules used to build size overrides. */
     private static List<Rule> parse() {
         String css;
         try (InputStream in = Objects.requireNonNull(FontScale.class.getResourceAsStream("style.css"))) {

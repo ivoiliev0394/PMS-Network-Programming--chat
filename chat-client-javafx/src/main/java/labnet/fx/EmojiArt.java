@@ -13,6 +13,7 @@ final class EmojiArt {
     private static final Set<Integer> DEFAULT = defaults();
     private static final Map<Integer,Image> PAGES = new HashMap<>();
 
+    /** Loads the bundled emoji index mapping sequences to sprite positions. */
     private static Map<String,Integer> load() {
         var index = new HashMap<String,Integer>();
         try (var in = EmojiArt.class.getResourceAsStream("emoji/index.txt")) {
@@ -30,6 +31,7 @@ final class EmojiArt {
         }
         return Map.copyOf(index);
     }
+    /** Loads code points that use emoji presentation by default. */
     private static Set<Integer> defaults() {
         var result=new HashSet<Integer>();
         try(var in=EmojiArt.class.getResourceAsStream("emoji/default.txt")) {
@@ -41,6 +43,7 @@ final class EmojiArt {
         return Set.copyOf(result);
     }
 
+    /** Looks up a grapheme cluster while respecting explicit text presentation. */
     private static Integer index(String cluster) {
         if (cluster.indexOf('\uFE0E')>=0) return null;  // explicit text presentation
         int cp=cluster.codePointAt(0);
@@ -48,8 +51,10 @@ final class EmojiArt {
         if (cluster.codePointCount(0,cluster.length())==1 && cp<0x1F000 && !DEFAULT.contains(cp)) return null;
         return INDEX.get(cluster.replace("\uFE0F",""));
     }
+    /** Checks whether the bundled artwork covers the supplied cluster. */
     static boolean supports(String cluster) { return !cluster.isEmpty() && index(cluster)!=null; }
 
+    /** Builds a sized image view for cluster or returns null when no sprite exists. */
     static ImageView icon(String cluster,double size) {
         Integer i=index(cluster);
         if(i==null)return null;

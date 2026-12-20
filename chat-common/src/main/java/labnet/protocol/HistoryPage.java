@@ -7,6 +7,7 @@ import java.util.List;
  * {@code beforeMessageId} = the id of the first message of this page.
  */
 public record HistoryPage(List<ChatMessage> messages, boolean hasMore) {
+    /** Copies the messages into an immutable page and retains the hasMore flag for pagination. */
     public HistoryPage {
         messages = List.copyOf(messages);
     }

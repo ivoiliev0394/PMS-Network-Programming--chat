@@ -28,6 +28,7 @@ import static labnet.Frame.*;
 public final class StorePipelineDemo {
     private static final DemoKeys keys = new DemoKeys();
 
+    /** Fails the pipeline scenario with label when condition is false. */
     private static void check(boolean condition, String label) {
         if (!condition) throw new AssertionError(label);
     }
@@ -39,17 +40,20 @@ public final class StorePipelineDemo {
         final BlockingQueue<ChatConnection.Message> events = new LinkedBlockingQueue<>();
         final BlockingQueue<JsonNode> jsonEvents = new LinkedBlockingQueue<>();
 
+        /** Connects the named client to the local port using tls. */
         Client(String name, int port, SSLContext tls) throws Exception {
             this.name = name;
             connection = new ChatConnection("localhost", port, tls, events::add, body -> jsonEvents.add(parse(body)));
             reply(request(AUTH, new Named(name, keys.token(name)).pack()), OK, "");
         }
 
+        /** Logs in with the test client's name and checks the reply. */
         Client login() throws Exception {
             reply(request(LOGIN, bytes(name)), OK, "");
             return this;
         }
 
+        /** Sends type and body over the test connection and waits for a response. */
         Frame request(int type, byte[] body) throws Exception { return connection.request(type, body); }
 
         /** A JSON request that must succeed: returns the DATA body as JSON. */
@@ -66,6 +70,7 @@ public final class StorePipelineDemo {
             return text(reply.body());
         }
 
+        /** Checks that the next message matches author and text. */
         void expect(String author, String text) throws InterruptedException {
             var wanted = new ChatConnection.Message(author, text);
             var seen = events.poll(3, TimeUnit.SECONDS);
@@ -75,14 +80,17 @@ public final class StorePipelineDemo {
         /** Every event sent before this round trip has arrived. */
         void barrier() throws Exception { reply(request(PING, EMPTY), OK, ""); }
 
+        /** Closes the pipeline test connection. */
         @Override public void close() { connection.close(); }
     }
 
+    /** Parses the UTF-8 reply body as JSON for assertions. */
     private static JsonNode parse(String body) {
         try { return JsonCodec.parse(bytes(body)); }
         catch (IOException malformed) { throw new UncheckedIOException(malformed); }
     }
 
+    /** Checks frame type and decoded payload against the expected text. */
     private static void reply(Frame frame, int type, String text) throws IOException {
         check(frame.type() == type && text(frame.body()).equals(text),
                 "expected " + type + " " + text + ", got " + frame.type() + " " + text(frame.body()));
@@ -100,6 +108,7 @@ public final class StorePipelineDemo {
         return replies;
     }
 
+    /** Runs local checks for store latency, ordering, failures and protocol compatibility. */
     public static void main(String[] args) throws Exception {
         SSLContext tls;
         try (var server = new ChatServer(0, 0)) {
@@ -117,6 +126,7 @@ public final class StorePipelineDemo {
         twentyClients(tls);
     }
 
+    /** Delays server storage and checks that ana, boris and iva can still exchange unrelated traffic. */
     private static void slowStoreKeepsSelectorFree(ChatServer server, Client ana, Client boris, Client iva) throws Exception {
         ConsoleIO.line("\npipe01. /db-delay 200: BROADCAST waits for the store, PING from another client does not");
         server.console("/db-delay 200");
@@ -137,6 +147,7 @@ public final class StorePipelineDemo {
         System.out.println("PASS pipe01");
     }
 
+    /** Checks that boris and iva see messages from ana in their original order. */
     private static void orderFromOneSender(Client ana, Client boris, Client iva) throws Exception {
         ConsoleIO.line("\npipe02. 20 messages from one sender: same order for everyone and in the stored history");
         var bodies = new ArrayList<byte[]>();
@@ -158,6 +169,7 @@ public final class StorePipelineDemo {
         System.out.println("PASS pipe02");
     }
 
+    /** Injects store delays and failures on server and checks the responses observed by ana, boris and iva. */
     private static void expiredBusyFailed(ChatServer server, Client ana, Client boris, Client iva) throws Exception {
         ConsoleIO.line("\npipe03. EXPIRED after 500 ms in the queue, BUSY when the queue is full, FAILED on an exception");
         server.console("/db-delay 350");
@@ -215,6 +227,7 @@ public final class StorePipelineDemo {
         System.out.println("PASS pipe03");
     }
 
+    /** Waits for future and returns its storage error code or OK on success. */
     private static String codeOf(CompletableFuture<?> future) throws InterruptedException {
         try {
             future.get(5, TimeUnit.SECONDS);
@@ -226,6 +239,7 @@ public final class StorePipelineDemo {
         }
     }
 
+    /** Checks protocol version two at the TLS port alongside the existing clients ana and boris. */
     private static void protocolTwo(int port, SSLContext tls, Client ana, Client boris) throws Exception {
         ConsoleIO.line("\npipe04. Protocol v2 on the memory store: HELLO, MESSAGE events, HISTORY pages, validation");
         try (var bench = new Client("bench1", port, tls)) {

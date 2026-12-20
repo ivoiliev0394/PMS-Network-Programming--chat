@@ -9,16 +9,20 @@ import java.util.*;
 public final class PasswordHasher {
     private static final int ITERATIONS = 600_000;
     private static final SecureRandom RANDOM = new SecureRandom();
+    /** Prevents construction of this password hashing utility. */
     private PasswordHasher() {}
+    /** Checks that the supplied password contains between 12 and 128 characters. */
     public static boolean valid(char[] password) {
         return password != null && password.length >= 12 && password.length <= 128;
     }
+    /** Validates password and produces an encoded salted password hash. */
     public static String hash(char[] password) {
         if (!valid(password)) throw new IllegalArgumentException("PASSWORD_POLICY");
         byte[] salt = new byte[16]; RANDOM.nextBytes(salt);
         return "pbkdf2-sha256$" + ITERATIONS + "$" + Base64.getEncoder().encodeToString(salt)
             + "$" + Base64.getEncoder().encodeToString(derive(password, salt, ITERATIONS));
     }
+    /** Checks password against the encoded stored hash and rejects malformed input. */
     public static boolean verify(char[] password, String encoded) {
         if (!valid(password)) return false;
         try {
@@ -34,6 +38,7 @@ public final class PasswordHasher {
             finally { Arrays.fill(actual, (byte)0); }
         } catch (IllegalArgumentException invalid) { return false; }
     }
+    /** Derives password bytes from the supplied salt and iteration count. */
     private static byte[] derive(char[] password, byte[] salt, int iterations) {
         PBEKeySpec spec = new PBEKeySpec(password, salt, iterations, 256);
         try { return SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256").generateSecret(spec).getEncoded(); }

@@ -17,25 +17,31 @@ import java.util.Optional;
 final class AuthDialog {
     record Credentials(String username, byte[] password) {}
 
+    /** Prevents construction of this credentials dialog utility. */
     private AuthDialog() {}
 
+    /** Opens login under owner with a suggested username, optionally locking the name field. */
     static Optional<Credentials> login(Window owner, String username, boolean fixedName) {
         return login(owner, username, fixedName, null);
     }
 
-    /** {@code problem}: why the previous attempt failed (shown in the form), or null. */
+    /** Opens login under owner with username and the optional problem from a previous attempt. The fixedName flag
+     * prevents changing the account. */
     static Optional<Credentials> login(Window owner, String username, boolean fixedName, String problem) {
         return show(owner, false, username, fixedName, problem);
     }
 
+    /** Opens a blank registration dialog attached to owner. */
     static Optional<Credentials> register(Window owner) {
         return register(owner, "", null);
     }
 
+    /** Reopens registration under owner with the previous username and any validation problem. */
     static Optional<Credentials> register(Window owner, String username, String problem) {
         return show(owner, true, username, false, problem);
     }
 
+    /** Builds the login or registration form under owner with the initial name, edit lock and any prior error. */
     private static Optional<Credentials> show(Window owner, boolean register, String initial, boolean fixedName, String failed) {
         Dialog<Credentials> dialog = new Dialog<>();
         dialog.initOwner(owner);
@@ -124,6 +130,7 @@ final class AuthDialog {
         finally { password.clear(); confirm.clear(); }
     }
 
+    /** Pairs the caption with its input control for focus and accessibility. */
     private static VBox field(String caption, TextField control) {
         var label = new Label(caption); label.setLabelFor(control); label.getStyleClass().add("auth-field-label");
         control.setMaxWidth(Double.MAX_VALUE);

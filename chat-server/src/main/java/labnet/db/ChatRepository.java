@@ -18,6 +18,7 @@ public final class ChatRepository {
         }
     }
 
+    /** Adds userId to chatId with the given role using the caller's connection. */
     public void join(Connection connection, long chatId, long userId, String role) throws SQLException {
         try (var insert = connection.prepareStatement("""
                 INSERT INTO chat_members (chat_id, user_id, role) VALUES (?, ?, ?)
@@ -29,11 +30,8 @@ public final class ChatRepository {
         }
     }
 
-    /**
-     * The private chat of two users, created with both members on first use. The pair is stored ordered
-     * (low, high) under a UNIQUE constraint, and the insert uses ON CONFLICT, so concurrent first messages
-     * end up in the same chat.
-     */
+    /** Finds or creates the private conversation for userA and userB on connection. The unique ordered pair and
+     * conflict handling keep concurrent first messages in one chat. */
     public long findOrCreatePrivate(Connection connection, long userA, long userB) throws SQLException {
         long low = Math.min(userA, userB), high = Math.max(userA, userB);
         Long existing = findPrivate(connection, low, high);
@@ -55,6 +53,7 @@ public final class ChatRepository {
         }
     }
 
+    /** Finds the private chat for the ordered user IDs low and high on the supplied connection. */
     private Long findPrivate(Connection connection, long low, long high) throws SQLException {
         try (var query = connection.prepareStatement(
                 "SELECT id FROM chats WHERE private_low = ? AND private_high = ?")) {
@@ -66,6 +65,7 @@ public final class ChatRepository {
         }
     }
 
+    /** Checks membership of userId in chatId using the supplied connection. */
     public boolean isMember(Connection connection, long chatId, long userId) throws SQLException {
         try (var query = connection.prepareStatement(
                 "SELECT 1 FROM chat_members WHERE chat_id = ? AND user_id = ?")) {

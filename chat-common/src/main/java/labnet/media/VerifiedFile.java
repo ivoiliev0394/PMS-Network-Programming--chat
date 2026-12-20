@@ -8,7 +8,9 @@ import java.time.*;
 
 /** Local media copies: verify the exact bytes that are copied, not just the source size. */
 public final class VerifiedFile {
+    /** Prevents construction of this file verification utility. */
     private VerifiedFile() {}
+    /** Checks file against the expected byte size and SHA-256 digest. */
     public static boolean matches(Path file, long size, String sha256) {
         try {
             if (Files.size(file) != size) return false;
@@ -19,6 +21,7 @@ public final class VerifiedFile {
             }
         } catch (IOException missing) { return false; }
     }
+    /** Copies source to target through a temporary file and checks size and digest before publishing it. */
     public static void copy(Path source, Path target, long size, String sha256) throws IOException {
         Path destination = target.toAbsolutePath(); Files.createDirectories(destination.getParent());
         Path temporary = Files.createTempFile(destination.getParent(), ".pms-save-", ".part");
@@ -35,11 +38,13 @@ public final class VerifiedFile {
             catch (AtomicMoveNotSupportedException fallback) { Files.move(temporary, destination, StandardCopyOption.REPLACE_EXISTING); }
         } finally { Files.deleteIfExists(temporary); }
     }
+    /** Creates a fresh SHA-256 digest for streaming file verification. */
     private static MessageDigest digest() {
         try { return MessageDigest.getInstance("SHA-256"); }
         catch (NoSuchAlgorithmException impossible) { throw new IllegalStateException(impossible); }
     }
-    /** Only generated cache files under a single authenticated scope. No recursive deletion, no exports. */
+    /** Deletes old generated files matching extension and olderThan in the account cache folder without descending
+     * into subdirectories. */
     public static void prune(Path folder, String extension, Instant olderThan) throws IOException {
         if (!Files.isDirectory(folder, LinkOption.NOFOLLOW_LINKS)) return;
         try (var files = Files.list(folder)) {

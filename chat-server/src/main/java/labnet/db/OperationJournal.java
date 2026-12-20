@@ -10,17 +10,23 @@ import java.security.MessageDigest;
 import static labnet.db.ConversationRepository.*;
 /** All writes and the reply receipt run in the same PostgreSQL transaction. No secrets/media payloads in the journal. */
 public final class OperationJournal {
-    @FunctionalInterface public interface Work { Result run(JsonNode n)throws SQLException; }
+    @FunctionalInterface public interface Work {
+        /** Performs the requested mutation represented by node n. */
+        Result run(JsonNode n)throws SQLException; }
+    /** Prevents construction of this operation journal utility. */
     private OperationJournal(){}
+    /** Normalizes JSON node n recursively so object key order is stable. */
     private static Object canonical(JsonNode n){
         if(n.isObject()){var sorted=new TreeMap<String,Object>();n.fields().forEachRemaining(e->sorted.put(e.getKey(),canonical(e.getValue())));return sorted;}
         if(n.isArray()){var values=new ArrayList<Object>();n.forEach(v->values.add(canonical(v)));return values;}
         return n;
     }
+    /** Hashes the normalized request n to identify reuse of an operation ID with different data. */
     public static String fingerprint(JsonNode n){
         try{return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(JsonCodec.encode(canonical(n))));}
         catch(java.security.GeneralSecurityException impossible){throw new IllegalStateException(impossible);}
     }
+    /** Runs work for username's request on c or returns the recorded reply for a matching retry. */
     public static Result execute(Connection c,String username,JsonNode request,Work work)throws SQLException{
         String type=request.path("type").asText();long me=user(c,username);
         if("SYNC_EVENTS".equals(type))return Result.of(sync(c,me,request),List.of());
@@ -59,9 +65,11 @@ public final class OperationJournal {
               (SELECT id FROM account_events WHERE user_id=(SELECT id FROM users WHERE username=?) ORDER BY id DESC OFFSET 4095 LIMIT 1),0)
             """,username,username);
     }
+    /** Records presence changes on c for the distinct recipients of events. */
     public static List<Directed> journalPresence(Connection c,List<Directed> events)throws SQLException{
         for(String target:events.stream().map(Directed::recipient).distinct().toList())append(c,target,"PRESENCE_CHANGED");return events;
     }
+    /** Reads a checkpoint or a page of changes for user me from c according to request n. */
     private static ObjectNode sync(Connection c,long me,JsonNode n)throws SQLException{
         fields(n,"afterEventId","checkpoint");require(!n.has("checkpoint")||n.path("checkpoint").isBoolean(),"BAD_PAYLOAD");
         long latest=scalar(c,"SELECT coalesce(max(id),0) FROM account_events WHERE user_id=?",me);

@@ -24,6 +24,8 @@ import java.util.concurrent.CompletableFuture;
 
 /** Account-bound, on-demand photo management. No local paths are sent to the server. */
 final class ChatPhotoDialog {
+    /** Opens a portrait dialog under owner for username or a positive group chat ID. The edit flag enables changes
+     * through account. */
     static void show(AccountContext account, Window owner, String username, long chat, boolean edit) {
         boolean group=chat>0;
         var d=new Dialog<Void>(); d.initOwner(owner); d.setTitle(group?"Group photo":"Profile photo"); d.setResizable(true);

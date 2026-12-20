@@ -26,6 +26,7 @@ public final class ClientServiceDemo {
     private static final String UI_THREAD = "fake-fx";
     private static final DemoKeys keys = new DemoKeys();
 
+    /** Fails the scenario with label when the condition is false. */
     private static void check(boolean condition, String label) {
         if (!condition) throw new AssertionError(label);
     }
@@ -39,18 +40,22 @@ public final class ClientServiceDemo {
         final BlockingQueue<State> states = new LinkedBlockingQueue<>();
         final Set<String> threads = ConcurrentHashMap.newKeySet();
 
+        /** Creates an event probe for the named test account. */
         Probe(String name) { this.name = name; }
 
+        /** Captures the callback thread and connection state for each transition, including failures. */
         @Override public void stateChanged(State state, Throwable cause) {
             threads.add(Thread.currentThread().getName());
             states.add(state);
         }
 
+        /** Records the callback thread and queues the incoming binary message. */
         @Override public void message(ChatConnection.Message message) {
             threads.add(Thread.currentThread().getName());
             inbox.add(message);
         }
 
+        /** Collects the stored chat message and records its callback thread. */
         @Override public void chatMessage(ChatMessage message) {
             threads.add(Thread.currentThread().getName());
             stored.add(message);
@@ -58,11 +63,13 @@ public final class ClientServiceDemo {
             else inbox.add(new ChatConnection.Message(message.sender() == null ? "server" : message.sender(), message.content()));
         }
 
+        /** Waits for the expected author and text in the probe's inbox. */
         void expect(String author, String text) throws InterruptedException {
             var wanted = new ChatConnection.Message(author, text);
             check(wanted.equals(inbox.poll(3, TimeUnit.SECONDS)), name + " missing " + wanted);
         }
 
+        /** Waits up to the test deadline for the wanted connection state. */
         void awaitState(State wanted) throws InterruptedException {
             long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
             for (State seen; (seen = states.poll(Math.max(1, until - System.nanoTime()), TimeUnit.NANOSECONDS)) != null;)
@@ -71,6 +78,7 @@ public final class ClientServiceDemo {
         }
     }
 
+    /** Extracts the expected failure from future and fails the test if it succeeds. */
     static <T> Throwable failureOf(CompletableFuture<T> future) throws Exception {
         try {
             future.get(5, TimeUnit.SECONDS);
@@ -80,6 +88,7 @@ public final class ClientServiceDemo {
         throw new AssertionError("Expected a failure, got success");
     }
 
+    /** Runs client service scenarios with a single simulated UI thread. */
     public static void main(String[] args) throws Exception {
         var ui = new ThreadPoolExecutor(1, 1, 0, TimeUnit.SECONDS, new ArrayBlockingQueue<>(1024),
                 runnable -> new Thread(runnable, UI_THREAD));
@@ -114,6 +123,7 @@ public final class ClientServiceDemo {
         }
     }
 
+    /** Uses ui, services and probes to verify that connecting leaves the UI responsive. */
     private static void connectWithoutBlocking(Executor ui, Map<String, ChatService> services,
                                                Map<String, Probe> probes) throws Exception {
         ConsoleIO.line("\nclient01. connect() returns at once; callbacks run on the UI thread");
@@ -144,6 +154,7 @@ public final class ClientServiceDemo {
         System.out.println("PASS client01");
     }
 
+    /** Checks that a burst from ana respects the in-flight limit and reaches the probes. */
     private static void burstBeyondInFlightLimit(ChatService ana, Map<String, Probe> probes) throws Exception {
         ConsoleIO.line("\nclient02. Ten sends at once: at most four in flight, the rest wait in the outbox");
         var receipts = new ArrayList<CompletableFuture<String>>();
@@ -156,6 +167,7 @@ public final class ClientServiceDemo {
         System.out.println("PASS client02");
     }
 
+    /** Slows a recipient on server and checks ui responsiveness while ana sends to the probes. */
     private static void slowServerKeepsUiFree(ChatServer server, Executor ui, ChatService ana,
                                               Map<String, Probe> probes) throws Exception {
         ConsoleIO.line("\nclient03. A slow recipient delays the reply, the UI thread stays free");
@@ -174,6 +186,7 @@ public final class ClientServiceDemo {
         System.out.println("PASS client03");
     }
 
+    /** Checks that a private send through services reaches only the intended probes. */
     private static void privateMessage(Map<String, ChatService> services, Map<String, Probe> probes) throws Exception {
         ConsoleIO.line("\nclient04. A private message reaches only its recipient");
         services.get("ana").sendPrivate("iva", "secret").get(5, TimeUnit.SECONDS);
@@ -191,6 +204,7 @@ public final class ClientServiceDemo {
         System.out.println("PASS client04");
     }
 
+    /** Reconnects the services and compares stored history with the events captured by probes. */
     private static void historyAfterReconnect(Map<String, ChatService> services, Map<String, Probe> probes) throws Exception {
         ConsoleIO.line("\nclient07. Protocol v2: after reconnecting, HISTORY returns what was said, only to members");
         var ana = services.get("ana");
@@ -224,6 +238,7 @@ public final class ClientServiceDemo {
         System.out.println("PASS client07");
     }
 
+    /** Uses tls and ui to check failure reporting when no server is listening. */
     private static void unreachableServer(SSLContext tls, Executor ui) throws Exception {
         ConsoleIO.line("\nclient05. No server: fast FAILED; sending while offline is refused locally");
         int closedPort;
@@ -243,6 +258,7 @@ public final class ClientServiceDemo {
         System.out.println("PASS client05");
     }
 
+    /** Disconnects the services and checks that probes and server observe cleanup. */
     private static void disconnectAll(ChatServer server, Map<String, ChatService> services,
                                       Map<String, Probe> probes) throws Exception {
         ConsoleIO.line("\nclient06. disconnect(): QUIT after pending replies, then close");
@@ -258,6 +274,7 @@ public final class ClientServiceDemo {
         System.out.println("PASS client06");
     }
 
+    /** Asks the loopback interface for an ephemeral test port. */
     private static int freePort() throws Exception {
         try (var socket = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) { return socket.getLocalPort(); }
     }
@@ -283,6 +300,7 @@ public final class ClientServiceDemo {
         }
     }
 
+    /** Waits for service to reach the wanted state within the test deadline. */
     private static void awaitServiceState(ChatService service, State wanted) throws InterruptedException {
         long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
         while (service.state() != wanted) {
@@ -291,10 +309,8 @@ public final class ClientServiceDemo {
         }
     }
 
-    /**
-     * "Свържи" and "Изключи" pressed quickly, as in the window: odd rounds wait until ONLINE, even rounds
-     * disconnect while the connection is still being set up. Each account runs on its own thread.
-     */
+    /** Runs rapid connect and disconnect rounds for each service on its own thread, alternating between waiting
+     * for login and interrupting setup. */
     static void reconnectRounds(List<ChatService> services, int rounds) throws Exception {
         try (var drivers = Executors.newVirtualThreadPerTaskExecutor()) {
             var jobs = new ArrayList<Future<?>>();
@@ -303,6 +319,7 @@ public final class ClientServiceDemo {
         }
     }
 
+    /** Exercises the requested number of rapid reconnect rounds on service. */
     private static void reconnect(ChatService service, int rounds) throws Exception {
         for (int round = 1; round <= rounds; round++) {
             var attempt = service.connect();
@@ -324,10 +341,8 @@ public final class ClientServiceDemo {
         }
     }
 
-    /**
-     * Lab 3 on the client: every request ends exactly once, also when the server goes away. A written
-     * request gets UnknownOutcome (the server may have run it); one still in the outbox gets LocalReject.
-     */
+    /** Stops the test server with TLS requests pending on the UI client. Verifies a single outcome per request,
+     * distinguishing written requests from locally queued work. */
     private static void serverStopsWithPendingRequests(SSLContext tls, Executor ui) throws Exception {
         ConsoleIO.line("\nclient08. The server stops while six messages wait: each ends once, with a clear outcome");
         int port = freePort();
@@ -365,6 +380,7 @@ public final class ClientServiceDemo {
         System.out.println("PASS client08");
     }
 
+    /** Runs repeated TLS connection races and checks responsiveness on ui. */
     private static void rapidReconnects(SSLContext tls, Executor ui) throws Exception {
         ConsoleIO.line("\nclient09. 20 quick connect/disconnect rounds per account, half of them before the connection is up");
         try (var server = new ChatServer(0, 0)) {
@@ -388,6 +404,7 @@ public final class ClientServiceDemo {
         System.out.println("PASS client09");
     }
 
+    /** Uses tls and ui to test two simultaneous windows for one account. */
     private static void sameAccountTwice(SSLContext tls, Executor ui) throws Exception {
         ConsoleIO.line("\nclient10. The same account in two windows: the second gets NAME_IN_USE, the first keeps working");
         try (var server = new ChatServer(0, 0)) {

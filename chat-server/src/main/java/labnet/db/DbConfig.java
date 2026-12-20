@@ -10,6 +10,7 @@ import java.util.Optional;
 public record DbConfig(String url, String user, String password) {
     public static final String SERVER = "PMS_DB", TESTS = "PMS_TEST_DB";
 
+    /** Reads connection settings under the given environment prefix, returning empty when no URL is configured. */
     public static Optional<DbConfig> fromEnvironment(String prefix) {
         String url = System.getenv(prefix + "_URL");
         if (url == null || url.isBlank()) return Optional.empty();
@@ -22,6 +23,7 @@ public record DbConfig(String url, String user, String password) {
         return query < 0 ? url : url.substring(0, query);
     }
 
+    /** Describes the connection with a sanitized URL and redacted password. */
     @Override
     public String toString() {
         return "DbConfig[url=" + safeUrl() + ", user=" + user + ", password=" + (password == null ? "none" : "***") + "]";

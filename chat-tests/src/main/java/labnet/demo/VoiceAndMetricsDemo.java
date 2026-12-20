@@ -4,7 +4,9 @@ import labnet.media.live.MediaMetrics;
 import java.util.Arrays;
 public final class VoiceAndMetricsDemo {
     static int checks;
+    /** Counts the named check or raises an assertion when ok is false. */
     static void check(boolean ok,String name){if(!ok)throw new AssertionError(name);checks++;}
+    /** Checks voice waveform and speed calculations together with media network metrics. */
     public static void main(String[] args){
         byte[] pcm={0,0,0,(byte)128,(byte)255,127,0,0};
         double[] peaks=VoiceAnalysis.waveform(pcm,1,2);

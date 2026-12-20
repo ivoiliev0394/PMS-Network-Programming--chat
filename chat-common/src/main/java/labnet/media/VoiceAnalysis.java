@@ -2,7 +2,9 @@ package labnet.media;
 
 /** Bounded PCM processing for playback. Input samples are signed 16-bit little-endian interleaved. */
 public final class VoiceAnalysis {
+    /** Prevents construction of this audio analysis utility. */
     private VoiceAnalysis() {}
+    /** Measures peak levels across the requested waveform buckets for mono or stereo PCM data. */
     public static double[] waveform(byte[] pcm,int channels,int buckets){
         if(channels<1||channels>2||buckets<1||buckets>256||pcm.length%(channels*2)!=0)throw new IllegalArgumentException();
         double[] peaks=new double[buckets];int frames=pcm.length/(channels*2);
@@ -11,6 +13,7 @@ public final class VoiceAnalysis {
             int bucket=(int)((long)i*buckets/frames);peaks[bucket]=Math.max(peaks[bucket],Math.abs(sample)/32768.0);
         }return peaks;
     }
+    /** Resamples PCM at the requested playback rate while preserving channel alignment. */
     public static byte[] speed(byte[] pcm,int channels,double rate){
         if(channels<1||channels>2||!Double.isFinite(rate)||rate<0.5||rate>2.0||pcm.length%(channels*2)!=0||pcm.length>32*1024*1024)throw new IllegalArgumentException();
         if(rate==1)return pcm.clone();int frames=pcm.length/(channels*2),outFrames=(int)Math.round(frames/rate);

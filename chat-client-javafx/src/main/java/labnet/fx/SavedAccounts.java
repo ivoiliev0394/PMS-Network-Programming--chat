@@ -6,13 +6,18 @@ import java.util.prefs.Preferences;
 
 /** Preferences are per Windows user. One key per name prevents stale windows rewriting a whole list. */
 final class SavedAccounts {
+    /** Prevents construction of this saved-account utility. */
     private SavedAccounts() {}
+    /** Returns the application preferences node used for remembered usernames. */
     private static Preferences prefs() { return Preferences.userNodeForPackage(ChatApplication.class); }
+    /** Encodes name into a URL-safe preferences key. */
     private static String key(String name) {
         return "user-" + Base64.getUrlEncoder().withoutPadding().encodeToString(Frame.bytes(name));
     }
+    /** Checks the username format and excludes the reserved server name. */
     private static boolean valid(String name) { return Frame.validName(name) && !"server".equals(name); }
 
+    /** Synchronizes preferences and loads valid saved account names. */
     static List<String> load() {
         try {
             Preferences p = prefs();
@@ -30,6 +35,7 @@ final class SavedAccounts {
         } catch (Exception unavailable) { return List.of(); }
     }
 
+    /** Stores or removes name in preferences according to the save flag. */
     static void remember(String name, boolean save) {
         if (!valid(name)) return;
         try {

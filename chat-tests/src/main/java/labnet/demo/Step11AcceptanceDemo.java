@@ -23,28 +23,39 @@ import static labnet.Frame.*;
 public final class Step11AcceptanceDemo {
     private static final String PASSWORD="step11-test-only-password";
     private static int checks;
+    /** Counts the labeled assertion or fails when ok is false. */
     private static void check(boolean ok,String label){if(!ok)throw new AssertionError(label);checks++;}
+    /** Opens a JDBC connection using the supplied test database settings. */
     private static Connection open(DbConfig db)throws SQLException{return DriverManager.getConnection(db.url(),db.user(),db.password());}
+    /** Runs sql on c with positional args and reads the first numeric result. */
     private static long scalar(Connection c,String sql,Object... args)throws SQLException{
         try(var q=c.prepareStatement(sql)){for(int i=0;i<args.length;i++)q.setObject(i+1,args[i]);try(var rs=q.executeQuery()){if(!rs.next())throw new SQLException("Missing row");return rs.getLong(1);}}
     }
+    /** Executes a test database change on c with the supplied sql and args. */
     private static int update(Connection c,String sql,Object... args)throws SQLException{
         try(var q=c.prepareStatement(sql)){for(int i=0;i<args.length;i++)q.setObject(i+1,args[i]);return q.executeUpdate();}
     }
+    /** Checks frame f against the expected type and optional code. */
     private static void expect(Frame f,int type,String code)throws Exception{check(f.type()==type&&(code==null||code.equals(text(f.body()))),"Expected "+type+" "+code+"; got "+f.type()+(f.type()==ERROR?" "+text(f.body()):""));}
+    /** Sends the credential type, user and secret through connection c and clears temporary data. */
     private static Frame credential(ChatConnection c,int type,String user,byte[] secret)throws Exception{
         byte[] body=new Named(user,secret).pack();try{return c.request(type,body);}finally{Arrays.fill(body,(byte)0);}
     }
+    /** Sends request n on c and decodes the JSON data reply. */
     private static JsonNode op(ChatConnection c,ObjectNode n)throws Exception{Frame f=c.request(JSON,JsonCodec.encode(n));expect(f,DATA,null);return JsonCodec.parse(f.body());}
+    /** Authenticates user with the selected auth method and secret on c, then logs in. */
     private static void login(ChatConnection c,String user,byte[] secret,int auth)throws Exception{
         expect(credential(c,auth,user,secret),OK,null);expect(c.request(LOGIN,bytes(user)),OK,null);
         check(op(c,JsonCodec.object("HELLO").put("protocol",2)).path("protocol").asInt()==2,"HELLO");
     }
+    /** Creates a local connection to server with the supplied demo TLS keys. */
     private static ChatConnection client(ChatServer server,DemoKeys keys)throws Exception{return new ChatConnection("localhost",server.port(),keys.clientContext(true),e->{},e->{});}
+    /** Starts an isolated loopback server in public mode using db, test keys and storage folder. */
     private static ChatServer publicTestServer(DbConfig db,DemoKeys keys,Path folder)throws Exception{
         // Classroom certificate only in this isolated loopback test, never in the deployment command.
         return new ChatServer(0,0,PostgresChatStore.open(db),true,folder,InetAddress.getLoopbackAddress(),keys.serverContext());
     }
+    /** Follows pages of type on conn using cursor and checks unique entries by identity. */
     private static int listCount(ChatConnection conn,String type,String cursor,String identity)throws Exception{
         var seen=new HashSet<String>();JsonNode next=null;
         for(int i=0;i<30;i++){
@@ -55,7 +66,8 @@ public final class Step11AcceptanceDemo {
         }
         throw new AssertionError("Too many pages: "+type);
     }
-    /** History is visible to current members; receipts exist only for actual recipients. */
+    /** Uses db and server to compare Alice's and Bob's receipts in chat by user ID against a normal message.
+     * Joining later grants history access without retroactive receipts. */
     private static void historicalAcks(DbConfig db,ChatServer server,ChatConnection alice,ChatConnection bob,
                                        long chat,long aid,long bid,long normal)throws Exception {
         long old,afterJoin,other;
@@ -93,6 +105,7 @@ public final class Step11AcceptanceDemo {
         try(var c=open(db)){check(scalar(c,"SELECT count(*) FROM message_receipts WHERE message_id IN (?,?,?)",old,afterJoin,other)==0,"refused requests cannot invent receipts");}
         System.out.println("PASS historical ACK: visible pre-join no-op, actual receipt preserved, forbidden cases rejected");
     }
+    /** Runs the database-backed acceptance scenarios when the test configuration is available. */
     public static void main(String[] args)throws Exception{
         var cfg=DbConfig.fromEnvironment(DbConfig.TESTS);
         if(cfg.isEmpty()){System.out.println("SKIP Step 11 acceptance: PMS_TEST_DB_* absent");return;}

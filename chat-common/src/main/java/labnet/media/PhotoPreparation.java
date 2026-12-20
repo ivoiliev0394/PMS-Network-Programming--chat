@@ -11,7 +11,9 @@ import java.util.Base64;
 
 /** Client-side portrait preparation. The server still validates the original protocol limits. */
 public final class PhotoPreparation {
+    /** Prevents construction of this photo preparation utility. */
     private PhotoPreparation() {}
+    /** Loads the image at path and returns validated Base64, resizing or recompressing when needed. */
     public static String prepare(Path path) throws IOException {
         final int max = 25 * 1024 * 1024;
         byte[] raw;

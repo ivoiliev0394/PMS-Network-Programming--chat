@@ -5,11 +5,15 @@ import java.nio.file.attribute.*;
 import java.util.*;
 /** Private application-owned paths only. Never call for a shared/user-selected download directory. */
 public final class PrivateFiles {
+    /** Prevents construction of this filesystem utility. */
     private PrivateFiles(){}
+    /** Creates dir and its parents as needed, then restricts access to the directory. */
     public static void directory(Path dir)throws IOException{
         Files.createDirectories(dir);protect(dir,true);
     }
+    /** Applies private access permissions to the given file. */
     public static void file(Path file)throws IOException{protect(file,false);}
+    /** Checks the path type against directory and applies owner permissions supported by the filesystem. */
     private static void protect(Path path,boolean directory)throws IOException{
         var attrs=Files.readAttributes(path,BasicFileAttributes.class,LinkOption.NOFOLLOW_LINKS);
         if(attrs.isSymbolicLink()||attrs.isOther()||(directory?!attrs.isDirectory():!attrs.isRegularFile()))

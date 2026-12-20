@@ -11,6 +11,7 @@ import java.util.UUID;
 import static labnet.Frame.*;
 
 public final class AuthIntegrationDemo {
+    /** Exercises authentication against the configured test database and skips the run when it is absent. */
     public static void main(String[] args) throws Exception {
         var optional = DbConfig.fromEnvironment(DbConfig.TESTS);
 
@@ -108,6 +109,7 @@ public final class AuthIntegrationDemo {
                 "PASS TLS registration/authentication and persisted session");
     }
 
+    /** Raises an assertion with the supplied description when ok is false. */
     private static void check(boolean ok, String what) {
         if (!ok) {
             throw new AssertionError(what);

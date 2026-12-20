@@ -40,26 +40,29 @@ public final class ChatServer implements AutoCloseable {
     private volatile int chunk = 65536;
     private volatile boolean running = true;
 
-    /** A server whose history lives in memory (the automatic checks use this one). */
+    /** Starts an in-memory server for automated checks on the supplied TCP and UDP ports. */
     public ChatServer(int port, int udpPort) throws Exception {
         this(port, udpPort, new MemoryChatStore());
     }
 
-    /** The server owns {@code store} from now on and closes it in {@link #close()}. */
+    /** Starts the TCP and UDP listeners and takes ownership of store until the server closes. */
     public ChatServer(int port, int udpPort, ChatStore store) throws Exception {
         this(port, udpPort, store, false);
     }
 
+    /** Starts the TCP and UDP ports with store, selecting the default upload directory for real accounts. */
     public ChatServer(int port, int udpPort, ChatStore store, boolean realAccounts) throws Exception {
         this(port, udpPort, store, realAccounts, realAccounts ? FileService.defaultDirectory() : null);
     }
 
-    /** {@code filesDir}: uploaded files (Step 9), used only with real accounts; the checks pass a temporary one. */
+    /** Configures TCP and UDP ports, storage and account mode. Real accounts use filesDir for uploads, which lets
+     * tests isolate their files. */
     public ChatServer(int port, int udpPort, ChatStore store, boolean realAccounts, Path filesDir) throws Exception {
         this(port, udpPort, store, realAccounts, filesDir, null, null);
     }
 
-    /** Public mode requires an externally supplied identity and a real database. */
+    /** Binds the server to the supplied address and ports using store, realAccounts and filesDir. Public mode
+     * requires deployment TLS credentials and PostgreSQL. */
     public ChatServer(int port, int udpPort, ChatStore store, boolean realAccounts, Path filesDir,
                       InetAddress bind, SSLContext deploymentTls) throws Exception {
         this.deployment = deploymentTls != null;
@@ -100,10 +103,14 @@ public final class ChatServer implements AutoCloseable {
         timers.setRemoveOnCancelPolicy(true);
         loop = Thread.ofPlatform().name("chat-selector").start(this::run);
     }
+    /** Allows concurrent device sessions for the same account. */
     public void enableMultipleDevices(){room.enableMultipleDevices();}
+    /** Returns the actual TCP listener port, including an automatically assigned port. */
     public int port() throws IOException { return ((InetSocketAddress) listener.getLocalAddress()).getPort(); }
+    /** Returns the UDP counter port or minus one when the counter is disabled. */
     public int udpPort() { return counter == null ? -1 : counter.port(); }
 
+    /** Accepts a connection and dispatches it to the selected session model. */
     private void accept() throws IOException {
         SocketChannel channel = listener.accept();
         if (channel == null) return;
@@ -132,6 +139,7 @@ public final class ChatServer implements AutoCloseable {
             channel.close();
         }
     }
+    /** Runs the selector loop and schedules periodic heartbeat checks. */
     private void run() {
         long heartbeatCheck = System.nanoTime();
         try {
@@ -164,6 +172,7 @@ public final class ChatServer implements AutoCloseable {
         } finally { sessions.forEach(Session::close); }
     }
 
+    /** Parses and executes one server administration command line. */
     public String console(String line) throws Exception {
         String[] words = line.split(" ", 2);
         if (line.equals("/stats")) return room.stats() + ";newConnections=" + model;
@@ -203,6 +212,7 @@ public final class ChatServer implements AutoCloseable {
         if (line.startsWith("/")) return "Unknown command. Use /help";
         return room.publish("server", Frame.bytes(line)).get(8, TimeUnit.SECONDS);
     }
+    /** Stops the listener, sessions, workers and owned resources once. */
     public void close() throws Exception {
         if (!closed.compareAndSet(false,true)) return;
         adminPanel.close();
@@ -217,7 +227,9 @@ public final class ChatServer implements AutoCloseable {
         return config.isPresent() ? PostgresChatStore.open(config.get()) : new MemoryChatStore();
     }
 
+    /** Starts the call relay on the loopback interface at the requested port. */
     public void enableCalls(int port)throws IOException {room.enableCalls(InetAddress.getLoopbackAddress(),port);}
+    /** Describes the active chat storage backend. */
     public String storage() { return room.store().describe(); }
     /** Step 9 file service, or null without real accounts. */
     public FileService files() { return room.files(); }
@@ -226,6 +238,7 @@ public final class ChatServer implements AutoCloseable {
     /** Step 10: a shorter heartbeat timeout (the checks use about a second). */
     public void heartbeatTimeout(long millis) { room.heartbeatTimeout(millis); }
 
+    /** Reads server settings from args and starts the server in the selected deployment mode. */
     public static void main(String[] args) throws Exception {
         var opts = new Options(args);
         boolean deploy = "true".equals(opts.get("public", "false"));

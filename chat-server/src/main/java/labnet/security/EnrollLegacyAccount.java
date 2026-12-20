@@ -4,6 +4,7 @@ import labnet.db.*;
 import java.util.Arrays;
 /** Local DBA-only tool. Server must be stopped. No remote enrollment of a legacy name. */
 public final class EnrollLegacyAccount {
+    /** Reads the legacy username from args and prompts for the password used to enroll it. */
     public static void main(String[] args) throws Exception {
         if(args.length!=1||!Frame.validName(args[0])||args[0].equals("server"))throw new IllegalArgumentException("Usage: EnrollLegacyAccount username");
         var console=System.console();

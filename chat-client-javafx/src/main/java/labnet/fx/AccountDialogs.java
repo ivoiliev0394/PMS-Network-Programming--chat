@@ -35,10 +35,12 @@ final class AccountDialogs {
     private static final List<String> SHOWN_TYPES = Notification.TYPES;
     private static final DateTimeFormatter CLOCK = DateTimeFormatter.ofPattern("HH:mm");
 
+    /** Prevents construction of this dialog utility. */
     private AccountDialogs() {}
 
     // ---------------------------------------------------------------- settings
 
+    /** Opens the account preferences under owner and submits confirmed changes. */
     static void settings(AccountContext account, Window owner) {
         var start = account.settingsProperty().get();
         var dialog = new Dialog<Void>();
@@ -104,7 +106,9 @@ final class AccountDialogs {
         if (!away.getItems().contains(start.awayAfterMinutes())) away.getItems().add(start.awayAfterMinutes());
         away.setValue(start.awayAfterMinutes());
         away.setConverter(new StringConverter<>() {
+            /** Formats the idle timeout in minutes, displaying zero as Never. */
             @Override public String toString(Integer minutes) { return minutes == null ? "" : minutes == 0 ? "Never" : "After " + minutes + " minutes without activity"; }
+            /** Returns null because the choice list does not accept typed text. */
             @Override public Integer fromString(String text) { return null; }
         });
         var automatic = section("Automatic Away", away,
@@ -165,7 +169,7 @@ final class AccountDialogs {
     }
 
     /** Half-hour steps; an unusual saved time (for example 22:15) is added to the list. */
-    /** The server accepts integer minutes in [1, 366 days]. No local clock conversion. */
+    /** Prompts under owner for a mute duration in minutes for the account's chat key, up to 366 days. */
     static void customMute(AccountContext account, Window owner, String key) {
         var dialog = new Dialog<Integer>();
         var pane = pane(dialog, owner, "Custom mute duration", 470);
@@ -190,6 +194,7 @@ final class AccountDialogs {
         dialog.showAndWait().ifPresent(n -> account.mute(key, n));
     }
 
+    /** Builds quiet-hour choices at half-hour intervals across the day. */
     private static ComboBox<String> timeChoice() {
         var choice = new ComboBox<String>();
         for (int minutes = 0; minutes < 24 * 60; minutes += 30) choice.getItems().add(LocalTime.MIN.plusMinutes(minutes).format(CLOCK));
@@ -202,6 +207,7 @@ final class AccountDialogs {
 
     // ---------------------------------------------------------------- status message
 
+    /** Lets the account edit its status and expiry in a dialog attached to owner. */
     static void status(AccountContext account, Window owner) {
         Presence me = account.selfProperty().get();
         var dialog = new Dialog<Void>();
@@ -249,6 +255,7 @@ final class AccountDialogs {
         dialog.show();
     }
 
+    /** Returns the minutes until local midnight, with a minimum of one. */
     private static int untilMidnight() {
         var now = LocalDateTime.now();
         long minutes = Duration.between(now, now.toLocalDate().plusDays(1).atStartOfDay()).toMinutes();
@@ -257,7 +264,8 @@ final class AccountDialogs {
 
     // ---------------------------------------------------------------- stored notifications
 
-    /** The newest stored notifications; showing them marks them read. A click on one with a chat opens it. */
+    /** Shows the account's latest notifications under owner and marks them read. The open callback navigates to
+     * the selected chat. */
     static void notifications(AccountContext account, Window owner, Consumer<Notification> open) {
         var dialog = new Dialog<Void>();
         var pane = pane(dialog, owner, "Notifications", 560);
@@ -266,6 +274,7 @@ final class AccountDialogs {
         list.setPrefHeight(400);
         list.setPlaceholder(label("Loading…"));
         list.setCellFactory(view -> new ListCell<>() {
+            /** Clears a reused cell and renders the notification item unless the cell is empty. */
             @Override protected void updateItem(Notification item, boolean empty) {
                 super.updateItem(item, empty);
                 setText(null);
@@ -343,6 +352,7 @@ final class AccountDialogs {
 
     // ---------------------------------------------------------------- helpers (the management dialog look)
 
+    /** Configures the dialog's owner, title, width and shared pane styles. */
     private static DialogPane pane(Dialog<?> dialog, Window owner, String title, double width) {
         if (owner != null) dialog.initOwner(owner);
         dialog.setTitle(title + " | Leafgram");
@@ -354,6 +364,7 @@ final class AccountDialogs {
         return pane;
     }
 
+    /** Applies the shared button styles to the actions in pane. */
     private static void styleButtons(DialogPane pane) {
         for (var type : pane.getButtonTypes()) {
             var node = pane.lookupButton(type);
@@ -362,6 +373,7 @@ final class AccountDialogs {
         }
     }
 
+    /** Groups the child controls under the supplied section title. */
     private static VBox section(String title, javafx.scene.Node... children) {
         var heading = label(title);
         heading.getStyleClass().add("management-section-title");
@@ -374,8 +386,12 @@ final class AccountDialogs {
         return box;
     }
 
+    /** Creates a wrapping title label for text. */
     private static Label heading(String text) { var l = label(text); l.getStyleClass().add("auth-title"); return l; }
+    /** Creates a wrapping subtitle for text. */
     private static Label subtitle(String text) { var l = label(text); l.getStyleClass().add("auth-subtitle"); return l; }
+    /** Styles text as guidance for a dialog field. */
     private static Label hint(String text) { var l = label(text); l.getStyleClass().add("auth-hint"); return l; }
+    /** Creates a label that wraps long text. */
     private static Label label(String text) { var l = new Label(text); l.setWrapText(true); return l; }
 }

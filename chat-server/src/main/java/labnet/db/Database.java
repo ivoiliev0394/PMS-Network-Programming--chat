@@ -19,11 +19,13 @@ public final class Database implements AutoCloseable {
 
     @FunctionalInterface
     public interface Work<T> {
+        /** Runs one database operation on the supplied connection. */
         T run(Connection connection) throws SQLException;
     }
 
     private final HikariDataSource pool;
 
+    /** Configures the connection pool from the supplied database settings. */
     public Database(DbConfig config) {
         var settings = new HikariConfig();
         settings.setPoolName("pms-chat-db");
@@ -40,6 +42,7 @@ public final class Database implements AutoCloseable {
         pool = new HikariDataSource(settings);
     }
 
+    /** Returns the pooled data source for database operations. */
     public DataSource dataSource() { return pool; }
 
     /** Brings the schema to the newest version; returns the number of migrations applied now. */
@@ -54,6 +57,7 @@ public final class Database implements AutoCloseable {
         flyway.migrate();
     }
 
+    /** Builds the migration runner and controls schema cleanup through allowClean. */
     private Flyway flyway(boolean allowClean) {
         return Flyway.configure()
                 .dataSource(pool)
@@ -78,11 +82,8 @@ public final class Database implements AutoCloseable {
         }
     }
 
-    /**
-     * SQLSTATE class 08 (connection exception) or 57P (the server shut down or restarts): the other pooled
-     * connections are most likely dead as well. Hikari checks an idle connection only after 500 ms, so without
-     * evicting them every dead connection would fail one more request.
-     */
+    /** Detects connection failures in SQLSTATE classes 08 and 57P so stale pooled connections can be evicted
+     * before Hikari's next idle check. */
     private static boolean lostConnection(Throwable failure) {
         for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
             if (cause instanceof SQLException sql && sql.getSQLState() != null
@@ -91,6 +92,7 @@ public final class Database implements AutoCloseable {
         return false;
     }
 
+    /** Closes the pool and releases database connections. */
     @Override
     public void close() {
         pool.close();

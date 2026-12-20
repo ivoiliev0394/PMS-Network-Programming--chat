@@ -111,14 +111,13 @@ public final class MainController implements AutoCloseable {
     private final ListChangeListener<Transfer> uploadsChanged = change -> renderUploads();
     // Step 9 extension: decoded previews of image attachments (the newest 60), and big images the user asked for.
     private final java.util.Map<Long, javafx.scene.image.Image> thumbnails = new java.util.LinkedHashMap<>(32, 0.75f, true) {
+        /** Evicts the eldest preview when the cache grows beyond 60 images. */
         @Override protected boolean removeEldestEntry(java.util.Map.Entry<Long, javafx.scene.image.Image> eldest) { return size() > 60; }
     };
     private final java.util.Set<Long> previewWanted = new java.util.HashSet<>();
 
-    /**
-     * Decodes a preview in the background at most 640 × 520 pixels (a smaller picture keeps its own size); the
-     * list is laid out again when it is ready.
-     */
+    /** Decodes file in the background for preview id at up to 640 by 520 pixels without upscaling, then refreshes
+     * the list layout. */
     private javafx.scene.image.Image thumbnail(long id, java.nio.file.Path file) {
         double width = 640, height = 520;
         try {
@@ -132,6 +131,7 @@ public final class MainController implements AutoCloseable {
         return image;
     }
 
+    /** Extracts the underlying cause of a completion error when available. */
     private static Throwable unwrap(Throwable error) {
         return error instanceof java.util.concurrent.CompletionException && error.getCause() != null ? error.getCause() : error;
     }
@@ -148,10 +148,12 @@ public final class MainController implements AutoCloseable {
     private boolean tailQueued;
     private long tailGeneration;
 
+    /** Stores the account manager used by the main window. */
     public MainController(AccountManager accounts) {
         this.accounts = accounts;
     }
 
+    /** Wires the injected JavaFX controls, listeners and window actions after FXML loading. */
     @FXML
     private void initialize() {
         brand.setGraphic(Leafgram.logo(36));
@@ -369,6 +371,7 @@ public final class MainController implements AutoCloseable {
                 .collect(Collectors.joining(", ")));
     }
 
+    /** Connects the selected account, requesting a password for a registered username. */
     @FXML
     private void connect() {
         if (active == null) return;
@@ -378,8 +381,11 @@ public final class MainController implements AutoCloseable {
         } else active.connect();
     }
 
+    /** Opens the flow for adding an existing account to this window. */
     @FXML private void addAccount() { accountDialog(false); }
+    /** Opens the new account registration flow. */
     @FXML private void registerAccount() { accountDialog(true); }
+    /** Checks the selected account's state before removing it from this window. */
     @FXML private void removeAccount() {
         if (active == null) return;
         if (active.stateProperty().get() == State.CONNECTING || active.online()) {
@@ -392,6 +398,7 @@ public final class MainController implements AutoCloseable {
         else accountList.getSelectionModel().selectFirst();
     }
 
+    /** Chooses the demo or real account dialog and switches to registration when requested. */
     private void accountDialog(boolean register) {
         if (!accounts.real()) {
             if (register) { showAccountError("Registration requires the PostgreSQL server."); return; }
@@ -412,6 +419,7 @@ public final class MainController implements AutoCloseable {
         result.ifPresent(credentials -> submitCredentials(credentials, register, false));
     }
 
+    /** Submits credentials for login or registration and keeps the username fixed when requested. */
     private void submitCredentials(AuthDialog.Credentials credentials, boolean register, boolean fixedName) {
         boolean handedOff = false;
         try {
@@ -432,10 +440,7 @@ public final class MainController implements AutoCloseable {
         finally { if (!handedOff) java.util.Arrays.fill(credentials.password(), (byte) 0); }
     }
 
-    /**
-     * A refused sign-in opens the same form again with the reason in it, instead of a line in the chat. An entry
-     * that only this attempt added (a mistyped name, a name already taken) leaves the list.
-     */
+    /** Reopens login or registration with the failure and name lock. Removes the account if this attempt added it. */
     private void signInFailed(AccountContext account, boolean known, boolean register, boolean fixedName, Throwable failure) {
         if (account.online()) return;   // signed in; only loading the lists after it failed
         String reason = loginReason(failure,register);
@@ -453,6 +458,7 @@ public final class MainController implements AutoCloseable {
         });
     }
 
+    /** Maps a login failure to feedback appropriate for sign-in or registration. */
     static String loginReason(Throwable failure,boolean register) {
         Throwable cause=unwrap(failure);
         if(cause instanceof labnet.client.ChatService.ServerError server) return switch(server.code()){
@@ -466,6 +472,7 @@ public final class MainController implements AutoCloseable {
         return UiText.describe(cause);
     }
 
+    /** Shows message in the account error dialog. */
     private void showAccountError(String message) {
         var alert = new Alert(Alert.AlertType.NONE);
 
@@ -513,16 +520,19 @@ public final class MainController implements AutoCloseable {
         alert.showAndWait();
     }
 
+    /** Stops active media and disconnects the selected account. */
     @FXML
     private void disconnect() {
         if (active != null) { cancelVoiceForNavigation(); stopTyping(); active.disconnect(); }
     }
 
+    /** Refreshes available recipients when the selected account is online. */
     @FXML
     private void refreshUsers() {
         if (active != null && active.online()) active.refreshUsers();
     }
 
+    /** Sends the composed message to the selected chat when posting is allowed. */
     @FXML
     private void send() {
         if (active == null || !active.canSend(active.current())) return;
@@ -540,6 +550,7 @@ public final class MainController implements AutoCloseable {
 
     // ---------------------------------------------------------------- Step 9: files and voice messages
 
+    /** Prompts for an attachment and starts an upload for the current conversation. */
     @FXML private void attachFile() {
         if (active == null || !active.filesSupported() || !active.canSend(active.current())) return;
         var chooser = new FileChooser();
@@ -560,6 +571,7 @@ public final class MainController implements AutoCloseable {
         active.sendFile(active.current(), file.toPath(), false);
     }
 
+    /** Starts or finishes voice capture for the selected account and conversation. */
     @FXML private void recordVoice() {
         if(recorder!=null){finishRecording(!recordingMatches(recordingAccount,recordingChat));return;}
         if(openingRecorder||active==null||!active.filesSupported()||!active.canSend(active.current()))return;
@@ -576,17 +588,22 @@ public final class MainController implements AutoCloseable {
         });
     }
 
+    /** Checks that the recording still belongs to the active account and chat. */
     private boolean recordingMatches(AccountContext account,String chat) {
         return !controllerClosed && account!=null && active==account && account.online() && account.canSend(chat) && java.util.Objects.equals(chat,account.current());
     }
+    /** Clears the typing indicator and signals the active conversation when needed. */
     private void stopTyping(){if(typingAt!=0&&active!=null)active.signalActivity(active.current(),"STOP");typingAt=0;}
+    /** Invalidates pending microphone startup and cancels capture on navigation. */
     private void cancelVoiceForNavigation(){
         recordingEpoch++;openingAccount=null;openingChat=null;
         if(recorder!=null)finishRecording(true);
     }
 
+    /** Finishes any active voice capture without sending it. */
     @FXML private void discardVoice() { if (recorder != null) finishRecording(true); }
 
+    /** Updates recording progress and stops capture when the target changes or a limit is reached. */
     private void recordingTick() {
         if (recorder == null) return;
         if (!recordingMatches(recordingAccount,recordingChat)) { finishRecording(true); return; }
@@ -595,6 +612,7 @@ public final class MainController implements AutoCloseable {
         long now=System.nanoTime();if(recordingAccount!=null&&now-recordingAt>2_000_000_000L){recordingAt=now;recordingAccount.signalActivity(recordingChat,"RECORDING");}
     }
 
+    /** Stops the current capture and either discards it or prepares the voice message for sending. */
     private void finishRecording(boolean discard) {
         var stopped = recorder;
         var account = recordingAccount;
@@ -625,6 +643,7 @@ public final class MainController implements AutoCloseable {
         transfersBox.setVisible(!transfersBox.getChildren().isEmpty());
     }
 
+    /** Builds a progress row with actions for the account's outgoing transfer. */
     private static HBox uploadRow(AccountContext account, Transfer transfer) {
         var name = new Label(transfer.fileName());
         name.getStyleClass().add("transfer-name");
@@ -667,6 +686,7 @@ public final class MainController implements AutoCloseable {
 
     // ---------------------------------------------------------------- Step 10: presence, notifications, settings
 
+    /** Configures the presence indicator and its status controls. */
     private void initPresence() {
         presenceButton.setGraphic(presenceDot);
         presenceButton.setTooltip(new Tooltip("Your status, as your contacts see it"));
@@ -704,20 +724,24 @@ public final class MainController implements AutoCloseable {
         });
     }
 
+    /** Returns the window stage associated with the message list when available. */
     private javafx.stage.Stage stage() {
         var scene = messagesList.getScene();
         return scene != null && scene.getWindow() instanceof javafx.stage.Stage stage ? stage : null;
     }
 
+    /** Opens status choices for the connected registered account. */
     @FXML private void presenceMenu() {
         if (active == null || !active.online() || !active.realAccount()) return;
         presenceMenu.show(presenceButton, javafx.geometry.Side.BOTTOM, 0, 4);
     }
 
+    /** Opens the active account's preferences in the current window. */
     @FXML private void settings() {
         if (active != null && active.online() && active.realAccount()) AccountDialogs.settings(active, accountList.getScene().getWindow());
     }
 
+    /** Opens stored notifications for the active account. */
     @FXML private void notifications() {
         if (active == null || !active.online() || !active.realAccount()) return;
         var account = active;
@@ -735,6 +759,7 @@ public final class MainController implements AutoCloseable {
         else if (notification.id() != null) AccountDialogs.notifications(account, owner, n -> openNotification(account, n));
     }
 
+    /** Reflects the active account's availability and status in the presence button. */
     private void updatePresenceButton() {
         boolean real = active != null && active.realAccount();
         presenceButton.setVisible(real);
@@ -751,6 +776,7 @@ public final class MainController implements AutoCloseable {
         else presenceButton.setTooltip(new Tooltip("Your status, as your contacts see it"));
     }
 
+    /** Updates the notification button using the active account's unread count. */
     private void updateNotificationsButton() {
         int unread = active == null ? 0 : active.notificationsUnreadProperty().get();
         notificationsButton.setText(unread > 0 ? "Notifications (" + unread + ")" : "Notifications");
@@ -776,6 +802,7 @@ public final class MainController implements AutoCloseable {
         catch (java.time.format.DateTimeParseException malformed) { return "for a while"; }
     }
 
+    /** Applies the active font preference to the current scene. */
     private void applyFont() {
         var scene = messagesList.getScene();
         if (scene == null) return;
@@ -789,6 +816,7 @@ public final class MainController implements AutoCloseable {
         if (idleNoticed) { idleNoticed = false; idleTick(); }
     }
 
+    /** Computes time since the last input and updates idle presence. */
     private void idleTick() {
         long idle = java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - lastInput);
         for (var account : accounts.accounts()) account.idle(idle);
@@ -805,6 +833,7 @@ public final class MainController implements AutoCloseable {
         private final javafx.scene.layout.StackPane groupIcon = new javafx.scene.layout.StackPane(groupFallback,avatar);
         private final HBox row = new HBox(groupIcon, dot, title, muted, badge);
 
+        /** Configures the layout and style of a reusable conversation cell. */
         ChatCell() {
             row.getStyleClass().add("chat-cell");
             row.setAlignment(javafx.geometry.Pos.CENTER_LEFT);
@@ -830,6 +859,7 @@ public final class MainController implements AutoCloseable {
             setContentDisplay(ContentDisplay.GRAPHIC_ONLY);
         }
 
+        /** Renders the chat at key or clears the cell when empty. */
         @Override protected void updateItem(String key, boolean empty) {
             super.updateItem(key, empty);
             setText(null);
@@ -857,11 +887,15 @@ public final class MainController implements AutoCloseable {
         }
     }
 
+    /** Opens contact management for the active registered account. */
     @FXML private void manage() {
         if(active!=null && active.online() && active.realAccount()) ConversationActions.contacts(active, accountList.getScene().getWindow());
     }
+    /** Opens username search for the connected account. */
     @FXML private void findPeople() { if (active != null && active.online()) ConversationActions.find(active, accountList.getScene().getWindow()); }
+    /** Opens group management for the connected account. */
     @FXML private void groups() { if (active != null && active.online()) ConversationActions.groups(active, accountList.getScene().getWindow()); }
+    /** Opens the active user's own profile for editing. */
     @FXML private void profile() { if (active != null && active.online()) ConversationActions.profile(active, accountList.getScene().getWindow(), active.name(), true); }
     @FXML private Label brand;
     @FXML private HBox pinBar;
@@ -873,6 +907,7 @@ public final class MainController implements AutoCloseable {
     private final InvalidationListener pinChanged=v -> queuePin();
     private final InvalidationListener retryChanged=v -> updateControls();
 
+    /** Schedules a pin refresh and invalidates requests for the previous conversation. */
     private void queuePin() {
         pinRequest++;
         pinDelay.stop();
@@ -884,6 +919,7 @@ public final class MainController implements AutoCloseable {
         if (chat>0 && !controllerClosed) pinDelay.playFromStart();
     }
 
+    /** Loads the pinned message and ignores replies for an outdated account or request. */
     private void loadPin() {
         var account=active;
         long chat=pinnedChat, version=pinRequest;
@@ -929,6 +965,7 @@ public final class MainController implements AutoCloseable {
         });
     }
 
+    /** Locates the current pinned message in the conversation or its history. */
     @FXML private void jumpToPin() {
         if(pinnedId<=0 || shown==null || active!=pinOwner || pinnedChat!=active.chatId(active.current())) return;
         for(int i=0;i<shown.size();i++) if(shown.get(i).messageId()==pinnedId) {
@@ -939,7 +976,9 @@ public final class MainController implements AutoCloseable {
         // Server pagination is exclusive. Start at id + 1 to include the original and its context.
         openHistory(pinnedId);
     }
+    /** Starts confirmation for removing the active chat's pin. */
     @FXML private void removePin(){confirmUnpin(active,pinnedId);}
+    /** Confirms removal of message id only if account is still active. */
     private void confirmUnpin(AccountContext account,long id) {
         if(id<=0 || account==null || active!=account) return;
         long chat=account.chatId(account.current());
@@ -947,9 +986,13 @@ public final class MainController implements AutoCloseable {
                 && active==account && chat==account.chatId(account.current()))
             enhanceMessage(account,JsonCodec.object("MESSAGE_PIN").put("messageId",id).put("active",false));
     }
+    /** Opens the action for retrying saved outgoing messages. */
     @FXML private void retrySending(){messageAction("Retry sending");}
+    /** Shows delivery states and the active account's latest send progress. */
     @FXML private void messageStates(){ConversationActions.states(stage(),active);}
+    /** Opens the current conversation's history without targeting a message. */
     @FXML private void history(){openHistory(0);}
+    /** Opens history for the active chat and optionally positions it at focusId. */
     private void openHistory(long focusId){
         if(active==null || !active.online()) return;
         playbackRequest++; player.stop();
@@ -958,8 +1001,11 @@ public final class MainController implements AutoCloseable {
         });
     }
 
+    /** Starts an audio call for the active account. */
     @FXML private void audioCall(){if(active!=null)callWindows.start(active,"AUDIO");}
+    /** Starts a video call for the active account. */
     @FXML private void videoCall(){if(active!=null)callWindows.start(active,"VIDEO");}
+    /** Looks up mention candidates for the current input and conversation. */
     private void suggestMentions(){
         if(active==null||!active.online()||!active.realAccount()||!messageInput.isFocused()||!active.canSend(active.current())){mentionSuggestions.hide();return;}
         var account=active;String chat=account.current(),value=messageInput.getText();int caret=messageInput.getCaretPosition();
@@ -972,6 +1018,7 @@ public final class MainController implements AutoCloseable {
             if(mentionSuggestions.getItems().isEmpty())mentionSuggestions.hide();else if(!mentionSuggestions.isShowing())mentionSuggestions.show(messageInput,javafx.geometry.Side.TOP,0,0);
         });
     }
+    /** Loads group members so the user can insert a mention. */
     @FXML private void mention() {
         if(active==null || !active.online() || active.chatId(active.current())==0) return;
         var account=active;
@@ -986,6 +1033,7 @@ public final class MainController implements AutoCloseable {
                     .ifPresent(name -> { if(active==account && java.util.Objects.equals(conversation, account.current())) { messageInput.insertText(messageInput.getCaretPosition(), "@"+name+" "); messageInput.requestFocus(); } });
         });
     }
+    /** Dispatches the chosen message action for the connected account. */
     private void messageAction(String action) {
         if(active==null || !active.realAccount() || !active.online()) return;
         var account=active;
@@ -1031,6 +1079,7 @@ public final class MainController implements AutoCloseable {
             }
         }
     }
+    /** Submits a message change request only while account remains active and online. */
     private void enhanceMessage(AccountContext account,com.fasterxml.jackson.databind.node.ObjectNode request){
         if(active!=account||!account.online())return;
         account.operation(request).whenComplete((r,error)->{if(error!=null){
@@ -1039,11 +1088,13 @@ public final class MainController implements AutoCloseable {
             else ConversationActions.error(error);
         } else {account.notice("Message updated");if(active==account)queuePin();}});
     }
+    /** Deletes the selected message locally for the account or for everyone after confirmation. */
     private void deleteSelectedMessage(boolean everyone) {
         var account=active;var line=messagesList.getSelectionModel().getSelectedItem();
         if(account==null||!account.online()||!account.realAccount()||line==null||!line.stored()||line.kind()==ChatLine.Kind.SYSTEM||(everyone&&line.kind()!=ChatLine.Kind.OWN))return;
         if(ConversationActions.confirm(messagesList.getScene().getWindow(),"Delete message?",everyone?"This removes your selected message for everyone in the conversation.":"This hides the selected message only for you. Other participants keep their copy.","Delete"))account.deleteMessage(line.messageId(),everyone);
     }
+    /** Enables window actions according to connection, recipient and transfer state. */
     private void updateControls() {
         State state = active == null ? State.DISCONNECTED : active.stateProperty().get();
         boolean online = state == State.ONLINE;
@@ -1078,6 +1129,7 @@ public final class MainController implements AutoCloseable {
         connectionStateLabel.getStyleClass().setAll("label", "state-badge", styleOf(state));
     }
 
+    /** Refreshes recipient choices while preserving the current selection when possible. */
     private void keepRecipient() {
         switching = true;
         try {
@@ -1095,11 +1147,13 @@ public final class MainController implements AutoCloseable {
         showConversation(); updateControls();
     }
 
+    /** Invalidates a pending scroll so it cannot move a newly selected chat. */
     private void cancelTailScroll() {
         tailGeneration++;
         tailQueued = false;
     }
 
+    /** Schedules a single scroll to the latest message after layout. */
     private void scrollToEnd() {
         if (tailQueued || shown == null || controllerClosed) return;
         tailQueued = true;
@@ -1115,6 +1169,7 @@ public final class MainController implements AutoCloseable {
         });
     }
 
+    /** Maps the connection state to its lowercase CSS class. */
     private static String styleOf(State state) {
         return "state-" + state.name().toLowerCase(Locale.ROOT);
     }
@@ -1130,6 +1185,7 @@ public final class MainController implements AutoCloseable {
         private AccountContext bound;
         private String renderedPhoto;
 
+        /** Creates the account row with name, connection status and unread badge. */
         AccountCell() {
             name.getStyleClass().add("account-name");
             badge.getStyleClass().add("unread-badge");
@@ -1146,6 +1202,7 @@ public final class MainController implements AutoCloseable {
             row.setAlignment(javafx.geometry.Pos.CENTER_LEFT);
         }
 
+        /** Unbinds the previous account before showing item or clearing an empty cell. */
         @Override
         protected void updateItem(AccountContext item, boolean empty) {
             super.updateItem(item, empty);
@@ -1166,6 +1223,7 @@ public final class MainController implements AutoCloseable {
             setGraphic(row);
         }
 
+        /** Refreshes the bound account's name, avatar and status indicators. */
         private void redraw() {
             name.setText(bound.name());
             String data = bound.ownPhotoProperty().get();
@@ -1229,7 +1287,9 @@ public final class MainController implements AutoCloseable {
             if(line!=null && line.hasAttachment() && line.attachment().voice()) drawAttachment();
         };
         private final javafx.beans.WeakInvalidationListener weakAttachment=new javafx.beans.WeakInvalidationListener(attachmentChanged);
+        /** Creates a message cell for the live conversation. */
         MessageCell() { this(false); }
+        /** Configures message and attachment actions, adapting controls for history mode. */
         MessageCell(boolean history) {
             this.history=history;
             openFile.getStyleClass().add("file-action");
@@ -1327,11 +1387,13 @@ public final class MainController implements AutoCloseable {
             setContentDisplay(ContentDisplay.GRAPHIC_ONLY);
         }
 
+        /** Measures the message row at the supplied width so wrapped content fits. */
         @Override protected double computePrefHeight(double width) {
             if (getGraphic() != row) return super.computePrefHeight(width);
             return snappedTopInset() + row.prefHeight(layoutWidth.get()) + snappedBottomInset();
         }
 
+        /** Clears recycled styles and renders line when the cell is populated. */
         @Override
         protected void updateItem(ChatLine line, boolean empty) {
             super.updateItem(line, empty);
@@ -1378,6 +1440,7 @@ public final class MainController implements AutoCloseable {
             setGraphic(row);
         }
 
+        /** Detaches the previous transfer listeners and binds progress to next. */
         private void bindTransfer(Transfer next) {
             if (transfer != null) {
                 transfer.progressProperty().removeListener(weakAttachment);
@@ -1392,6 +1455,7 @@ public final class MainController implements AutoCloseable {
             }
         }
 
+        /** Selects the file, image or voice controls for the current attachment. */
         private void drawAttachment() {
             var file = line == null ? null : line.attachment();
             boolean isVoice = file != null && file.voice();
@@ -1454,10 +1518,7 @@ public final class MainController implements AutoCloseable {
             fileAction.setDisable(!running && !online);
         }
 
-        /**
-         * The picture, a note while it loads or why it cannot be shown, or a button for a big image (over
-         * IMAGE_AUTO_BYTES nothing is downloaded until the user asks).
-         */
+        /** Shows a preview or status for file. Images above the automatic size limit require an explicit download. */
         private void drawPreview(labnet.protocol.ChatMessage.Attachment file) {
             long id = file.attachmentId();
             var image = thumbnails.get(id);
@@ -1487,6 +1548,7 @@ public final class MainController implements AutoCloseable {
             else showPreview(image, null, null);
         }
 
+        /** Displays image when decoded or shows the fallback note and button. */
         private void showPreview(javafx.scene.image.Image image, String note, String button) {
             preview.setImage(image);
             boolean decoded = image != null && image.getWidth() > 0;
@@ -1510,6 +1572,7 @@ public final class MainController implements AutoCloseable {
             drawAttachment();
         }
 
+        /** Opens the current image attachment after resolving its local file. */
         private void openImage() {
             if (line == null || !line.hasAttachment() || active == null) return;
             var file = line.attachment(); var account = active; long epoch = mediaEpoch;
@@ -1521,18 +1584,13 @@ public final class MainController implements AutoCloseable {
             });
         }
 
-        /**
-         * БЪДЕЩО НАДГРАЖДАНЕ (заготовка, не е част от 9та стъпка; засега никой не я извиква).
-         * Идеята: бутон „Open“ върху изтеглено видео (тип video/*) дава файла, вече проверен със SHA-256,
-         * на плейъра на системата чрез HostServices.showDocument (в Windows: Media Player или Films and TV).
-         * Само за видео типове, за да не се стартира като програма файл, изпратен от друг потребител.
-         * Сега видеото се изпраща и изтегля като всеки друг файл — това иска NEP 4.1.18. Плейър в самия чат
-         * би изисквал модула javafx-media (само H.264/AAC) и е оставен нарочно.
-         */
+        /** Reserved for opening a verified video in the system player. This unused method always throws. Video
+         * attachments currently use the normal download flow. */
         private void openVideo() {
             throw new UnsupportedOperationException("Future upgrade: open a downloaded video in the system player");
         }
 
+        /** Obtains a verified document for the current line before opening it. */
         private void openDocument() {
             if(line==null || !line.hasAttachment() || active==null || !active.filesSupported()) return;
             if(AccountContext.isImage(line.attachment())) {openImage();return;}
@@ -1561,6 +1619,7 @@ public final class MainController implements AutoCloseable {
             });
         }
 
+        /** Cancels an active download or prompts for a destination to save the attachment. */
         private void fileAction() {
             if (line == null || !line.hasAttachment() || active == null) return;
             if (transfer != null && transfer.running()) { transfer.cancel(); return; }
@@ -1574,6 +1633,7 @@ public final class MainController implements AutoCloseable {
             drawAttachment();
         }
 
+        /** Converts horizontal position x within width into a voice playback position. */
         private void seekVoice(double x, double width) {
             if (line != null && line.hasAttachment() && line.attachment().voice()
                     && player.currentProperty().get() == line.attachment().attachmentId()
@@ -1582,7 +1642,9 @@ public final class MainController implements AutoCloseable {
             }
         }
 
+        /** Parses the selected voice speed as a playback multiplier. */
         private double playbackRate(){return Double.parseDouble(voiceSpeed.getValue().replace("×",""));}
+        /** Resolves the current voice attachment and controls its playback. */
         private void play() {
             if (line == null || !line.hasAttachment() || active == null) return;
             var account = active;

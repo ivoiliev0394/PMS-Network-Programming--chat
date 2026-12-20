@@ -21,24 +21,34 @@ import java.io.ByteArrayOutputStream;
 /** No DB/devices: real UDP sockets, authenticated frames, reordering and isolation. */
 public final class Step11MediaDemo {
     private static int checks;
+    /** Counts the named media check or raises an assertion when ok is false. */
     private static void check(boolean ok,String name){if(!ok)throw new AssertionError(name);checks++;}
     private static final class Client implements AutoCloseable {
         final UUID call; final SecureMediaRelay.Credentials keys;final DatagramSocket socket;
         long sequence;
+        /** Allocates an endpoint for call and opens a UDP socket to relay. */
         Client(SecureMediaRelay relay,UUID call)throws Exception{this.call=call;keys=relay.add(call);socket=new DatagramSocket();socket.connect(InetAddress.getLoopbackAddress(),relay.port());socket.setSoTimeout(2000);}
+        /** Encodes and sends payload with the requested kind, frame, part index and fragment count. */
         byte[] send(byte kind,long frame,int part,int parts,byte[] payload)throws Exception {
             var p=new MediaPacket(call,keys.endpoint(),++sequence,keys.endpoint(),frame,System.currentTimeMillis(),kind,part,parts,payload);
             byte[] data=p.encode(keys.up());raw(data);return data;
         }
+        /** Sends prebuilt datagram data through the connected test socket. */
         void raw(byte[] data)throws Exception{socket.send(new DatagramPacket(data,data.length));}
+        /** Receives and decodes one relay datagram for this client. */
         MediaPacket receive()throws Exception{byte[] bytes=new byte[1201];var d=new DatagramPacket(bytes,bytes.length);socket.receive(d);return MediaPacket.decode(bytes,d.getLength(),keys.down());}
+        /** Registers the endpoint with a probe and checks its acknowledgement. */
         void hello()throws Exception{send(MediaPacket.HELLO,0,0,1,new byte[0]);check(receive().kind()==MediaPacket.HELLO,"authenticated relay handshake");}
+        /** Asserts that no media packet arrives within the observation window. */
         void none()throws Exception{socket.setSoTimeout(250);try{receive();throw new AssertionError("Unexpected UDP packet");}catch(SocketTimeoutException expected){checks++;}finally{socket.setSoTimeout(2000);}}
+        /** Closes the test socket and erases the endpoint's media keys. */
         @Override public void close(){socket.close();Arrays.fill(keys.up(),(byte)0);Arrays.fill(keys.down(),(byte)0);}
     }
+    /** Waits for the requested revision and phase in the device state queue. */
     private static DeviceWorker.State phase(LinkedBlockingQueue<DeviceWorker.State> states,long revision,DeviceWorker.Phase phase)throws Exception{
         long end=System.nanoTime()+TimeUnit.SECONDS.toNanos(3);while(System.nanoTime()<end){var state=states.poll(100,TimeUnit.MILLISECONDS);if(state!=null&&state.revision()==revision&&state.phase()==phase)return state;}throw new AssertionError("Missing device phase "+phase+" for revision "+revision);
     }
+    /** Exercises device changes and shutdown using a controlled worker and observed state transitions. */
     private static void deviceLifecycle()throws Exception {
         var states=new LinkedBlockingQueue<DeviceWorker.State>();var active=new AtomicInteger();var released=new AtomicInteger();
         var worker=new DeviceWorker<String>("fake-device",(config,run)->{
@@ -65,6 +75,7 @@ public final class Step11MediaDemo {
         check(normal.contains("7")&&normal.stream().anyMatch(x->x.contains("transpose=clock,hflip,scale=320:240")),"normal quality and rotation/mirror");
         check(low.contains("10")&&low.stream().anyMatch(x->x.contains("transpose=cclock,scale=160:120")),"low quality and rotation");
     }
+    /** Checks media transport, relay behavior and device lifecycle with local fixtures. */
     public static void main(String[] args)throws Exception {
         byte[] secret=ResumeSecret.generate();check(secret.length==32,"256-bit token");check(Arrays.equals(secret,ResumeSecret.decode(ResumeSecret.encode(secret))),"token encoding");check(!Arrays.equals(secret,ResumeSecret.digest(secret)),"digest only");check(!Arrays.equals(secret,ResumeSecret.generate()),"fresh randomness");
         var clock=new AtomicLong();var limiter=new LoginLimiter(clock::get,3,10);for(int i=0;i<3;i++)check(limiter.allow("alice","ip"),"registration budget");check(!limiter.allow("alice","other-ip"),"account registration budget");for(int i=0;i<7;i++)check(limiter.allow("user"+i,"ip"),"registration IP budget");check(!limiter.allow("other","ip"),"IP rotation by username denied");clock.addAndGet(TimeUnit.MINUTES.toNanos(1));check(limiter.allow("alice","ip"),"window expiry");

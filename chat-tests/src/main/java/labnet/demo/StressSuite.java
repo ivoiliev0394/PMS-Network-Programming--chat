@@ -30,6 +30,7 @@ public final class StressSuite {
     private static final Random RANDOM = new Random(9);
     private static final AtomicInteger checks = new AtomicInteger();
 
+    /** Runs the single opt-in stress scenario selected by args after checking the test environment. */
     public static void main(String[] args) throws Exception {
         if (args.length != 1 || !Set.of("steady", "spike", "files", "mixed").contains(args[0])) {
             throw new IllegalArgumentException("Select -Dstress=steady, spike, files or mixed");
@@ -68,6 +69,7 @@ public final class StressSuite {
         System.out.printf("PASS stress %s (%d assertions)%n", args[0], checks.get());
     }
 
+    /** Runs paced or spike traffic against db with server files in folder. */
     private static void textLoad(DbConfig db, Path folder, boolean spike) throws Exception {
         String suffix = UUID.randomUUID().toString().substring(0, 8);
         var clients = new ArrayList<Client>();
@@ -98,6 +100,8 @@ public final class StressSuite {
         }
     }
 
+    /** Coordinates clients in chat using a message prefix, per-client count and peak flag, then checks delivery
+     * and latency. */
     private static void phase(List<Client> clients, long chat, String prefix, int perClient, boolean peak)
             throws Exception {
         var expected = ConcurrentHashMap.<Long>newKeySet();
@@ -177,6 +181,7 @@ public final class StressSuite {
         maxDbQueued = new AtomicInteger(),
         metricSamples = new AtomicInteger();
 
+    /** Retries eligible failures through client while preserving the original message request. */
     private static JsonNode reliableSend(
             Client client, ObjectNode request
     ) throws Exception {
@@ -233,6 +238,7 @@ public final class StressSuite {
         throw new AssertionError("Unexpected retry exit");
     }
 
+    /** Counts a successful concurrent check or fails with reason when ok is false. */
     private static void check(boolean ok, String reason) {
         if (!ok) throw new AssertionError(reason);
         checks.incrementAndGet();
@@ -244,6 +250,7 @@ public final class StressSuite {
         final String name;
         final BlockingQueue<JsonNode> events = new LinkedBlockingQueue<>();
 
+        /** Opens a named stress client on the local TLS port. */
         Client(int port, String name) throws Exception {
             this.name = name;
             conn = new ChatConnection("localhost", port, new DemoKeys().clientContext(true), e -> {}, e -> {
@@ -251,6 +258,7 @@ public final class StressSuite {
             });
         }
 
+        /** Registers the client, signs in and negotiates protocol version two. */
         void login() throws Exception {
             check(request(REGISTER, new Named(name, bytes(PASSWORD)).pack()).type() == OK, "register " + name);
             check(request(PASSWORD_AUTH, new Named(name, bytes(PASSWORD)).pack()).type() == OK, "auth " + name);
@@ -258,34 +266,41 @@ public final class StressSuite {
             check(op(JsonCodec.object("HELLO").put("protocol", 2)).path("protocol").asInt() == 2, "HELLO");
         }
 
+        /** Sends the supplied frame type and body and waits for its reply. */
         Frame request(int type, byte[] body) throws Exception { return conn.request(type, body); }
 
+        /** Executes JSON request n and returns the decoded response for the workload. */
         JsonNode op(ObjectNode n) throws Exception {
             Frame response = request(JSON, JsonCodec.encode(n));
             if (response.type() != DATA) throw new AssertionError(n.path("type").asText() + ": " + text(response.body()));
             return JsonCodec.parse(response.body());
         }
 
+        /** Starts an upload with filename, media type, byte size, digest and voice flag. */
         JsonNode start(String fileName, String type, long size, String sha, boolean voice) throws Exception {
             var n = JsonCodec.object("FILE_UPLOAD_START").put("fileName", fileName).put("contentType", type).put("size", size).put("sha256", sha);
             if (voice) n.put("voice", true);
             return op(n);
         }
 
+        /** Builds a frame for part of uploadId using length bytes from data starting at offset. */
         Frame part(long uploadId, int part, byte[] data, int offset, int length) throws Exception {
             var body = ByteBuffer.allocate(12 + length).putLong(uploadId).putInt(part).put(data, offset, length).array();
             return request(FILE_PART, body);
         }
 
+        /** Selects part from data for uploadId and checks its acknowledgement. */
         void sendPart(long uploadId, byte[] data, int part) throws Exception {
             int from = part * FileService.PART_BYTES, length = Math.min(FileService.PART_BYTES, data.length - from);
             Frame ok = part(uploadId, part, data, from, length);
             check(ok.type() == OK, "part " + part + " got " + describe(ok));
         }
 
+        /** Finalizes uploadId and returns the attachment metadata. */
         JsonNode finish(long uploadId) throws Exception { return op(JsonCodec.object("FILE_UPLOAD_FINISH").put("uploadId", uploadId)); }
 
-        /** START, every part in order, FINISH: the attachment id. */
+        /** Uploads data in order using the supplied filename, media type and voice flag, then returns the finish
+         * reply containing the attachment ID. */
         JsonNode upload(String fileName, String type, byte[] data, boolean voice) throws Exception {
             var ready = start(fileName, type, data.length, sha(data), voice);
             long uploadId = ready.path("uploadId").asLong();
@@ -293,16 +308,18 @@ public final class StressSuite {
             return finish(uploadId);
         }
 
+        /** Posts attachmentId as a message in chat. */
         JsonNode send(long chat, long attachmentId) throws Exception {
             return op(JsonCodec.object("MESSAGE_SEND").put("chatId", chat).put("clientMessageId", UUID.randomUUID().toString())
                     .put("attachmentId", attachmentId)).path("message");
         }
 
+        /** Requests length bytes from attachmentId starting at offset. */
         Frame chunk(long attachmentId, long offset, int length) throws Exception {
             return request(FILE_CHUNK, ByteBuffer.allocate(20).putLong(attachmentId).putLong(offset).putInt(length).array());
         }
 
-        /** OPEN and every chunk: the bytes. */
+        /** Opens attachmentId and retrieves all chunks in order as a byte array. */
         byte[] download(long attachmentId) throws Exception {
             var ready = op(JsonCodec.object("FILE_DOWNLOAD_OPEN").put("attachmentId", attachmentId));
             check("FILE_DOWNLOAD_READY".equals(ready.path("type").asText()), "download ready");
@@ -318,20 +335,25 @@ public final class StressSuite {
             return bytes;
         }
 
+        /** Closes the stress client's connection. */
         public void close() { conn.close(); }
     }
 
+    /** Formats a protocol frame for load-test diagnostics. */
     private static String describe(Frame frame) {
         try { return frame.type() == ERROR ? "ERROR " + text(frame.body()) : "type " + frame.type(); }
         catch (Exception unreadable) { return "type " + frame.type(); }
     }
 
+    /** Creates a test payload of size bytes. */
     static byte[] random(int size) { var data = new byte[size]; RANDOM.nextBytes(data); return data; }
 
+    /** Calculates the SHA-256 digest of data for transfer verification. */
     static String sha(byte[] data) throws Exception {
         return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(data));
     }
 
+    /** Counts entries in folder that match glob. */
     private static long count(Path folder, String glob) throws Exception {
         try (Stream<Path> files = Files.list(folder)) {
             var matcher = folder.getFileSystem().getPathMatcher("glob:" + glob);
@@ -339,6 +361,7 @@ public final class StressSuite {
         }
     }
 
+    /** Runs count simultaneous transfers of size bytes using db and the supplied storage folder. */
     private static void concurrentTransfers(
             DbConfig db, Path folder, int count, int size
     ) throws Exception {
@@ -478,6 +501,7 @@ public final class StressSuite {
         }
     }
 
+    /** Exercises messages and file traffic together against db with files stored in folder. */
     private static void mixedWorkload(
             DbConfig db, Path folder
     ) throws Exception {

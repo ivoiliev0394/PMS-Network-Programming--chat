@@ -12,6 +12,7 @@ import java.util.function.Consumer;
 
 public final class ChatConnection implements AutoCloseable {
     public record Message(String author, String text) {
+        /** Formats the author and message text for console output. */
         public String toString() { return "[" + author + "] " + text; }
     }
     // Retain the actual TCP transport: SSLSocket.close() can wait for a TLS write lock.
@@ -26,11 +27,13 @@ public final class ChatConnection implements AutoCloseable {
     private final CompletableFuture<Void> ended = new CompletableFuture<>();
     private long lastId;
 
+    /** Connects to host and port with optional TLS and forwards incoming chat messages to events. */
     public ChatConnection(String host, int port, SSLContext tls, Consumer<Message> events) throws IOException {
         this(host, port, tls, events, null);
     }
 
-    /** {@code jsonEvents} receives the UTF-8 body of every EVENT_JSON frame (after HELLO, protocol v2). */
+    /** Connects to host and port with optional TLS. The events callback handles binary messages and jsonEvents
+     * receives UTF-8 events after HELLO. */
     public ChatConnection(String host, int port, SSLContext tls, Consumer<Message> events,
                           Consumer<String> jsonEvents) throws IOException {
         this.events = events;
@@ -60,6 +63,7 @@ public final class ChatConnection implements AutoCloseable {
         }
         Thread.ofVirtual().name("chat-receiver").start(this::receive);
     }
+    /** Reads frames from the socket and routes events separately from correlated replies. */
     private void receive() {
         try {
             while (true) {
@@ -89,14 +93,17 @@ public final class ChatConnection implements AutoCloseable {
     }
     /** A write was attempted; an IOException cannot prove that the peer received nothing. */
     public static final class WriteOutcomeUnknown extends IOException {
+        /** Preserves the write failure cause when delivery cannot be determined. */
         public WriteOutcomeUnknown(IOException cause) { super("TCP write outcome unknown", cause); }
     }
 
+    /** Writes the encoded bytes to output and flags an uncertain outcome on I/O failure. */
     static void writeFrame(OutputStream output, byte[] bytes) throws WriteOutcomeUnknown {
         try { output.write(bytes); }
         catch (IOException failure) { throw new WriteOutcomeUnknown(failure); }
     }
 
+    /** Assigns a request ID to type and body, writes the frame and returns its reply future. */
     public synchronized CompletableFuture<Frame> submit(int type, byte[] body) throws IOException {
         if (closed.get() || transport.isClosed() || socket.isClosed()) throw new EOFException("Connection closed");
         if (pending.size() >= 4) throw new IOException("Four requests already pending");
@@ -108,17 +115,14 @@ public final class ChatConnection implements AutoCloseable {
         catch (WriteOutcomeUnknown failure) { close(); throw failure; }
         return reply;
     }
+    /** Submits type and body and waits up to eight seconds for the reply. */
     public Frame request(int type, byte[] body) throws Exception {
         return submit(type, body).get(8, TimeUnit.SECONDS);
     }
+    /** Exposes the future that signals termination of the connection. */
     public CompletableFuture<Void> ended() { return ended; }
-    /**
-     * Abort the transport without waiting for a TLS close_notify/write lock. For orderly
-     * application logout ChatService.disconnect() sends QUIT and waits for its reply first.
-     * The layered SSLSocket owns no separate TCP descriptor; closing the underlying socket
-     * wakes blocked I/O. receive() then fails pending requests and completes ended().
-     * An abort intentionally does not guarantee delivery of a TLS close_notify alert.
-     */
+    /** Closes the TCP socket to wake blocked I/O without waiting for the TLS writer or guaranteeing a close alert.
+     * The reader fails pending requests. Use ChatService.disconnect() for orderly logout. */
     @Override public void close() {
         if (!closed.compareAndSet(false, true)) return;
         try { transport.close(); } catch (IOException ignored) {}

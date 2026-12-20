@@ -59,10 +59,13 @@ public final class UiText {
             entry("BAD_VOICE", "Not a valid voice recording (WAV)"),
             entry("FILE_NOT_READY", "The file is not ready yet"));
 
+    /** Prevents construction of this UI formatting utility. */
     private UiText() {}
 
+    /** Locates the local directory used for demo TLS keys. */
     public static Path keyDirectory() { return Path.of(".local", "tls").toAbsolutePath(); }
 
+    /** Maps a connection state to a readable label. */
     public static String state(State state) {
         return switch (state) {
             case DISCONNECTED -> "Disconnected";
@@ -72,10 +75,12 @@ public final class UiText {
         };
     }
 
+    /** Combines the state label with an explanation when a failure cause is available. */
     public static String state(State state, Throwable cause) {
         return cause == null ? state(state) : state(state) + ": " + describe(cause);
     }
 
+    /** Unwraps the error and selects an actionable message for the user. */
     public static String describe(Throwable error) {
         Throwable e = error;
         while ((e instanceof CompletionException || e instanceof ExecutionException) && e.getCause() != null)
@@ -101,14 +106,14 @@ public final class UiText {
         return "Unexpected error (" + e.getClass().getSimpleName() + ")";
     }
 
-    /** 900 B, 12.5 KB, 3.4 MB (1 KB = 1024 bytes). */
+    /** Formats bytes as a compact file size using 1024 bytes per kilobyte. */
     public static String size(long bytes) {
         if (bytes < 1024) return bytes + " B";
         if (bytes < 1024 * 1024) return String.format(java.util.Locale.ROOT, "%.1f KB", bytes / 1024.0);
         return String.format(java.util.Locale.ROOT, "%.1f MB", bytes / (1024.0 * 1024));
     }
 
-    /** 75 000 ms → 1:15. */
+    /** Formats a duration in milliseconds as minutes and seconds. */
     public static String duration(long millis) {
         long seconds = Math.max(0, millis) / 1000;
         return seconds / 60 + ":" + String.format(java.util.Locale.ROOT, "%02d", seconds % 60);
@@ -135,6 +140,7 @@ public final class UiText {
         return presence.statusText() == null || presence.statusText().isBlank() ? state : state + " · " + presence.statusText();
     }
 
+    /** Formats the last-seen timestamp in local time or displays Offline when absent. */
     private static String lastSeen(java.time.Instant at) {
         if (at == null) return "Offline";
         var time = java.time.LocalDateTime.ofInstant(at, java.time.ZoneId.systemDefault());

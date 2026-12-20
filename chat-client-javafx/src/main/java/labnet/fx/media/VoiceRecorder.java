@@ -25,6 +25,7 @@ public final class VoiceRecorder {
     private volatile boolean running = true, discarded;
     private boolean released;
 
+    /** Takes ownership of the audio capture line for this recording. */
     private VoiceRecorder(TargetDataLine line) { this.line = line; }
 
     /** Opens the microphone and starts recording; fails if there is no usable microphone. */
@@ -39,6 +40,7 @@ public final class VoiceRecorder {
         return recorder;
     }
 
+    /** Reads microphone samples into the recording buffer in short intervals. */
     private void capture() {
         var buffer = new byte[BYTES_PER_SECOND / 10];   // 100 ms
         var recorded = new ByteArrayOutputStream(BYTES_PER_SECOND * 10);
@@ -54,15 +56,14 @@ public final class VoiceRecorder {
         }
     }
 
+    /** Returns the time since recording started in milliseconds. */
     public long elapsedMillis() { return (System.nanoTime() - started) / 1_000_000; }
 
     /** True when the recording stopped by itself at the time limit. */
     public boolean finished() { return samples.isDone(); }
 
-    /**
-     * Stops and writes the WAV into {@code folder}. Completes with null when the recording is shorter than
-     * {@link #MIN_MILLIS} (a click by mistake) or was discarded.
-     */
+    /** Stops capture and saves a WAV file in folder, completing with null for discarded audio or recordings
+     * shorter than the minimum duration. */
     public CompletableFuture<Path> stop(Path folder) {
         running = false;
         releaseAsync();
@@ -80,10 +81,12 @@ public final class VoiceRecorder {
         }, runnable -> Thread.ofVirtual().start(runnable));
     }
 
+    /** Stops and closes the microphone line once. */
     private synchronized void releaseLine() {
         if(released)return;
         try { line.stop(); } finally { line.close(); released=true; }
     }
+    /** Releases the recording line on a background thread. */
     private void releaseAsync() {
         Thread.ofVirtual().name("release-voice-recorder").start(()->{try{releaseLine();}catch(RuntimeException failure){samples.completeExceptionally(failure);}});
     }
@@ -94,5 +97,6 @@ public final class VoiceRecorder {
         releaseAsync();
         return samples.thenApply(ignored -> null);
     }
+    /** Discards the captured audio and requests release of the microphone. */
     public void discard() { discardAndRelease(); }
 }

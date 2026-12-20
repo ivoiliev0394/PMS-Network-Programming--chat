@@ -10,11 +10,14 @@ import labnet.Frame;
 
 /** Deterministically inject a write failure after the full frame has already reached the output. */
 public final class WriteOutcomeDemo {
+    /** Tests ambiguous writes and pending reply cleanup over plain and TLS connections. */
     public static void main(String[] args) throws Exception {
         byte[] frame = new Frame(Frame.ECHO, 1, Frame.bytes("Чат")).encode().array();
         var received = new ByteArrayOutputStream();
         var output = new OutputStream() {
+            /** Appends the single byte b to the simulated receiver. */
             @Override public void write(int b) { received.write(b); }
+            /** Captures the full byte array b before raising the simulated write failure. */
             @Override public void write(byte[] b) throws IOException {
                 received.write(b);
                 throw new IOException("simulated failure after write");

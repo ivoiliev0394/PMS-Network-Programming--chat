@@ -23,6 +23,8 @@ public final class SelectorSession extends Session {
     private Write flushed;
     private boolean readPaused;
 
+    /** Registers channel with selector for TLS traffic in room. Uses the removal callback, handshake executor and
+     * permits to manage session lifetime. */
     public SelectorSession(SocketChannel channel, Selector selector, SSLContext tls, Room room,
                            Consumer<Session> removed, Executor handshakeTasks, Semaphore handshakes) throws IOException {
         super(room, removed, handshakes);
@@ -39,9 +41,11 @@ public final class SelectorSession extends Session {
         plain = ByteBuffer.allocate(Frame.HEADER + Frame.MAX_PAYLOAD + engine.getSession().getApplicationBufferSize());
         key = channel.register(selector, SelectionKey.OP_READ, this);
     }
+    /** Reads encrypted channel data when handshake work and backpressure permit. */
     public void read() throws IOException {
         if (!doingTask && !quitting && !readPaused && channel.read(netIn) < 0) close();
     }
+    /** Parses complete frames from the plaintext buffer and retains any partial frame. */
     private void decode() throws IOException {
         plain.flip();
         while (!closed && !quitting && plain.remaining() >= Frame.HEADER) {
@@ -58,6 +62,7 @@ public final class SelectorSession extends Session {
         plain.compact();
         if (plain.position() > 0 && frameStarted == 0) frameStarted = System.nanoTime();
     }
+    /** Feeds buffered network bytes into the TLS engine and preserves unconsumed input. */
     private boolean unwrap() throws IOException {
         netIn.flip();
         var result = engine.unwrap(netIn, plain);
@@ -71,12 +76,14 @@ public final class SelectorSession extends Session {
         return result.bytesConsumed() > 0 || result.bytesProduced() > 0
                 || result.getHandshakeStatus() == SSLEngineResult.HandshakeStatus.FINISHED;
     }
+    /** Wraps plaintext from source into the network output buffer using the TLS engine. */
     private void wrap(ByteBuffer source) throws IOException {
         netOut.clear();
         var result = engine.wrap(source, netOut);
         netOut.flip();
         if (result.getStatus() != SSLEngineResult.Status.OK) throw new IOException("TLS wrap: " + result.getStatus());
     }
+    /** Advances handshake, reads and writes with a chunk limit, pausing input while the output queue is full. */
     public void pump(int chunk) throws IOException {
         if (closed) return;
         if (queuedBytes() >= 128 * 1024) readPaused = true;
@@ -123,12 +130,15 @@ public final class SelectorSession extends Session {
         }
         interests();
     }
+    /** Updates the selection key's read and write interests to match the current session state. */
     private void interests() {
         if (closed || !key.isValid()) return;
         int ops = !doingTask && !quitting && !readPaused ? SelectionKey.OP_READ : 0;
         if (!doingTask && (netOut.hasRemaining() || (established && head() != null))) ops |= SelectionKey.OP_WRITE;
         key.interestOps(ops);
     }
+    /** Wakes the selector so it can process newly queued output. */
     protected void wakeWriter() { key.selector().wakeup(); }
+    /** Cancels the selection key and closes the socket channel. */
     protected void closeTransport() throws IOException { key.cancel(); channel.close(); }
 }

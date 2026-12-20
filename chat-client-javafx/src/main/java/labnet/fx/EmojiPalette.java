@@ -28,6 +28,7 @@ final class EmojiPalette {
     private final Popup popup = new Popup();
     private final LinkedList<String> recent = new LinkedList<>();
 
+    /** Selects the sprite for emoji and sizes the image view to the requested dimensions. */
     private static ImageView icon(String emoji, double size) {
         int i = SYMBOLS.indexOf(emoji);
         var view = new ImageView(ATLAS);
@@ -39,6 +40,7 @@ final class EmojiPalette {
         return view;
     }
 
+    /** Connects the palette button to input while preserving the original text selection. */
     void attach(Button button, TextField input) {
         // Preserve the text range BEFORE a toolbar click transfers keyboard focus.
         var saved = new int[] {input.getAnchor(), input.getCaretPosition()};
@@ -94,8 +96,11 @@ final class EmojiPalette {
             body.lookup(".emoji-key").requestFocus();
         });
     }
+    /** Hides the emoji popup. */
     void hide() { popup.hide(); }
+    /** Closes the popup and clears recently used symbols. */
     void reset() { hide(); recent.clear(); }
+    /** Adds a titled section of items to root and routes selections to pick. */
     private static void section(VBox root,String name,List<String> items,Consumer<String> pick) {
         var title = new Label(name);
         title.getStyleClass().add("emoji-label");
@@ -103,6 +108,7 @@ final class EmojiPalette {
         for (int i=0;i<items.size();i++) grid.add(key(items.get(i),pick),i%6,i/6);
         root.getChildren().addAll(title,grid);
     }
+    /** Creates a button that passes symbol to pick when clicked. */
     static Button key(String symbol,Consumer<String> pick) {
         var b = new Button("",icon(symbol,25));
         b.getStyleClass().add("emoji-key");
@@ -112,6 +118,7 @@ final class EmojiPalette {
         b.setOnAction(e -> pick.accept(symbol));
         return b;
     }
+    /** Rebuilds row from reaction counts and applies animation when requested. */
     static void reactions(FlowPane row,Map<String,Long> counts,boolean animate) {
         row.getChildren().clear();
         for (String symbol : REACTIONS) {
@@ -132,6 +139,7 @@ final class EmojiPalette {
         row.setManaged(row.isVisible());
     }
 
+    /** Maps a grapheme cluster to a palette symbol unless text presentation was requested. */
     private static String paletteSymbol(String cluster) {
         if (cluster.indexOf('\uFE0E')>=0) return null;
         String normalized=cluster.replace("\uFE0F","");
@@ -140,6 +148,7 @@ final class EmojiPalette {
     }
 
     // Treat a grapheme as one unit. Never split skin tones, variation selectors, flags or ZWJ sequences.
+    /** Renders body in plain or rich form depending on the available emoji artwork. */
     static void render(Label plain,TextFlow rich,String body) {
         rich.getChildren().clear();
         plain.setText(body);
@@ -162,6 +171,7 @@ final class EmojiPalette {
             if(start<body.length())rich.getChildren().add(text(body.substring(start)));
         }
     }
+    /** Creates a styled text node for a non-emoji segment. */
     private static Text text(String value) {
         var t = new Text(value);
         t.getStyleClass().add("leaf-text");

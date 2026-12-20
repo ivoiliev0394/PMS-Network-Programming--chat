@@ -125,6 +125,7 @@ public final class PresenceRepository {
         return me == 0 ? List.of() : disconnected(c, me);
     }
 
+    /** Marks user me offline on c while preserving the previous last-seen time for invisible users. */
     private List<Directed> disconnected(Connection c, long me) throws SQLException {
         Row before = load(c, me);
         if (OFFLINE.equals(before.state())) return List.of();
@@ -133,10 +134,8 @@ public final class PresenceRepository {
         return notifications.forPresence(c, change(c, before, load(c, me)));
     }
 
-    /**
-     * The server's sweep: clears expired status messages, sets OFFLINE every user the database still shows online
-     * without a live session (a refused presence write, or the previous run), deletes old read notifications.
-     */
+    /** Reconciles stored presence on c with live sessions, clearing expired statuses, stale online states and old
+     * read notifications. */
     public List<Directed> sweep(Connection c, Set<String> live) throws SQLException {
         var out = new ArrayList<Directed>();
         var expired = new ArrayList<Long>();
@@ -158,10 +157,8 @@ public final class PresenceRepository {
         return out;
     }
 
-    /**
-     * Manual: the chosen state is also kept for the next sign-in. Automatic (the client's inactivity timer): AWAY
-     * only from ONLINE, and back to ONLINE only from an automatic AWAY, so a chosen state is never overwritten.
-     */
+    /** Updates state for user me on c. Manual choices persist across logins, while automatic changes only set away
+     * from online or reverse an automatic away. */
     private Change set(Connection c, long me, String state, boolean auto) throws SQLException {
         Row before = load(c, me);
         if (auto) {
@@ -175,7 +172,7 @@ public final class PresenceRepository {
         return change(c, before, load(c, me));
     }
 
-    /** {@code text} null clears the current status message. */
+    /** Sets the status text and optional expiry in minutes for user me on c. Null text clears it. */
     private Change status(Connection c, long me, String text, Integer minutes) throws SQLException {
         Row before = load(c, me);
         update(c, "UPDATE user_status_messages SET cleared_at=now() WHERE user_id=? AND cleared_at IS NULL", me);
@@ -194,11 +191,8 @@ public final class PresenceRepository {
         return result;
     }
 
-    /**
-     * After a change of profile visibility, contacts, blocks or private chats: whoever stopped seeing a user gets
-     * OFFLINE without status message or last-seen time, whoever started seeing the user gets the current presence.
-     * Without this a viewer would keep showing the last presence it was sent.
-     */
+    /** Compares prior visibility in before with current access on c. Newly allowed viewers get current presence
+     * and former viewers get offline status without private details. */
     public List<Directed> revealed(Connection c, Map<Long, List<Viewer>> before) throws SQLException {
         var out = new ArrayList<Directed>();
         for (var entry : before.entrySet()) {
@@ -217,10 +211,12 @@ public final class PresenceRepository {
         return out;
     }
 
+    /** Builds the before and after presence views and resolves their audience on c. */
     private Change change(Connection c, Row before, Row after) throws SQLException {
         return new Change(before == null ? null : others(before), others(after), self(after), audience(c, after.id()));
     }
 
+    /** Stores state, manual override, preferred status and last-seen time for user me on c. */
     private static void write(Connection c, long me, String state, boolean manual, String preferred, Instant lastSeen) throws SQLException {
         update(c, """
             INSERT INTO user_presence(user_id,state,manual,preferred_state,last_seen_at) VALUES (?,?,?,?,?)
@@ -231,6 +227,7 @@ public final class PresenceRepository {
 
     // ------------------------------------------------------------------ reading
 
+    /** Reads the presence record and profile fields for user me on c. */
     private static Row load(Connection c, long me) throws SQLException {
         try (var q = query(c, """
                 SELECT u.id,u.username,coalesce(p.state,'OFFLINE'),coalesce(p.preferred_state,'ONLINE'),coalesce(p.manual,false),
@@ -245,6 +242,7 @@ public final class PresenceRepository {
         }
     }
 
+    /** Converts a non-null database time to an instant, preserving missing values. */
     private static Instant instant(OffsetDateTime time) { return time == null ? null : time.toInstant(); }
 
     /** A character that shows: not a space of any kind (NBSP included) and not an invisible format character (U+200B). */

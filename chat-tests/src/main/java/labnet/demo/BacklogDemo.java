@@ -15,14 +15,18 @@ import javax.imageio.ImageIO;
 /** No DB, no microphone, no persistent changes to the project. */
 public final class BacklogDemo {
     private static int checks;
+    /** Counts a successful check or fails with message when ok is false. */
     private static void check(boolean ok,String message){if(!ok)throw new AssertionError(message);checks++;}
+    /** Creates an in-memory PNG with the requested width and height. */
     private static String png(int width,int height)throws IOException {
         var out=new ByteArrayOutputStream();ImageIO.write(new BufferedImage(width,height,BufferedImage.TYPE_INT_RGB),"PNG",out);
         return Base64.getEncoder().encodeToString(out.toByteArray());
     }
+    /** Asserts that the photo validator rejects the supplied image data. */
     private static void rejectPhoto(String data)throws Exception {
         try{ChatPhoto.validate(data);}catch(IOException expected){check(true,"photo rejected");return;}throw new AssertionError("Invalid photo accepted");
     }
+    /** Runs regression checks for login limits, photo validation and outstanding chat features. */
     public static void main(String[] args)throws Exception {
         var clock=new AtomicLong();var limiter=new LoginLimiter(clock::get);
         for(int i=0;i<8;i++)check(limiter.allow("alice","ip"+i),"attempt budget");

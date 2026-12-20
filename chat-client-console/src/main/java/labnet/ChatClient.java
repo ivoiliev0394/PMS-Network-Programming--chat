@@ -16,6 +16,7 @@ import static labnet.Frame.*;
 /** Each local client owns its TLS socket, UDP session, reader and request IDs. */
 public final class ChatClient implements AutoCloseable {
     private record Connection(ChatConnection chat, Counter.Monitor monitor) implements AutoCloseable {
+        /** Closes both the chat connection and its UDP monitor. */
         public void close() { chat.close(); monitor.close(); }
     }
     private final Map<String, Connection> clients = new LinkedHashMap<>();
@@ -25,10 +26,12 @@ public final class ChatClient implements AutoCloseable {
     private final int port, udpPort;
     private String current;
 
+    /** Prepares demo TLS for the chat port and UDP monitoring port on host. */
     public ChatClient(String host, int port, int udpPort) throws Exception {
         this.host = host; this.port = port; this.udpPort = udpPort;
         tls = keys.clientContext(true);
     }
+    /** Authenticates name and tracks its connection and UDP monitor, cleaning up on failure. */
     private void open(String name) throws Exception {
         prune();
         if (clients.containsKey(name)) { ConsoleIO.line("Already open: " + name); return; }
@@ -52,9 +55,11 @@ public final class ChatClient implements AutoCloseable {
             throw failure;
         }
     }
+    /** Raises an I/O error with the server's explanation unless reply indicates success. */
     private static void requireOk(Frame reply) throws IOException {
         if (reply.type() != OK) throw new IOException(text(reply.body()));
     }
+    /** Removes disconnected clients from the local session list. */
     private void prune() {
         var iterator = clients.entrySet().iterator();
         while (iterator.hasNext()) {
@@ -65,10 +70,12 @@ public final class ChatClient implements AutoCloseable {
         }
         if (!clients.containsKey(current)) current = clients.keySet().stream().findFirst().orElse(null);
     }
+    /** Formats the reply type and payload for the console. */
     private void show(Frame reply) throws IOException {
         String type = switch (reply.type()) { case OK -> "OK"; case DATA -> "DATA"; default -> "ERROR"; };
         ConsoleIO.line(current + " " + type + " #" + reply.id() + " " + text(reply.body()));
     }
+    /** Executes a console command line and returns false to end the input loop. */
     private boolean command(String line) throws Exception {
         prune();
         String[] args = line.split(" ", 3);
@@ -128,7 +135,9 @@ public final class ChatClient implements AutoCloseable {
         }
         return true;
     }
+    /** Closes every local client and clears the connection registry. */
     public void close() { clients.values().forEach(Connection::close); clients.clear(); }
+    /** Reads server options from args and processes console commands until exit. */
     public static void main(String[] args) throws Exception {
         var opts = new Options(args);
         try (var client = new ChatClient(opts.get("host", "localhost"), opts.number("port", 9000, 1, 65535),

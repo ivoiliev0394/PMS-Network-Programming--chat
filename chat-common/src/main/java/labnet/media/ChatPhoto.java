@@ -8,7 +8,9 @@ import java.util.Base64;
 /** Small JPEG/PNG portraits carried in one bounded JSON frame, never a path supplied by a client. */
 public final class ChatPhoto {
     public static final int MAX_BYTES=24*1024, MAX_SIDE=512;
+    /** Prevents construction of this photo validator. */
     private ChatPhoto() {}
+    /** Decodes encoded Base64, validates JPEG or PNG size and dimensions, and returns canonical Base64. */
     public static String validate(String encoded) throws IOException {
         if(encoded==null || encoded.length()>4*((MAX_BYTES+2)/3)) throw new IOException("Photo too large");
         byte[] data;

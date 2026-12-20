@@ -36,6 +36,7 @@ public final class Room implements AutoCloseable {
         private volatile boolean resumed; // a resumed session may not mint another credential // guarded by Room monitor
         private int authFailures;
         private volatile boolean retired;
+        /** Reports whether this peer has been retired from the room. */
         public boolean retired(){return retired;}
         private String retireReason; // guarded by Room monitor
         private UUID session;            // guarded by the Room monitor
@@ -44,7 +45,9 @@ public final class Room implements AutoCloseable {
         private volatile long lastHeard = System.nanoTime();
         private long lastActivity;
         private long activityChat;
+        /** Queues frame and returns a future reporting whether the write succeeded. */
         public abstract CompletableFuture<Boolean> send(Frame frame);
+        /** Closes this peer's transport and initiates session cleanup. */
         public abstract void close();
         /** Protocol 2 (after HELLO): JSON events, and the heartbeat applies. */
         public boolean json() { return json; }
@@ -69,10 +72,12 @@ public final class Room implements AutoCloseable {
     private volatile boolean multipleDevices;
     /** Opt in before any client connects; preserves the existing demo/single-session behavior otherwise. */
     public synchronized void enableMultipleDevices(){if(!realAccounts||!connected.isEmpty())throw new IllegalStateException("Enable multi-device before connecting");multipleDevices=true;}
+    /** Claims digest for peer unless a different active peer already holds it. */
     private boolean claimDigest(Peer peer,byte[] digest){
         String key=HexFormat.of().formatHex(digest);Peer active=activeResumeDigests.get(key);if(active!=null&&active!=peer)return false;
         releaseDigest(peer);activeResumeDigests.put(key,peer);peer.resumeDigest=digest.clone();return true;
     }
+    /** Removes the peer's resume claim and clears its local digest bytes. */
     private void releaseDigest(Peer peer){if(peer.resumeDigest!=null){activeResumeDigests.remove(HexFormat.of().formatHex(peer.resumeDigest),peer);Arrays.fill(peer.resumeDigest,(byte)0);peer.resumeDigest=null;}}
     private final Map<String, byte[]> tokens;
     private final Set<Peer> connected = new HashSet<>();
@@ -84,6 +89,7 @@ public final class Room implements AutoCloseable {
     private final StoreGateway store;
     private volatile boolean stopping;
     private volatile boolean publicMode;
+    /** Enables deployment restrictions on diagnostic commands and registration attempts. */
     public void publicMode(){publicMode=true;}
     private final boolean realAccounts;
     private final labnet.store.PostgresChatStore accountStore;
@@ -92,16 +98,20 @@ public final class Room implements AutoCloseable {
     private final java.util.concurrent.atomic.AtomicBoolean callTickPending=new java.util.concurrent.atomic.AtomicBoolean();
     private final labnet.presence.PresenceService presence;   // Step 10: only with real accounts
 
+    /** Creates a demo room with the supplied authentication tokens and in-memory storage. */
     public Room(Map<String, byte[]> tokens) {
         this(tokens, new StoreGateway(new MemoryChatStore()));
     }
+    /** Creates a token-based room backed by the supplied store gateway. */
     public Room(Map<String, byte[]> tokens, StoreGateway store) {
         this(tokens, store, null);
     }
+    /** Initializes tokens and store, selecting default upload storage when accountStore is available. */
     public Room(Map<String, byte[]> tokens, StoreGateway store, labnet.store.PostgresChatStore accountStore) {
         this(tokens, store, accountStore, accountStore == null ? null : FileService.defaultDirectory());
     }
-    /** {@code filesDir}: where uploaded files are kept; null turns files off. */
+    /** Builds a room with demo tokens, the store gateway and optional account database. A null filesDir disables
+     * uploads. */
     public Room(Map<String, byte[]> tokens, StoreGateway store, labnet.store.PostgresChatStore accountStore, Path filesDir) {
         this.accountStore = accountStore;
         this.realAccounts = accountStore != null;
@@ -111,19 +121,28 @@ public final class Room implements AutoCloseable {
         this.presence = accountStore == null ? null : new labnet.presence.PresenceService(store, accountStore, this::devices);
         JsonCodec.encode(JsonCodec.object("READY"));   // load Jackson now, not inside the first message (~0.3 s)
     }
+    /** Starts the call relay on the requested bind address and port for registered accounts. */
     public void enableCalls(java.net.InetAddress bind,int port)throws IOException {
         if(!realAccounts || calls!=null)throw new IllegalStateException("Calls require a real database and a single relay");
         calls=new labnet.calls.CallService(accountStore,new labnet.calls.SecureMediaRelay(bind,port),this::callEvent);
     }
+    /** Returns the relay port or minus one when calling is disabled. */
     public int mediaPort(){return calls==null?-1:calls.port();}
+    /** Encodes a signaling event and routes it to the user's connected devices. */
     private void callEvent(String user,ObjectNode event){sendUser(user,new Frame(EVENT_JSON,0,JsonCodec.encode(event)));}
+    /** Checks whether peer is still registered under its current username. */
     private synchronized boolean current(Peer peer){return !peer.retired&&peer.name!=null&&members.getOrDefault(peer.name,new LinkedHashSet<>()).contains(peer);}
+    /** Returns the gateway used for asynchronous storage operations. */
     public StoreGateway store() { return store; }
-    /** Null in demo (memory) mode. */
+    /** Returns the file service, or null when attachment handling is disabled. */
     public FileService files() { return files; }
+    /** Associates a demo authentication token with name. */
     public void provision(String name, byte[] token) { tokens.put(name, token); }
+    /** Tracks peer as a connected transport before login. */
     public synchronized void enter(Peer peer) { connected.add(peer); }
+    /** Increments the count of rejected connections. */
     public void rejected() { rejected.increment(); }
+    /** Summarizes current connections, signed-in accounts and request statistics. */
     public synchronized String stats() {
         return "active=" + connected.size() + ";loggedIn=" + members.values().stream().mapToInt(Set::size).sum()+ ";requests=" + requests.sum()
                 + ";errors=" + errors.sum() + ";errorCodes=" + errorSummary() + ";rejected=" + rejected.sum() + ";workQueued=" + workers.getQueue().size()
@@ -132,6 +151,7 @@ public final class Room implements AutoCloseable {
     }
     /** The server is shutting down: sessions closed from now on end with reason SERVER_STOP. */
     public void stopping() { stopping = true; }
+    /** Shuts down room services, background workers and storage resources. */
     public void close() {
         if(calls!=null)calls.close();
         if (files != null) files.close();   // before the store: no disk task is left to write to it
@@ -146,10 +166,8 @@ public final class Room implements AutoCloseable {
         heartbeatTimeoutMs = millis;
     }
 
-    /**
-     * Step 10: closes every protocol-2 session that sent no frame within the heartbeat timeout (a half-open
-     * connection: the other side is gone but no FIN or RST arrived). Called about once a second by the server loop.
-     */
+    /** Closes protocol version two sessions that sent no frame within the heartbeat timeout. The server loop
+     * checks about once per second. */
     public void checkHeartbeats() {
         if(calls!=null && callTickPending.compareAndSet(false,true))store.write(s->{calls.tick();return null;}).whenComplete((v,e)->callTickPending.set(false));
         long now = System.nanoTime(), limit = TimeUnit.MILLISECONDS.toNanos(heartbeatTimeoutMs);
@@ -162,10 +180,12 @@ public final class Room implements AutoCloseable {
         }
     }
 
-    /** Step 10: null without real accounts. */
+    /** Returns the presence service when registered accounts are enabled, otherwise null. */
     public labnet.presence.PresenceService presence() { return presence; }
 
+    /** Removes peer using the appropriate server-stop or disconnect reason. */
     public void leave(Peer peer) { leave(peer, stopping ? "SERVER_STOP" : "DISCONNECTED"); }
+    /** Retires peer, updates membership and schedules persistent session cleanup with reason. */
     private void leave(Peer peer, String reason) {
         UUID session;
         synchronized (this) {
@@ -192,6 +212,7 @@ public final class Room implements AutoCloseable {
         boolean already=devices(peer.name).stream().anyMatch(p->p.present);peer.present=true;
         if(!already)presence.connected(peer.name);   // only queues a store write
     }
+    /** Registers peer under name after identity and device-limit checks, returning null on success. */
     private synchronized String login(Peer peer, String name) {
         if (peer.retired) return "SESSION_CLOSED";
         if (!validName(name)) return "BAD_PAYLOAD";
@@ -203,11 +224,17 @@ public final class Room implements AutoCloseable {
         peer.name = name;
         return null;
     }
+    /** Returns the signed-in usernames separated by newlines. */
     synchronized String users(){return String.join("\n",members.keySet());}
+    /** Summarizes connected devices for each signed-in account. */
     synchronized String deviceSummary(){return members.entrySet().stream().map(e->e.getKey()+"  devices="+e.getValue().size()).collect(java.util.stream.Collectors.joining("\n"));}
+    /** Snapshots all logged-in peers across accounts and devices. */
     private synchronized List<Peer> snapshot(){return members.values().stream().flatMap(Set::stream).toList();}
+    /** Returns a stable list of the current devices for name. */
     private synchronized List<Peer> devices(String name){return List.copyOf(members.getOrDefault(name,new LinkedHashSet<>()));}
+    /** Finds the first connected device for name or returns null. */
     private synchronized Peer lookup(String name){return devices(name).stream().findFirst().orElse(null);}
+    /** Sends event to the active JSON-capable devices registered under name. */
     private void sendUser(String name,Frame event){for(Peer target:devices(name))if(target.json&&!target.retired)target.send(event);}
     /** Local operator only: revoke all account resume tokens before disconnecting its current devices. */
     CompletableFuture<String> disconnectAccount(String name){
@@ -217,6 +244,7 @@ public final class Room implements AutoCloseable {
         });
     }
 
+    /** Checks message byte length and validates the decoded chat text. */
     public static boolean validMessage(byte[] message) {
         if (message.length == 0 || message.length > 4096) return false;
         try { text(message); return true; }
@@ -231,6 +259,7 @@ public final class Room implements AutoCloseable {
 
     // Lab 3: store first, then deliver. The single writer stores and queues the events, so every
     // recipient sees the messages in id order. The writer never waits for a socket.
+    /** Stores the author's message and distributes it to the room, treating server notices specially. */
     private CompletableFuture<String> broadcast(String author, byte[] message) {
         String text = utf8(message);
         String sender = "server".equals(author) ? null : author;
@@ -243,6 +272,7 @@ public final class Room implements AutoCloseable {
         }).thenCompose(Room::receipt);
     }
 
+    /** Combines the write futures into delivered and failed counts. */
     private static CompletableFuture<String> receipt(List<CompletableFuture<Boolean>> writes) {
         return CompletableFuture.allOf(writes.toArray(CompletableFuture[]::new)).thenApply(done -> {
             long delivered = writes.stream().filter(CompletableFuture::join).count();
@@ -250,11 +280,13 @@ public final class Room implements AutoCloseable {
         });
     }
 
+    /** Encodes a stored message as a legacy binary chat event. */
     private static Frame binaryEvent(ChatMessage message) {
         String author = message.sender() == null ? "server" : message.sender();
         return new Frame(EVENT, 0, new Named(author, bytes(message.content())).pack());
     }
 
+    /** Wraps a stored message in a JSON event for protocol version two. */
     private static Frame messageEvent(ChatMessage message) {
         ObjectNode event = JsonCodec.object("MESSAGE");
         event.set("message", JsonCodec.tree(message));
@@ -262,6 +294,7 @@ public final class Room implements AutoCloseable {
     }
 
     // Each transport dispatches requests serially per peer. NIO completes writes on its selector thread.
+    /** Dispatches a request from peer and correlates the response with its frame ID. */
     public CompletableFuture<Boolean> handle(Peer peer, Frame request) {
         requests.increment();
         long id = request.id();
@@ -324,7 +357,8 @@ public final class Room implements AutoCloseable {
         }
     }
 
-    /** Stores the message, then queues the event; protocol-2 senders also get it, with id and chat. */
+    /** Stores text from the sender for recipient and queues it for the target. Protocol version two also echoes
+     * the stored ID and chat to the sender. */
     private CompletableFuture<Boolean> sendPrivate(Peer from, Peer target, String recipient, String text) {
         String sender = from.name;
         return store.write(s -> {
@@ -334,25 +368,28 @@ public final class Room implements AutoCloseable {
         }).thenCompose(Function.identity());
     }
 
-    /** Exactly one reply: the success reply, or ERROR BUSY / EXPIRED / FAILED from the store. */
+    /** Sends peer one response for id using the task result and reply function, or a store error code on failure. */
     private <T> CompletableFuture<Boolean> replyAfter(Peer peer, long id, CompletableFuture<T> task,
                                                       Function<T, CompletableFuture<Boolean>> reply) {
         return task.handle((value, failure) -> failure == null ? reply.apply(value) : error(peer, id, codeOf(failure)))
                 .thenCompose(Function.identity());
     }
 
+    /** Unwraps a failed operation and selects the corresponding protocol error code. */
     private static String codeOf(Throwable failure) {
         Throwable cause = failure;
         while (cause instanceof CompletionException && cause.getCause() != null) cause = cause.getCause();
         return cause instanceof StoreGateway.StoreException stored ? stored.code() : "FAILED";
     }
 
+    /** Decodes a previously validated byte array as UTF-8. */
     private static String utf8(byte[] valid) {
         try { return text(valid); }
         catch (CharacterCodingException impossible) { throw new IllegalArgumentException(impossible); }   // validMessage checked it
     }
 
     // Protocol v2 (docs/PROTOCOL.md): a JSON object with a type; replies are DATA with a JSON object.
+    /** Parses the JSON body from peer and routes the operation under request id. */
     private CompletableFuture<Boolean> json(Peer peer, long id, byte[] body) {
         JsonNode request;
         try { request = JsonCodec.parse(body); }
@@ -479,6 +516,7 @@ public final class Room implements AutoCloseable {
         return JsonCodec.encode(reply);
     }
 
+    /** Checks the demo credentials in body and sends peer a reply for request id. */
     private CompletableFuture<Boolean> authenticate(Peer peer, long id, byte[] body) throws IOException {
         if (peer.principal != null) return error(peer, id, "ALREADY_AUTHENTICATED");
         Named credential = Named.unpack(body);
@@ -494,6 +532,7 @@ public final class Room implements AutoCloseable {
         return openAuthenticated(peer, id, credential.name(), false);
     }
 
+    /** Validates the resume credential in body and claims it for peer under request id. */
     private CompletableFuture<Boolean> resume(Peer peer,long id,byte[] body) throws IOException {
         Named credential=Named.unpack(body);String user=credential.name();
         if(credential.value().length!=32)return error(peer,id,"BAD_PAYLOAD");
@@ -516,6 +555,7 @@ public final class Room implements AutoCloseable {
         }).thenCompose(Function.identity());
     }
 
+    /** Processes peer's registration or login body off the selector thread and correlates the reply with id. */
     private CompletableFuture<Boolean> passwordOperation(Peer peer, long id, byte[] body, boolean register) throws IOException {
         Named credential = Named.unpack(body);
         String user = credential.name();
@@ -560,6 +600,7 @@ public final class Room implements AutoCloseable {
             }).thenCompose(Function.identity());
     }
 
+    /** Opens a stored session for user and peer, accounting for the authentication reservation and request id. */
     private CompletableFuture<Boolean> openAuthenticated(Peer peer, long id, String user, boolean reservedAuth) {
         UUID session = UUID.randomUUID();
         String remote = peer.remote, transport = peer.model;
@@ -591,6 +632,7 @@ public final class Room implements AutoCloseable {
                     return peer.send(new Frame(OK, id, EMPTY));
                 }).thenCompose(Function.identity());
     }
+    /** Reads a bounded delay from body and asynchronously echoes the remaining bytes to peer under id. */
     private CompletableFuture<Boolean> work(Peer peer, long id, byte[] body) {
         if (body.length < 4 || body.length > 4100) return error(peer, id, "BAD_PAYLOAD");
         int millis = ByteBuffer.wrap(body).getInt();
@@ -605,9 +647,11 @@ public final class Room implements AutoCloseable {
             return error(peer, id, "BUSY");
         }
     }
+    /** Formats the collected error counts by protocol code. */
     private synchronized String errorSummary(){
         return errorCodes.entrySet().stream().map(e->e.getKey()+":"+e.getValue().sum()).collect(java.util.stream.Collectors.joining(","));
     }
+    /** Records code in the error counters and sends an error frame to peer for request id. */
     private CompletableFuture<Boolean> error(Peer peer, long id, String code) {
         synchronized(this){errors.increment();String key=code.matches("[A-Z_]{1,48}")&&(errorCodes.containsKey(code)||errorCodes.size()<64)?code:"OTHER";errorCodes.computeIfAbsent(key,k->new LongAdder()).increment();}
         return peer.send(new Frame(ERROR, id, bytes(code)));

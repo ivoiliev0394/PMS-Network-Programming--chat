@@ -22,22 +22,31 @@ public abstract class Session extends Room.Peer {
     private boolean slow;
     protected volatile boolean closed, quitting;
 
+    /** Associates the session with its room, removal callback and shared handshake permits. */
     protected Session(Room room, Consumer<Session> removed, Semaphore handshakes) {
         this.room = room; this.removed = removed; this.handshakes = handshakes;
     }
+    /** Returns the handshake permit exactly once. */
     protected void handshakeDone() { if (handshaking.compareAndSet(true, false)) handshakes.release(); }
+    /** Signals the transport writer that queued output may now be available. */
     protected abstract void wakeWriter();
+    /** Closes the underlying transport for this session. */
     protected abstract void closeTransport() throws IOException;
+    /** Uses hold to simulate a slow event recipient and wakes waiting writers. */
     public synchronized void slow(boolean hold) { slow = hold; notifyAll(); wakeWriter(); }
+    /** Returns the next queued write unless event delivery is deliberately paused. */
     protected synchronized Write head() {
         Write first = queue.peek();
         return slow && first != null && first.event ? null : first;
     }
+    /** Returns the number of encoded bytes awaiting transmission. */
     protected synchronized int queuedBytes() { return queuedBytes; }
+    /** Waits for a writable queue entry or session closure. */
     protected synchronized Write awaitHead() throws InterruptedException {
         while (!closed && head() == null) wait();
         return head();
     }
+    /** Queues the encoded frame within the output limits and returns its write completion future. */
     public CompletableFuture<Boolean> send(Frame frame) {
         ByteBuffer encoded = frame.encode();
         synchronized (this) {
@@ -55,10 +64,12 @@ public abstract class Session extends Room.Peer {
         close();
         return CompletableFuture.completedFuture(false);
     }
+    /** Removes id from the set of requests still counted against the session limit. */
     private synchronized void releaseRequest(long id) {
         activeIds.remove(id);
     }
 
+    /** Retires the completed item, updates queued bytes and releases the NIO request slot for a reply. */
     protected void written(Write item) {
         synchronized (this) {
             if (closed || queue.peek() != item) return;
@@ -70,6 +81,7 @@ public abstract class Session extends Room.Peer {
         }
         item.done.complete(true);
     }
+    /** Records activity, checks request limits and dispatches frame to the room. */
     protected void dispatch(Frame frame) {
         heard();   // Step 10: every frame is a sign of life for the heartbeat check
         if (frame.id() <= lastId || Frame.isEvent(frame.type())) { close(); return; }
@@ -90,6 +102,7 @@ public abstract class Session extends Room.Peer {
         }
         room.handle(this, frame).whenComplete((ok, ex) -> releaseRequest(frame.id()));
     }
+    /** Closes the transport once, resolves abandoned writes and detaches the session from the room. */
     public void close() {
         List<Write> abandoned;
         synchronized (this) {

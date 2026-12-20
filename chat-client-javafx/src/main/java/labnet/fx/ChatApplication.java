@@ -33,6 +33,7 @@ public final class ChatApplication extends Application {
         remembered = SavedAccounts.load();
     }
 
+    /** Reads launch options, prepares the accounts and displays the chat UI on stage. */
     @Override
     public void start(Stage stage) throws IOException {
         var options = new Options(getParameters().getRaw().toArray(String[]::new));
@@ -58,6 +59,7 @@ public final class ChatApplication extends Application {
         stage.show();
     }
 
+    /** Closes the window controller and account resources when JavaFX exits. */
     @Override
     public void stop() {
         if (controller != null) controller.close();   // voice player and a running recording
@@ -66,6 +68,7 @@ public final class ChatApplication extends Application {
         }   // closes the sockets without waiting
     }
 
+    /** Passes command-line arguments to the JavaFX launcher. */
     public static void main(String[] args) {
         launch(args);
     }

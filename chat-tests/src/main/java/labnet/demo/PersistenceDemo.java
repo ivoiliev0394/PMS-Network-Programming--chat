@@ -41,27 +41,32 @@ public final class PersistenceDemo {
             "voice_messages", "chat_settings", "notifications", "notification_settings", "calls", "call_participants", "message_hidden",
             "user_settings", "session_resume_tokens", "group_create_requests", "message_reactions", "operation_receipts", "account_events");
 
+    /** Fails the persistence check with label when condition is false. */
     private static void check(boolean condition, String label) {
         if (!condition) throw new AssertionError(label);
     }
 
     @FunctionalInterface
     private interface Rows<T> {
+        /** Consumes the result rows while the database query is still open. */
         T read(java.sql.ResultSet rows) throws SQLException;
     }
 
+    /** Runs sql on connection and passes the open result set to reader. */
     private static <T> T query(Connection connection, String sql, Rows<T> reader) throws SQLException {
         try (var statement = connection.prepareStatement(sql); var rows = statement.executeQuery()) {
             return reader.read(rows);
         }
     }
 
+    /** Collects the first column of rows as strings. */
     private static List<String> strings(java.sql.ResultSet rows) throws SQLException {
         var values = new ArrayList<String>();
         while (rows.next()) values.add(rows.getString(1));
         return values;
     }
 
+    /** Runs persistence checks against the configured test database when available. */
     public static void main(String[] args) throws Exception {
         var config = DbConfig.fromEnvironment(DbConfig.TESTS);
         if (config.isEmpty()) {
@@ -137,6 +142,7 @@ public final class PersistenceDemo {
         System.out.println("PASS db10 PostgreSQL rejects session insert; AUTH fails, then recovers");
     }
 
+    /** Applies migrations to an empty test schema using config and verifies the result. */
     private static void migrations(DbConfig config) throws Exception {
         ConsoleIO.line("\ndb01. Flyway on an empty schema: V1–V15 create and upgrade the 22 NEP tables, account settings and operation receipts");
         try (var database = new Database(config)) {
@@ -153,12 +159,14 @@ public final class PersistenceDemo {
         System.out.println("PASS db01");
     }
 
+    /** Builds a test service for name on server and dispatches callbacks through ui. */
     private static ChatService service(ChatServer server, String name, Executor ui) throws Exception {
         SSLContext tls = keys.clientContext(true);
         return new ChatService("localhost", server.port(), name, () -> tls, () -> keys.token(name), ui,
                 new ChatService.Listener() {});
     }
 
+    /** Loads recent history through service and extracts message contents. */
     private static List<String> contents(ChatService service) throws Exception {
         var page = service.history(null, 100).get(5, TimeUnit.SECONDS);
         long previous = 0;
@@ -169,6 +177,7 @@ public final class PersistenceDemo {
         return page.messages().stream().map(ChatMessage::content).toList();
     }
 
+    /** Uses config and ui to check that stored messages survive a server restart. */
     private static void restartKeepsHistory(DbConfig config, Executor ui) throws Exception {
         ConsoleIO.line("\ndb02. Messages survive a server restart");
         try (var server = new ChatServer(0, 0, PostgresChatStore.open(config))) {
@@ -219,6 +228,7 @@ public final class PersistenceDemo {
         System.out.println("PASS db03");
     }
 
+    /** Exercises simultaneous sends with the configured database and UI callback executor. */
     private static void concurrentSenders(DbConfig config, Executor ui) throws Exception {
         ConsoleIO.line("\ndb04. Two senders x 20 messages at the same time: each stored once, in its sender's order");
         try (var server = new ChatServer(0, 0, PostgresChatStore.open(config))) {
@@ -260,6 +270,7 @@ public final class PersistenceDemo {
         System.out.println("PASS db04");
     }
 
+    /** Checks the database selected by config for sessions left open after disconnects. */
     private static void sessionsClosed(DbConfig config) throws Exception {
         ConsoleIO.line("\ndb05. Sessions: every connection has a closed row; a crash leftover is closed at start");
         UUID leftover = UUID.randomUUID();
@@ -297,6 +308,7 @@ public final class PersistenceDemo {
         System.out.println("PASS db05");
     }
 
+    /** Runs a twenty-client messaging workload against the database selected by config. */
     private static void twentyClients(DbConfig config) throws Exception {
         ConsoleIO.line("\ndb06. 20 clients x 10 messages on PostgreSQL (NEP 8.1): each message stored once, delivered to everyone");
         String stats;
@@ -370,6 +382,7 @@ public final class PersistenceDemo {
         return new Run(process.exitValue(), output.toString());
     }
 
+    /** Verifies startup behavior when the database endpoint derived from config is unreachable. */
     private static void unavailableAtStart(DbConfig config) throws Exception {
         ConsoleIO.line("\ndb07. PostgreSQL unavailable at start: one clear line, the server does not start (no memory fallback)");
         String dummy = "not-the-password-" + UUID.randomUUID();   // never the real one
@@ -411,6 +424,7 @@ public final class PersistenceDemo {
         }
     }
 
+    /** Interrupts database connections during a run with config and observes client recovery through ui. */
     private static void connectionsCut(DbConfig config, Executor ui) throws Exception {
         ConsoleIO.line("\ndb08. A running server loses its database connections: every message is answered, then it recovers");
         var outcomes = new ArrayList<String>();
@@ -453,6 +467,7 @@ public final class PersistenceDemo {
         System.out.println("PASS db08");
     }
 
+    /** Checks persisted session cleanup after repeated reconnects using config and ui. */
     private static void sessionsAfterReconnects(DbConfig config, Executor ui) throws Exception {
         ConsoleIO.line("\ndb09. 20 quick reconnects per account and a refused duplicate login: no session row stays open");
         long before;

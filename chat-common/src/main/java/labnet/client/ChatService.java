@@ -48,30 +48,43 @@ public final class ChatService implements AutoCloseable {
 
     /** Called on the callbacks executor. Implementations must not block. */
     public interface Listener {
+        /** Reports a connection state transition and its optional failure cause. */
         default void stateChanged(State state, Throwable cause) {}
         /** Protocol 1 only: a binary EVENT (author and text). */
         default void message(ChatConnection.Message message) {}
         /** Protocol 2: a stored message with its id, chat, sender and recipient. */
         default void chatMessage(ChatMessage message) {}
+        /** Signals that the conversation list needs refreshing. */
         default void chatChanged() {}
+        /** Requests reconciliation with changes made by another account session. */
         default void accountSync() {}
+        /** Delivers a revised message to the local conversation view. */
         default void messageUpdated(ChatMessage message) {}
+        /** Reports the user's typing or recording activity for chatId. */
         default void activity(long chatId,String user,String activity) {}
+        /** Passes a call signaling event to the client. */
         default void callEvent(JsonNode event) {}
+        /** Invalidates the cached group portrait for chatId. */
         default void groupPhotoChanged(long chatId) {}
+        /** Reports the ID of a deleted message. */
         default void messageDeleted(long messageId) {}
+        /** Reports a history clear for chatId through the supplied cutoff. */
         default void chatCleared(long chatId,long cutoff) {}
+        /** Reports the new receipt state for messageId. */
         default void receiptChanged(long messageId,String state) {}
         /** Step 10: a PRESENCE event, for this user or for somebody this user may see. */
         default void presenceChanged(Presence presence) {}
-        /** Step 10: a NOTIFICATION event; the server already applied the settings, muting and DO_NOT_DISTURB. */
+        /** Delivers a notification with sound and visual flags already filtered by server preferences, chat muting
+         * and presence. */
         default void notification(Notification notification, boolean sound, boolean visual) {}
     }
 
     /** The server answered with ERROR and this code (for example NO_SUCH_USER). */
     public static final class ServerError extends Exception {
         private final String code;
+        /** Retains the server's rejection code as the exception message. */
         public ServerError(String code) { super(code); this.code = code; }
+        /** Returns the original protocol error code. */
         public String code() { return code; }
     }
 
@@ -80,17 +93,21 @@ public final class ChatService implements AutoCloseable {
      * The server may or may not have run it.
      */
     public static final class UnknownOutcome extends Exception {
+        /** Signals that the request's final outcome is unknown. */
         public UnknownOutcome() { super("UNKNOWN_OUTCOME"); }
+        /** Preserves the underlying cause of an uncertain request outcome. */
         public UnknownOutcome(Throwable cause) { super("UNKNOWN_OUTCOME", cause); }
     }
 
     /** Refused on this side; nothing was written to the server. */
     public static final class LocalReject extends Exception {
+        /** Describes why the client rejected an operation locally. */
         public LocalReject(String reason) { super(reason); }
     }
 
     /** The connection ended although this side did not ask for it. */
     public static final class ConnectionLost extends IOException {
+        /** Signals loss of the current transport connection. */
         public ConnectionLost() { super("CONNECTION_LOST"); }
     }
 
@@ -143,11 +160,13 @@ public final class ChatService implements AutoCloseable {
         private int version;   // guarded by this; 0 until decided
         private final List<ChatConnection.Message> early = new ArrayList<>();
 
+        /** Buffers an early binary message or delivers it when protocol version one is active. */
         synchronized void binary(ChatConnection.Message message) {
             if (version == 1) post(() -> listener.message(message));
             else if (version == 0 && early.size() < MAX_EARLY_EVENTS) early.add(message);
         }
 
+        /** Sets protocolVersion and releases buffered binary messages only for version one. */
         synchronized void decide(int protocolVersion) {
             version = protocolVersion;
             if (protocolVersion == 1) for (var message : early) post(() -> listener.message(message));
@@ -194,15 +213,15 @@ public final class ChatService implements AutoCloseable {
         }
     }
 
-    /**
-     * @param tls   supplies the client SSLContext; called on the outbox thread (it may read files)
-     * @param token supplies the AUTH token; called on the outbox thread and never logged
-     */
+    /** Sets up the named client at host and port, dispatching listener events via callbacks. The outbox thread
+     * obtains TLS and token credentials on demand without logging the token. */
     public ChatService(String host, int port, String name, Callable<SSLContext> tls,
                        Callable<byte[]> token, Executor callbacks, Listener listener) {
         this(host, port, name, tls, token, callbacks, listener, false);
     }
 
+    /** Configures host, port, username, TLS and token suppliers, callback executor and listener. The realAccount
+     * flag selects the authentication flow. */
     public ChatService(String host, int port, String name, Callable<SSLContext> tls,
                        Callable<byte[]> token, Executor callbacks, Listener listener, boolean realAccount) {
         this.realAccount = realAccount;
@@ -223,28 +242,39 @@ public final class ChatService implements AutoCloseable {
         timers.setRemoveOnCancelPolicy(true);
     }
 
+    /** Returns the username bound to this service. */
     public String name() { return name; }
+    /** Returns the service's current connection state. */
     public synchronized State state() { return state; }
     /** 2 when the server accepted HELLO, 1 for a protocol-1 server, 0 when not connected. */
     public int protocol() { return protocol; }
+    /** Returns the general conversation ID supplied by the server. */
     public long generalChatId() { return generalChatId; }
     /** Step 9: the largest file the server accepts; 0 when it has no file support (demo mode, older server). */
     public long maxFileBytes() { return maxFileBytes; }
+    /** Returns the negotiated file chunk size in bytes. */
     public int filePartBytes() { return filePartBytes; }
+    /** Returns the media relay port advertised for calls. */
     public int mediaPort(){return mediaPort;}
 
     /** TLS handshake, AUTH and LOGIN on the outbox thread. Never blocks the caller. */
     public boolean realAccount() { return realAccount; }
+    /** Enables automatic reconnection for registered accounts. */
     public synchronized void enableReconnect() { if (realAccount) autoReconnect=true; }
     private long transportGeneration;
     /** Logical login identity changes on explicit connect/logout; physical link changes on resume. */
     public synchronized long loginGeneration(){return connectionEpoch;}
+    /** Returns the connection generation used to detect obsolete transport work. */
     public synchronized long transportGeneration(){return transportGeneration;}
+    /** Checks whether a reconnect is scheduled or a resumable session is waiting. */
     public synchronized boolean reconnectPending() { return reconnectTask!=null || (autoReconnect && resumeSecret!=null && state==State.CONNECTING); }
+    /** Erases the cached resume secret before discarding it. */
     private void clearResume() { if(resumeSecret!=null) Arrays.fill(resumeSecret,(byte)0); resumeSecret=null; }
+    /** Cancels the scheduled reconnect and resets its tracking state. */
     private void cancelReconnect() { if(reconnectTask!=null)reconnectTask.cancel(false);reconnectTask=null;reconnectAttempts=0; }
+    /** Starts a connection without credentials or registration. */
     public CompletableFuture<Void> connect() { return connect(null, false); }
-    /** Ownership of password is transferred; it is cleared after use or rejection. */
+    /** Signs in or registers with password and clears the supplied password array after use or rejection. */
     public CompletableFuture<Void> connect(byte[] password, boolean register) {
         final long epoch;
         synchronized (this) {
@@ -268,6 +298,8 @@ public final class ChatService implements AutoCloseable {
         return deliver(done);
     }
 
+    /** Opens and authenticates a connection for epoch using registration, password or resume data. Completes done
+     * with the outcome. */
     private void open(CompletableFuture<Void> done, boolean register, byte[] password, boolean resume, long epoch) {
         ChatConnection opened = null;
         int version;
@@ -355,6 +387,7 @@ public final class ChatService implements AutoCloseable {
     /** Step 10: the PING interval of the current connection (from HELLO_OK). */
     public long heartbeatMillis() { return pingEveryMs; }
 
+    /** Replaces the heartbeat timer with one bound to the target connection. */
     private void startHeartbeat(ChatConnection target) {   // caller holds the lock
         if (heartbeat != null) heartbeat.cancel(false);
         long check = Math.max(50, pingEveryMs / 3);
@@ -376,10 +409,8 @@ public final class ChatService implements AutoCloseable {
         });
     }
 
-    /**
-     * HISTORY (protocol 2): up to {@code limit} stored messages older than {@code beforeMessageId}
-     * ({@code null} = the newest), oldest first, only from this user's chats.
-     */
+    /** Fetches up to limit stored messages older than beforeMessageId in the user's chats, oldest first. A null
+     * cursor requests the newest page. */
     public CompletableFuture<HistoryPage> history(Long beforeMessageId, int limit) {
         if (protocol != 2) return deliver(CompletableFuture.failedFuture(new LocalReject("Server does not support history")));
         if (limit < 1 || limit > MAX_HISTORY) throw new IllegalArgumentException("limit 1.." + MAX_HISTORY);
@@ -388,11 +419,13 @@ public final class ChatService implements AutoCloseable {
         return deliver(send(JSON, JsonCodec.encode(request), DATA).thenApply(ChatService::historyPage));
     }
 
+    /** Requests pending message history after the given nonnegative message ID. */
     public CompletableFuture<HistoryPage> pendingHistory(long after) {
         if(after<0)throw new IllegalArgumentException("Negative cursor");
         return deliver(send(JSON,JsonCodec.encode(JsonCodec.object("PENDING_HISTORY").put("afterMessageId",after)),DATA).thenApply(ChatService::historyPage));
     }
 
+    /** Parses the reply frame into a history page and validates its contents. */
     private static HistoryPage historyPage(Frame frame) {
         try {
             JsonNode page = JsonCodec.parse(frame.body());
@@ -426,12 +459,14 @@ public final class ChatService implements AutoCloseable {
         }
     }
 
+    /** Encodes a JSON request and selects the retry policy for its operation type. */
     public CompletableFuture<JsonNode> operation(ObjectNode request) {
         boolean durable=realAccount&&labnet.protocol.OperationPolicy.durable(request.path("type").asText());
         if(durable&&!request.has("operationId"))request.put("operationId",UUID.randomUUID().toString());
         byte[] body=JsonCodec.encode(request);long login=loginGeneration();
         return deliver(operationAttempt(body,durable,login,0));
     }
+    /** Sends the encoded body and retries an unknown durable outcome up to three times within the same login. */
     private CompletableFuture<JsonNode> operationAttempt(byte[] body,boolean durable,long login,int attempt){
         return send(JSON,body,DATA).thenApply(frame->{try{return JsonCodec.parse(frame.body());}catch(IOException invalid){throw new UncheckedIOException(invalid);}})
             .exceptionallyCompose(error->{
@@ -442,9 +477,11 @@ public final class ChatService implements AutoCloseable {
             });
     }
 
-    /** For {@link FileTransfer}: completes on a background thread (not the callbacks executor). */
+    /** Sends a file frame with type and body, checking the expected reply type. Completion runs on a background
+     * thread. */
     CompletableFuture<Frame> request(int type, byte[] body, int expected) { return send(type, body, expected, true); }
 
+    /** Sends a JSON request and decodes the data reply asynchronously. */
     CompletableFuture<JsonNode> requestJson(ObjectNode request) {
         return send(JSON, JsonCodec.encode(request), DATA).thenApply(frame -> {
             try { return JsonCodec.parse(frame.body()); }
@@ -452,7 +489,7 @@ public final class ChatService implements AutoCloseable {
         });
     }
 
-    /** USERS: a snapshot of the logged-in names. */
+    /** Requests a snapshot of the usernames currently logged in. */
     public CompletableFuture<List<String>> users() {
         return deliver(send(USERS, EMPTY, DATA).thenApply(frame ->
                 Arrays.stream(utf8(frame.body()).split("\n")).filter(user -> !user.isBlank()).toList()));
@@ -509,7 +546,9 @@ public final class ChatService implements AutoCloseable {
         timers.shutdown();
     }
 
+    /** Queues type and body at normal priority and checks for the expected response type. */
     private CompletableFuture<Frame> send(int type, byte[] body, int expected) { return send(type,body,expected,false); }
+    /** Queues a request with type, body and expected reply, using the bulk lane for file traffic. */
     private CompletableFuture<Frame> send(int type, byte[] body, int expected,boolean bulk) {
         ChatConnection target;
         synchronized (this) {
@@ -541,6 +580,8 @@ public final class ChatService implements AutoCloseable {
         return result;
     }
 
+    /** Writes type and body to target under the in-flight limit. Tracks the send stage and completes result after
+     * checking the expected reply. */
     private void write(ChatConnection target, int type, byte[] body, int expected,
                        AtomicInteger stage, CompletableFuture<Frame> result) {
         if (result.isDone()) return;
@@ -588,10 +629,12 @@ public final class ChatService implements AutoCloseable {
         });
     }
 
+    /** Checks that target is still the online connection and is not being disconnected. */
     private synchronized boolean isCurrent(ChatConnection target) {
         return connection == target && state == State.ONLINE && !leaving;
     }
 
+    /** Handles termination only if ended is still the active connection. */
     private void onEnded(ChatConnection ended) {
         synchronized (this) {
             if (connection != ended) return;
@@ -630,11 +673,13 @@ public final class ChatService implements AutoCloseable {
         } catch(RejectedExecutionException ex) {return false;}
     }
 
+    /** Stores the next state and posts it with the optional failure cause to the listener. */
     private void setState(State next, Throwable cause) {   // caller holds the lock
         state = next;
         post(() -> listener.stateChanged(next, cause));
     }
 
+    /** Relays completion of source to a future on the callback executor. */
     <T> CompletableFuture<T> deliver(CompletableFuture<T> source) {
         var target = new CompletableFuture<T>();
         source.whenComplete((value, error) -> post(() -> {
@@ -644,6 +689,7 @@ public final class ChatService implements AutoCloseable {
         return target;
     }
 
+    /** Schedules action on the callback executor and isolates callback failures. */
     void post(Runnable action) {
         try {
             callbacks.execute(() -> {
@@ -655,12 +701,14 @@ public final class ChatService implements AutoCloseable {
         }
     }
 
+    /** Checks reply against the requested type and translates server errors into exceptions. */
     private static void expect(Frame reply, int type) throws ServerError, IOException {
         if (reply.type() == type) return;
         if (reply.type() == ERROR) throw new ServerError(utf8(reply.body()));
         throw new IOException("Unexpected reply type " + reply.type());
     }
 
+    /** Validates outgoing text before encoding it as message bytes. */
     private static byte[] messageBytes(String text) throws LocalReject {
         if (text == null || text.isBlank()) throw new LocalReject("Empty message");
         byte[] bytes = Frame.bytes(text);
@@ -668,8 +716,10 @@ public final class ChatService implements AutoCloseable {
         return bytes;
     }
 
+    /** Decodes data as UTF-8 text. */
     private static String utf8(byte[] data) { return new String(data, StandardCharsets.UTF_8); }
 
+    /** Finds the underlying failure beneath asynchronous exception wrappers. */
     private static Throwable unwrap(Throwable error) {
         Throwable current = error;
         while ((current instanceof CompletionException || current instanceof ExecutionException)

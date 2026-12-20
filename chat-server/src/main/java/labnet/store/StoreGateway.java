@@ -25,6 +25,7 @@ public final class StoreGateway implements AutoCloseable {
 
     @FunctionalInterface
     public interface Call<T> {
+        /** Runs the caller's operation against the supplied chat store. */
         T run(ChatStore store) throws Exception;
     }
 
@@ -32,11 +33,13 @@ public final class StoreGateway implements AutoCloseable {
     public static final class StoreException extends RuntimeException {
         private final String code;
 
+        /** Preserves the storage error code and original cause. */
         StoreException(String code, Throwable cause) {
             super(code, cause, false, false);
             this.code = code;
         }
 
+        /** Returns the protocol-facing storage error code. */
         public String code() { return code; }
     }
 
@@ -45,8 +48,10 @@ public final class StoreGateway implements AutoCloseable {
         final CompletableFuture<T> result = new CompletableFuture<>();
         final long queuedAt = System.nanoTime();
 
+        /** Captures the store call for execution on a worker. */
         Task(Call<T> call) { this.call = call; }
 
+        /** Rejects stale queued work or executes the store call and completes its future. */
         @Override
         public void run() {
             if (System.nanoTime() - queuedAt > TimeUnit.MILLISECONDS.toNanos(MAX_QUEUE_WAIT_MS)) {
@@ -70,6 +75,7 @@ public final class StoreGateway implements AutoCloseable {
             }
         }
 
+        /** Completes a discarded task with an expiration failure. */
         void abandon() {
             result.completeExceptionally(new StoreException("EXPIRED", null));
         }
@@ -89,6 +95,7 @@ public final class StoreGateway implements AutoCloseable {
     private final LongAdder cleanupFailures = new LongAdder();
     private volatile boolean cleanupStopped;
 
+    /** Tries to reserve cleanup capacity before opening a session. */
     public boolean reserveSession() { return !cleanupStopped && sessionSlots.tryAcquire(); }
 
     /** Called once per reservation, after the open attempt finished (even on ambiguous failure). */
@@ -96,6 +103,7 @@ public final class StoreGateway implements AutoCloseable {
         if (closing.putIfAbsent(session, reason) == null) scheduleCleanup(session, reason, 0);
     }
 
+    /** Schedules closure of session with reason after delay milliseconds and retries failed cleanup. */
     private void scheduleCleanup(UUID session, String reason, long delay) {
         if (cleanupStopped) {
             System.err.println("store: session cleanup after shutdown: " + session + " (recovered on next PostgreSQL startup)");
@@ -118,23 +126,28 @@ public final class StoreGateway implements AutoCloseable {
         }
     }
 
+    /** Creates a gateway for store with the default queue capacity. */
     public StoreGateway(ChatStore store) {
         this(store, QUEUE_CAPACITY);
     }
 
+    /** Creates serialized writes and parallel reads for store with the specified queue capacity. */
     public StoreGateway(ChatStore store, int capacity) {
         this.store = store;
         writer = pool("store-writer", 1, capacity);
         readers = pool("store-pool", READERS, capacity);
     }
 
+    /** Builds a named fixed-size pool with the requested thread count and queue capacity. */
     private static ThreadPoolExecutor pool(String name, int threads, int capacity) {
         return new ThreadPoolExecutor(threads, threads, 0, TimeUnit.SECONDS, new ArrayBlockingQueue<>(capacity),
                 Thread.ofPlatform().name(name + "-", 1).daemon(true).factory(), new ThreadPoolExecutor.AbortPolicy());
     }
 
+    /** Returns the general chat ID from the underlying store. */
     public long generalChatId() { return store.generalChatId(); }
 
+    /** Returns the store's status description. */
     public String describe() { return store.describe(); }
 
     /** Test hook (/db-delay): every task first sleeps this long, like a slow database. */
@@ -143,10 +156,13 @@ public final class StoreGateway implements AutoCloseable {
         delayMs = millis;
     }
 
+    /** Schedules call on the single writer to preserve update order. */
     public <T> CompletableFuture<T> write(Call<T> call) { return submit(writer, call); }
 
+    /** Schedules call on the reader pool. */
     public <T> CompletableFuture<T> read(Call<T> call) { return submit(readers, call); }
 
+    /** Submits call to executor and reports rejected work through the task future. */
     private <T> CompletableFuture<T> submit(ThreadPoolExecutor executor, Call<T> call) {
         var task = new Task<>(call);
         try {

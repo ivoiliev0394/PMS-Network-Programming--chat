@@ -36,12 +36,15 @@ public final class CallWindows implements AutoCloseable {
     private final Map<AccountContext,Preferences> preferences=new WeakHashMap<>();
     private static final class Preferences {String mic="",speaker="",camera="";int quality,rotation;boolean mirror;}
     private record Invite(String id,Alert dialog){}
+    /** Sets the media host and window owner shared by call dialogs. */
     public CallWindows(String host,Supplier<Window> owner){this.host=host;this.owner=owner;}
+    /** Starts the requested media mode in the account's current chat if no call is already pending. */
     public void start(AccountContext account,String media){
         if(closed||!account.callsSupported()||live.containsKey(account)||starting.containsKey(account))return;
         long chat=account.chatId(account.current());if(chat<=0)return;
         request(account,JsonCodec.object("CALL_START").put("chatId",chat).put("media",media).put("operationId",UUID.randomUUID().toString()),"");
     }
+    /** Sends the account's call request and tracks the expected call while waiting for a grant. */
     private void request(AccountContext account,com.fasterxml.jackson.databind.node.ObjectNode request,String expected){
         starting.put(account,expected);
         account.operation(request).whenComplete((reply,error)->{
@@ -53,6 +56,7 @@ public final class CallWindows implements AutoCloseable {
             var call=new Live(account,reply);live.put(account,call);var state=latest.get(account);if(state!=null&&id.equals(state.path("callId").asText()))call.state(state);
         });
     }
+    /** Routes a signaling event to the account's invitation, pending request or live window. */
     public void event(AccountContext account,JsonNode event){
         if(closed)return;String type=event.path("type").asText(),id=event.path("callId").asText();
         switch(type){
@@ -79,10 +83,12 @@ public final class CallWindows implements AutoCloseable {
             }
         }
     }
+    /** Closes the account's call UI and sends a leave request when signal is true. */
     private void stop(AccountContext account,boolean signal){
         starting.remove(account);latest.remove(account);Invite invite=invites.remove(account);if(invite!=null)invite.dialog().close();
         Live call=live.remove(account);if(call!=null){call.dispose();if(signal&&account.online())account.operation(JsonCodec.object("CALL_LEAVE").put("callId",call.id));}
     }
+    /** Closes live calls and invitations and discards pending call state. */
     @Override public void close(){closed=true;for(var account:List.copyOf(live.keySet()))stop(account,true);for(var account:List.copyOf(invites.keySet()))stop(account,false);starting.clear();latest.clear();}
     private final class Live {
         final AccountContext account;final String id;final UUID endpoint;final Stage stage=new Stage();final Preferences prefs;
@@ -100,10 +106,14 @@ public final class CallWindows implements AutoCloseable {
         volatile MediaClient client;volatile boolean disposed;boolean updating,scanning,inventoryReady;long lastScan;final boolean video;
         final class Tile {
             final VBox box=new VBox(5);final ImageView image=new ImageView();final StackPane surface;final Label label=new Label(),placeholder=new Label("Camera off / waiting for video");long last;
+            /** Builds a participant tile with a name label and an empty video surface. */
             Tile(String name){image.setFitWidth(240);image.setFitHeight(180);image.setPreserveRatio(true);surface=new StackPane(image,placeholder);surface.setPrefSize(240,video?180:90);surface.setMinSize(240,video?180:90);surface.getStyleClass().add("call-video-surface");placeholder.getStyleClass().add("call-placeholder");placeholder.setWrapText(true);label.setText(name);label.getStyleClass().add("call-participant");box.getChildren().addAll(surface,label);box.setAlignment(Pos.CENTER);box.getStyleClass().add("call-tile");}
+            /** Fits the tile and its video surface to the requested width and height. */
             void size(double width,double height){box.setMinWidth(width+18);box.setPrefWidth(width+18);box.setMaxWidth(width+18);surface.setMinSize(width,height);surface.setPrefSize(width,height);surface.setMaxSize(width,height);image.setFitWidth(width);image.setFitHeight(height);}
+            /** Drops the last frame and restores the placeholder until video resumes. */
             void clear(){image.setImage(null);placeholder.setVisible(true);last=0;}
         }
+        /** Builds the account's call window and media endpoint from the server reply. */
         Live(AccountContext account,JsonNode reply){
             this.account=account;id=reply.path("callId").asText();endpoint=UUID.fromString(reply.path("endpoint").asText());video="VIDEO".equals(reply.path("media").asText());prefs=preferences.computeIfAbsent(account,a->new Preferences());
             stage.setTitle("Leafgram — "+account.name()+" — "+(video?"Video":"Audio")+" call");if(owner.get()!=null)stage.initOwner(owner.get());
@@ -151,9 +161,13 @@ public final class CallWindows implements AutoCloseable {
                 finally{if(up!=null)Arrays.fill(up,(byte)0);if(down!=null)Arrays.fill(down,(byte)0);}
             });
         }
+        /** Enables controls according to client readiness and available devices. */
         void enableControls(){boolean ready=client!=null&&inventoryReady;mic.setDisable(!ready||microphones.getValue()==null);microphones.setDisable(!ready);speakers.setDisable(!ready);retrySpeaker.setDisable(!ready||speakers.getValue()==null);camera.setDisable(!ready||!video||cameras.getValue()==null);cameras.setDisable(!ready||!video);quality.setDisable(!ready||!video);rotation.setDisable(!ready||!video);mirror.setDisable(!ready||!video);refresh.setDisable(scanning);}
+        /** Starts one background device scan and disables refresh until it completes. */
         void scan(){if(scanning||disposed)return;scanning=true;lastScan=System.nanoTime();refresh.setDisable(true);discovery.setText("Scanning devices…");Thread.ofVirtual().start(()->{try{var inventory=MediaDevices.discover(video);Platform.runLater(()->installInventory(inventory));}catch(Exception ex){Platform.runLater(()->{if(!disposed){scanning=false;discovery.setText("Device scan failed. Retry.");enableControls();}});}});}
+        /** Replaces combo choices with values and selects the first preferred match or first available item. */
         <T> void fill(ComboBox<T> combo,List<T> values,java.util.function.Predicate<T> preferred){combo.getItems().setAll(values);combo.setValue(values.stream().filter(preferred).findFirst().orElse(values.isEmpty()?null:values.getFirst()));}
+        /** Applies the inventory data and pauses active inputs whose selected device changed. */
         void installInventory(MediaDevices.Inventory data){if(disposed)return;var oldMic=microphones.getValue();var oldOut=speakers.getValue();var oldCam=cameras.getValue();updating=true;
             fill(microphones,data.microphones(),d->d.label().equals(prefs.mic));fill(speakers,data.speakers(),d->d.label().equals(prefs.speaker));
             String override=System.getenv("PMS_CAMERA_DEVICE");String preferred=prefs.camera.isEmpty()?Objects.toString(override,""):prefs.camera;
@@ -162,16 +176,23 @@ public final class CallWindows implements AutoCloseable {
             if(camera.isSelected()&&!Objects.equals(oldCam,cameras.getValue())){uncheck(camera);applyCamera();cameraStatus.setText("Camera changed. Enable it to resume.");}
             if(first||!sameAudio(oldOut,speakers.getValue()))applySpeaker();
         }
+        /** Compares audio devices a and b by identity or display label. */
         boolean sameAudio(MediaDevices.AudioDevice a,MediaDevices.AudioDevice b){return a==b||(a!=null&&b!=null&&a.label().equals(b.label()));}
+        /** Clears the control's selection without invoking the normal device-change action. */
         void uncheck(CheckBox control){updating=true;control.setSelected(false);updating=false;}
+        /** Applies the selected microphone or disables capture when the toggle is off. */
         void applyMic(){var c=client;if(c==null)return;var device=mic.isSelected()?microphones.getValue():null;micStatus.setText(device==null?"Releasing microphone…":"Opening microphone…");c.microphone(device);}
+        /** Opens the selected audio output after device discovery completes. */
         void applySpeaker(){var c=client;if(c==null||!inventoryReady)return;speakerStatus.setText("Opening output…");c.speaker(speakers.getValue());}
+        /** Applies the selected camera or stops video capture when disabled. */
         void applyCamera(){var c=client;if(c==null)return;var device=camera.isSelected()?cameras.getValue():null;cameraStatus.setTooltip(null);cameraStatus.setText(device==null?"Releasing camera…":"Opening camera…");pending.remove(endpoint);var tile=tiles.get(endpoint);if(tile!=null)tile.clear();c.camera(device,quality.getSelectionModel().getSelectedIndex()==1,Objects.requireNonNullElse(rotation.getValue(),0),mirror.isSelected());}
+        /** Updates device status from event only if its revision still matches the live client. */
         void deviceEvent(MediaClient.DeviceEvent event){var c=client;if(disposed||c==null||c.revision(event.device())!=event.state().revision())return;var state=event.state();switch(event.device()){
             case MICROPHONE -> {micStatus.setText(state.message());if(state.phase()==DeviceWorker.Phase.FAILED)uncheck(mic);}
             case SPEAKER -> speakerStatus.setText(state.message());
             case CAMERA -> {String detail=state.message();int separator=detail.indexOf(" FFmpeg:");cameraStatus.setText(separator<0?detail:detail.substring(0,separator));cameraStatus.setTooltip(separator<0?null:new Tooltip(detail.substring(separator+1)));if(state.phase()==DeviceWorker.Phase.FAILED){uncheck(camera);pending.remove(endpoint);var tile=tiles.get(endpoint);if(tile!=null)tile.clear();}}
         }}
+        /** Prompts for recording consent in response to the request event. */
         void askConsent(JsonNode event){
             if(disposed||consentDialog!=null)return;requestRecord.setDisable(true);stopRecord.setDisable(false);recordStatus.setText("Waiting for everyone’s explicit consent");
             var yes=new ButtonType("I consent to recording",ButtonBar.ButtonData.OK_DONE);var no=new ButtonType("Do not record",ButtonBar.ButtonData.CANCEL_CLOSE);
@@ -179,20 +200,29 @@ public final class CallWindows implements AutoCloseable {
             consentDialog=dialog;dialog.initOwner(stage);dialog.setHeaderText("Recording requires your consent");dialog.setOnHidden(e->{if(consentDialog!=dialog||disposed)return;consentDialog=null;
                 account.operation(JsonCodec.object("CALL_RECORD_CONSENT").put("callId",id).put("consentId",event.path("consentId").asText()).put("allow",dialog.getResult()==yes)).whenComplete((r,error)->{if(error!=null)recordStatus.setText(UiText.describe(error));});});dialog.show();
         }
+        /** Updates recording actions and status from the server event. */
         void recordState(JsonNode event){boolean active=event.path("active").asBoolean();requestRecord.setDisable(active);stopRecord.setDisable(!active);
             if(consentDialog!=null){var dialog=consentDialog;consentDialog=null;dialog.close();}
             recordStatus.setText(active?"RECORDING — consented by everyone":"Not recording · "+event.path("reason").asText()+" · "+event.path("recordingId").asText());
         }
+        /** Rebuilds endpoint names and the participant list from the call event. */
         void state(JsonNode event){names.clear();names.put(endpoint,account.name()+" (you)");var roster=new ArrayList<String>();event.path("participants").fields().forEachRemaining(e->{roster.add(e.getKey());try{UUID key=UUID.fromString(e.getValue().asText());if(!key.equals(endpoint))names.put(key,e.getKey());}catch(IllegalArgumentException ignored){}});participants.setText("Participants ("+roster.size()+"): "+String.join(", ",roster));updateTiles();}
+        /** Removes departed participants' tiles and adds tiles for new endpoints. */
         void updateTiles(){for(UUID key:List.copyOf(tiles.keySet()))if(!names.containsKey(key)){images.getChildren().remove(tiles.remove(key).box);pending.remove(key);}for(var entry:names.entrySet()){Tile tile=tiles.computeIfAbsent(entry.getKey(),key->{var t=new Tile(entry.getValue());if(!video)t.placeholder.setText("Audio participant");images.getChildren().add(t.box);return t;});tile.label.setText(entry.getValue());}layoutTiles();}
+        /** Chooses tile dimensions and columns from the participant count and available width. */
         void layoutTiles(){int count=Math.max(1,tiles.size());double available=Math.max(180,mediaWidth-24);int columns=Math.min(count,Math.max(1,(int)((available+12)/240)));int rows=(count+columns-1)/columns;double width=Math.max(140,(available-12*(columns-1))/columns-20);double height=video?Math.max(100,Math.min(width*0.75,(mediaHeight-12*(rows-1))/rows-42)):Math.max(70,Math.min(150,(mediaHeight-12*(rows-1))/rows-42));images.setPrefWrapLength(available);for(var tile:tiles.values())tile.size(width,height);}
+        /** Keeps the latest JPEG for source and schedules a single pending UI repaint. */
         void image(UUID source,byte[] jpeg){if(disposed||!video)return;pending.put(source,jpeg);if(posted.compareAndSet(false,true))Platform.runLater(this::paint);}
+        /** Displays queued participant frames and reschedules if new frames arrived during painting. */
         void paint(){if(disposed){pending.clear();posted.set(false);return;}for(var key:List.copyOf(pending.keySet())){byte[] bytes=pending.remove(key);if(bytes==null||key.equals(endpoint)&&!camera.isSelected())continue;var tile=tiles.get(key);if(tile==null)continue;var image=new Image(new ByteArrayInputStream(bytes),0,0,true,true);if(!image.isError()){tile.image.setImage(image);tile.placeholder.setVisible(false);tile.last=System.nanoTime();}}posted.set(false);if(!pending.isEmpty()&&posted.compareAndSet(false,true))Platform.runLater(this::paint);}
+        /** Formats the media epoch and packet counter snapshot e for diagnostics. */
         private String epochText(MediaClient.EpochDiagnostics e){
             return "\nTX epoch: "+(e.txEpoch()<0?"—":Long.toString(e.txEpoch()))+" · counter: "+e.txCounter()
                 +"\nRX epoch: "+(e.rxEpoch()<0?"—":Long.toString(e.rxEpoch()))+" · counter: "+e.rxCounter();
         }
+        /** Refreshes network statistics and clears stale video frames. */
         void expire(){var media=client;if(media!=null){var stats=media.metrics();networkStats.setText(String.format(Locale.ROOT,"Relay RTT: %s ms · down loss (estimated): %.2f%%\nAverage UDP RX %.1f / TX %.1f kbit/s",stats.rttMs()<0?"—":String.format(Locale.ROOT,"%.1f",stats.rttMs()),stats.lossPercent(),stats.rxKbps(),stats.txKbps())+(media.reducedQuality()?" · adaptive low":"")+epochText(media.epochDiagnostics()));}long now=System.nanoTime();for(var tile:tiles.values())if(tile.last!=0&&now-tile.last>2_500_000_000L)tile.clear();}
+        /** Closes the consent prompt, timers, media devices and window once. */
         void dispose(){if(disposed)return;disposed=true;if(consentDialog!=null){var dialog=consentDialog;consentDialog=null;dialog.close();}expiry.stop();stage.hide();var c=client;if(c!=null)Thread.ofVirtual().start(c::close);pending.clear();tiles.clear();}
     }
 }

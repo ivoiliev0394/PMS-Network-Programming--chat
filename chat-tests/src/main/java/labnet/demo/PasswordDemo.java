@@ -1,6 +1,7 @@
 package labnet.demo;
 import labnet.security.PasswordHasher;
 public final class PasswordDemo {
+    /** Runs password hashing and verification checks with sample credentials. */
     public static void main(String[] args) {
         char[] p = "long-example-password".toCharArray();
         String a=PasswordHasher.hash(p), b=PasswordHasher.hash(p);
@@ -11,5 +12,6 @@ public final class PasswordDemo {
         java.util.Arrays.fill(p,'\0');
         System.out.println("PASS password hashing (7 assertions)");
     }
+    /** Fails the password test when ok is false. */
     private static void check(boolean ok) { if (!ok) throw new AssertionError("password check"); }
 }

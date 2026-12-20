@@ -36,6 +36,7 @@ public final class FileFinishRecoveryDemo {
     private static final Random RANDOM = new Random(9);
     private static int checks;
 
+    /** Counts a successful assertion or fails with reason when ok is false. */
     private static void check(boolean ok, String reason) {
         if (!ok) throw new AssertionError(reason);
         checks++;
@@ -48,6 +49,7 @@ public final class FileFinishRecoveryDemo {
         final BlockingQueue<JsonNode> events = new LinkedBlockingQueue<>();
         JsonNode hello;
 
+        /** Connects the named test client to the local TLS server on port. */
         Client(int port, String name) throws Exception {
             this.name = name;
             conn = new ChatConnection("localhost", port, new DemoKeys().clientContext(true), e -> {}, e -> {
@@ -55,6 +57,7 @@ public final class FileFinishRecoveryDemo {
             });
         }
 
+        /** Registers the test account when create is true, then signs in. */
         Client login(boolean create) throws Exception {
             if (create) check(request(REGISTER, new Named(name, bytes(PASSWORD)).pack()).type() == OK, "register " + name);
             check(request(PASSWORD_AUTH, new Named(name, bytes(PASSWORD)).pack()).type() == OK, "auth " + name);
@@ -63,25 +66,30 @@ public final class FileFinishRecoveryDemo {
             return this;
         }
 
+        /** Sends the frame type and body and waits for the server reply. */
         Frame request(int type, byte[] body) throws Exception { return conn.request(type, body); }
 
+        /** Sends JSON node n and decodes the successful data reply. */
         JsonNode op(ObjectNode n) throws Exception {
             Frame response = request(JSON, JsonCodec.encode(n));
             if (response.type() != DATA) throw new AssertionError(n.path("type").asText() + ": " + text(response.body()));
             return JsonCodec.parse(response.body());
         }
 
+        /** Checks that the JSON request n fails with the expected error code. */
         void denied(ObjectNode n, String code) throws Exception {
             Frame response = request(JSON, JsonCodec.encode(n));
             check(response.type() == ERROR && text(response.body()).equals(code),
                     n.path("type").asText() + " expected " + code + " got " + describe(response));
         }
 
+        /** Checks the rejection code for type and body, using what to identify the failed scenario. */
         void refused(int type, byte[] body, String code, String what) throws Exception {
             Frame response = request(type, body);
             check(response.type() == ERROR && text(response.body()).equals(code), what + " expected " + code + " got " + describe(response));
         }
 
+        /** Waits for an event of the requested type that satisfies match. */
         JsonNode event(String type, java.util.function.Predicate<JsonNode> match) throws Exception {
             long end = System.nanoTime() + TimeUnit.SECONDS.toNanos(4);
             while (System.nanoTime() < end) {
@@ -91,6 +99,7 @@ public final class FileFinishRecoveryDemo {
             throw new AssertionError("Missing " + type + " event for " + name);
         }
 
+        /** Checks that no unexpected message with the given ID arrives during the observation window. */
         boolean noMessage(long id) throws Exception {
             long end = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(600);
             while (System.nanoTime() < end) {
@@ -102,26 +111,31 @@ public final class FileFinishRecoveryDemo {
 
         // ---- Step 9 helpers
 
+        /** Requests an upload with fileName, media type, byte size, digest and voice flag. */
         JsonNode start(String fileName, String type, long size, String sha, boolean voice) throws Exception {
             var n = JsonCodec.object("FILE_UPLOAD_START").put("fileName", fileName).put("contentType", type).put("size", size).put("sha256", sha);
             if (voice) n.put("voice", true);
             return op(n);
         }
 
+        /** Builds a frame for part of uploadId using length bytes from data starting at offset. */
         Frame part(long uploadId, int part, byte[] data, int offset, int length) throws Exception {
             var body = ByteBuffer.allocate(12 + length).putLong(uploadId).putInt(part).put(data, offset, length).array();
             return request(FILE_PART, body);
         }
 
+        /** Selects the requested part from data and checks the server's acknowledgement for uploadId. */
         void sendPart(long uploadId, byte[] data, int part) throws Exception {
             int from = part * FileService.PART_BYTES, length = Math.min(FileService.PART_BYTES, data.length - from);
             Frame ok = part(uploadId, part, data, from, length);
             check(ok.type() == OK, "part " + part + " got " + describe(ok));
         }
 
+        /** Asks the server to finalize uploadId and returns the decoded response. */
         JsonNode finish(long uploadId) throws Exception { return op(JsonCodec.object("FILE_UPLOAD_FINISH").put("uploadId", uploadId)); }
 
-        /** START, every part in order, FINISH: the attachment id. */
+        /** Uploads data in order using the supplied filename, media type and voice flag, then returns the finish
+         * reply containing the attachment ID. */
         JsonNode upload(String fileName, String type, byte[] data, boolean voice) throws Exception {
             var ready = start(fileName, type, data.length, sha(data), voice);
             long uploadId = ready.path("uploadId").asLong();
@@ -129,16 +143,18 @@ public final class FileFinishRecoveryDemo {
             return finish(uploadId);
         }
 
+        /** Sends attachmentId as a message in chat. */
         JsonNode send(long chat, long attachmentId) throws Exception {
             return op(JsonCodec.object("MESSAGE_SEND").put("chatId", chat).put("clientMessageId", UUID.randomUUID().toString())
                     .put("attachmentId", attachmentId)).path("message");
         }
 
+        /** Requests length bytes of attachmentId starting at offset. */
         Frame chunk(long attachmentId, long offset, int length) throws Exception {
             return request(FILE_CHUNK, ByteBuffer.allocate(20).putLong(attachmentId).putLong(offset).putInt(length).array());
         }
 
-        /** OPEN and every chunk: the bytes. */
+        /** Opens attachmentId and retrieves all chunks in order as a byte array. */
         byte[] download(long attachmentId) throws Exception {
             var ready = op(JsonCodec.object("FILE_DOWNLOAD_OPEN").put("attachmentId", attachmentId));
             check("FILE_DOWNLOAD_READY".equals(ready.path("type").asText()), "download ready");
@@ -154,21 +170,25 @@ public final class FileFinishRecoveryDemo {
             return bytes;
         }
 
+        /** Closes the test client's connection. */
         public void close() { conn.close(); }
     }
 
+    /** Formats the reply frame for assertion diagnostics. */
     private static String describe(Frame frame) {
         try { return frame.type() == ERROR ? "ERROR " + text(frame.body()) : "type " + frame.type(); }
         catch (Exception unreadable) { return "type " + frame.type(); }
     }
 
+    /** Generates size random bytes for a test upload. */
     static byte[] random(int size) { var data = new byte[size]; RANDOM.nextBytes(data); return data; }
 
+    /** Computes the hexadecimal SHA-256 digest of data for comparison. */
     static String sha(byte[] data) throws Exception {
         return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(data));
     }
 
-    /** A 16 kHz mono WAV with a quiet tone. */
+    /** Generates a quiet 16 kHz mono WAV tone lasting the requested number of milliseconds. */
     static byte[] wav(int millis) {
         int samples = Wav.SAMPLE_RATE * millis / 1000;
         var pcm = ByteBuffer.allocate(samples * 2).order(java.nio.ByteOrder.LITTLE_ENDIAN);
@@ -176,6 +196,7 @@ public final class FileFinishRecoveryDemo {
         return Wav.pcm16(pcm.array(), Wav.SAMPLE_RATE, 1);
     }
 
+    /** Reads the persisted state of attachmentId from the test database db. */
     private static String status(DbConfig db, long attachmentId) throws Exception {
         try (var c = DriverManager.getConnection(db.url(), db.user(), db.password());
              var q = c.prepareStatement("SELECT status FROM attachments WHERE id=?")) {
@@ -184,6 +205,7 @@ public final class FileFinishRecoveryDemo {
         }
     }
 
+    /** Runs the supplied SQL statement on db with id bound as a parameter. */
     private static void sql(DbConfig db, String statement, long id) throws Exception {
         try (var c = DriverManager.getConnection(db.url(), db.user(), db.password()); var q = c.prepareStatement(statement)) {
             q.setLong(1, id);
@@ -191,6 +213,7 @@ public final class FileFinishRecoveryDemo {
         }
     }
 
+    /** Counts entries in folder that match glob. */
     private static long count(Path folder, String glob) throws Exception {
         try (Stream<Path> files = Files.list(folder)) {
             var matcher = folder.getFileSystem().getPathMatcher("glob:" + glob);
@@ -198,6 +221,7 @@ public final class FileFinishRecoveryDemo {
         }
     }
 
+    /** Polls condition until it succeeds or the deadline expires, then reports reason on failure. */
     private static void eventually(java.util.concurrent.Callable<Boolean> condition, String reason) throws Exception {
         long end = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
         while (!condition.call()) {
@@ -207,6 +231,7 @@ public final class FileFinishRecoveryDemo {
         checks++;
     }
 
+    /** Runs upload finalization recovery scenarios when the test database is configured. */
     public static void main(String[] args) throws Exception {
         var config = DbConfig.fromEnvironment(DbConfig.TESTS);
         if (config.isEmpty()) { System.out.println("SKIP file transfer checks: PMS_TEST_DB_* absent"); return; }
@@ -251,9 +276,11 @@ public final class FileFinishRecoveryDemo {
 
     @FunctionalInterface
     private interface Scenario {
+        /** Executes a recovery scenario against db using folder for uploaded files. */
         void run(DbConfig db, Path folder) throws Exception;
     }
 
+    /** Creates the storage folder and runs scenario against the supplied test database. */
     private static void runScenario(
             DbConfig db, Path folder, Scenario scenario)
             throws Exception {
@@ -266,6 +293,7 @@ public final class FileFinishRecoveryDemo {
         scenario.run(db, folder);
     }
 
+    /** Restarts the server with the same db and folder to verify recovery after interrupted finalization. */
     private static void shutdownAndRestart(
             DbConfig db, Path folder) throws Exception {
 
@@ -297,6 +325,7 @@ public final class FileFinishRecoveryDemo {
         System.out.println("FILE FINISH SHUTDOWN: PASS");
     }
 
+    /** Checks how expired uploads affect persisted state in db and files in folder. */
     private static void expiredRecovery(
             DbConfig db, Path folder) throws Exception {
 
@@ -422,6 +451,7 @@ public final class FileFinishRecoveryDemo {
         }
     }
 
+    /** Tests finalization under database pressure and checks the resulting files in folder. */
     private static void busyRecovery(
             DbConfig db, Path folder) throws Exception {
 
@@ -580,6 +610,7 @@ public final class FileFinishRecoveryDemo {
         }
     }
 
+    /** Verifies that voice upload recovery preserves metadata in db and audio in folder. */
     private static void voiceRecovery(
             DbConfig db, Path folder) throws Exception {
 
@@ -746,6 +777,7 @@ public final class FileFinishRecoveryDemo {
         }
     }
 
+    /** Checks db and folder cleanup when finalization exhausts its retries. */
     private static void retryExhaustion(
             DbConfig db, Path folder) throws Exception {
 
@@ -906,6 +938,7 @@ public final class FileFinishRecoveryDemo {
         }
     }
 
+    /** Interrupts finalization during shutdown and inspects the remaining state in db and folder. */
     private static void shutdownRecovery(
             DbConfig db, Path folder) throws Exception {
 
@@ -1066,7 +1099,8 @@ public final class FileFinishRecoveryDemo {
 
 
 
-    /** f12 the API of the JavaFX client: progress, window, SHA-256 check, cancel. */
+    /** Tests file progress, windowing, digest validation and cancellation between accounts a and b on server using
+     * folder. */
     private static void clientApi(ChatServer server, String a, String b, Path folder) throws Exception {
         var ui = Executors.newSingleThreadExecutor(r -> new Thread(r, "fake-fx"));
         // Only this test pauses the upload worker after it posts the first partial progress.

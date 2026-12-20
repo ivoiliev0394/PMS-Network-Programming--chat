@@ -19,30 +19,43 @@ public final class Transfer {
     private final StringProperty detail = new SimpleStringProperty("Preparing…");
     private FileTransfer<?> handle;
 
+    /** Identifies the transferred file by name, direction and attachment ID. */
     Transfer(String fileName, Direction direction, long attachmentId) {
         this.fileName = fileName;
         this.direction = direction;
         this.attachmentId = attachmentId;
     }
 
+    /** Stores the transfer handle so the UI can cancel the operation. */
     void attach(FileTransfer<?> handle) { this.handle = handle; }
 
+    /** Updates the fraction and status from bytes done and total, using indeterminate progress for an unknown
+     * total. */
     void progress(long done, long total) {
         progress.set(total <= 0 ? -1 : (double) done / total);
         detail.set(labnet.fx.UiText.size(done) + " of " + labnet.fx.UiText.size(total));
     }
 
+    /** Marks progress complete and displays the supplied completion text. */
     void done(String text) { progress.set(1); detail.set(text); phase.set(Phase.DONE); }
+    /** Sets the failed phase and displays the supplied error text. */
     void fail(String text) { detail.set(text); phase.set(Phase.FAILED); }
 
     /** Stops a running transfer; the result then ends with a cancellation. */
     public void cancel() { if (handle != null && phase.get() == Phase.RUNNING) handle.cancel(); }
 
+    /** Returns the displayed filename. */
     public String fileName() { return fileName; }
+    /** Returns whether the transfer is an upload or a download. */
     public Direction direction() { return direction; }
+    /** Returns the attachment identifier associated with this transfer. */
     public long attachmentId() { return attachmentId; }
+    /** Checks whether the transfer is still running. */
     public boolean running() { return phase.get() == Phase.RUNNING; }
+    /** Exposes fractional progress for JavaFX controls. */
     public ReadOnlyDoubleProperty progressProperty() { return progress; }
+    /** Exposes changes to the transfer's lifecycle phase. */
     public ReadOnlyObjectProperty<Phase> phaseProperty() { return phase; }
+    /** Exposes the transfer's human-readable status text. */
     public ReadOnlyStringProperty detailProperty() { return detail; }
 }

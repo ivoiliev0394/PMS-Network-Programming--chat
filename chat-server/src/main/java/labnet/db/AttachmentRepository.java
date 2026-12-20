@@ -28,6 +28,7 @@ public final class AttachmentRepository {
     /** The message that MESSAGE_SEND creates for an attachment. */
     public record Attached(String kind, String content) {}
 
+    /** Resolves username to an enabled registered uploader using connection c. */
     private static long userId(Connection c, String username) throws SQLException {
         try (var q = c.prepareStatement("SELECT id FROM users WHERE username=? AND password_hash IS NOT NULL AND disabled_at IS NULL")) {
             q.setString(1, username);
@@ -39,9 +40,12 @@ public final class AttachmentRepository {
     }
 
     public record Started(long id,String storage,String status,boolean fresh){}
+    /** Creates an upload on c with the owner's name, file metadata, byte size, SHA-256 digest and storage path. */
     public long create(Connection c,String username,String fileName,String contentType,long size,String sha256,String storagePath)throws SQLException{
         return create(c,username,fileName,contentType,size,sha256,storagePath,null,null).id();
     }
+    /** Registers the uploader, file metadata, size, digest and storage path on c. The operation ID and fingerprint
+     * identify matching retries. */
     public Started create(Connection c,String username,String fileName,String contentType,long size,String sha256,String storagePath,java.util.UUID operation,String fingerprint)throws SQLException{
         long uploader = userId(c, username);
         try(var lock=c.prepareStatement("SELECT id FROM users WHERE id=? FOR UPDATE")){lock.setLong(1,uploader);try(var row=lock.executeQuery()){if(!row.next())throw new ConversationRepository.Rejected("NO_SUCH_USER");}}
@@ -59,7 +63,8 @@ public final class AttachmentRepository {
         }
     }
 
-    /** The file on disk has the declared size and SHA-256. Voice details come from the server's own WAV check. */
+    /** Marks upload id ready on c after size and digest checks, including voice metadata from the server's WAV
+     * parser. */
     public void ready(Connection c, long id, Wav.Info voice) throws SQLException {
         try (var q = c.prepareStatement("UPDATE attachments SET status='READY' WHERE id=? AND status='UPLOADING'")) {
             q.setLong(1, id);
@@ -72,17 +77,15 @@ public final class AttachmentRepository {
         }
     }
 
-    /**
-     * Idempotent: a cancelled, interrupted or corrupt upload. Returns {@code false} if the row was no longer
-     * UPLOADING (for example already READY), so the caller must keep the file.
-     */
+    /** Marks upload id failed on c only if it is still uploading. A false result means the caller must keep the
+     * file. */
     public boolean failed(Connection c, long id) throws SQLException {
         try (var q = c.prepareStatement("UPDATE attachments SET status='FAILED' WHERE id=? AND status='UPLOADING'")) {
             q.setLong(1, id); return q.executeUpdate() == 1;
         }
     }
 
-    /** A READY upload of this user, or UPLOAD_NOT_FOUND. */
+    /** Looks up username's ready upload by id on c or rejects the request with UPLOAD_NOT_FOUND. */
     public Ready finished(Connection c, String username, long id) throws SQLException {
         long uploader = userId(c, username);
         try (var q = c.prepareStatement("""
@@ -102,10 +105,8 @@ public final class AttachmentRepository {
         return paths(c.prepareStatement("UPDATE attachments SET status='FAILED' WHERE status='UPLOADING' RETURNING storage_path"));
     }
 
-    /**
-     * Files nobody can use any more: uploaded but not sent within {@code unsentMinutes}, or sent but every message
-     * that used them was deleted for everyone. Marked DELETED; the caller deletes the files.
-     */
+    /** Marks attachments deleted on c when unsent for unsentMinutes or deleted from every message for everyone.
+     * The caller removes their files. */
     public List<String> expire(Connection c, int unsentMinutes) throws SQLException {
         var q = c.prepareStatement("""
                 UPDATE attachments a SET status='DELETED'
@@ -118,6 +119,7 @@ public final class AttachmentRepository {
         return paths(q);
     }
 
+    /** Executes query q, collects the returned storage paths and closes the statement. */
     private static List<String> paths(PreparedStatement q) throws SQLException {
         try (q; ResultSet rs = q.executeQuery()) {
             var result = new ArrayList<String>();
@@ -126,11 +128,8 @@ public final class AttachmentRepository {
         }
     }
 
-    /**
-     * Download permission: the file is READY and at least one message that uses it is visible to the user in a
-     * chat the user belongs to (not deleted, not hidden, not cleared). Otherwise FORBIDDEN, also for ids that do
-     * not exist, so the answer does not reveal which files exist.
-     */
+    /** Resolves attachment id on c only when username can see a message using the ready file. Missing and
+     * inaccessible IDs both return FORBIDDEN. */
     public Download download(Connection c, String username, long id) throws SQLException {
         long me = userId(c, username);
         try (var q = c.prepareStatement("""
@@ -147,7 +146,7 @@ public final class AttachmentRepository {
         }
     }
 
-    /** MESSAGE_SEND with attachmentId: only the uploader may send it, and only after the checks passed. */
+    /** Verifies on c that user me uploaded attachmentId and that the file passed validation before sending. */
     public Attached forSend(Connection c, long me, long attachmentId) throws SQLException {
         try (var q = c.prepareStatement("""
                 SELECT a.file_name, a.status, a.uploader_id, v.duration_ms FROM attachments a
@@ -169,7 +168,7 @@ public final class AttachmentRepository {
         return "Voice message (%d:%02d)".formatted(seconds / 60, seconds % 60);
     }
 
-    /** The first message that uses an attachment becomes its owner message. */
+    /** Links attachmentId to messageId on c, making the first referencing message the owner. */
     public void link(Connection c, long messageId, long attachmentId) throws SQLException {
         for (String sql : List.of("UPDATE attachments SET message_id=? WHERE id=? AND message_id IS NULL",
                 "UPDATE voice_messages SET message_id=? WHERE attachment_id=? AND message_id IS NULL")) {
@@ -177,7 +176,8 @@ public final class AttachmentRepository {
         }
     }
 
-    /** The attachment of a FILE or VOICE message, or {@code null}. */
+    /** Looks up the attachment metadata for messageId on c, returning null when no file or voice attachment
+     * exists. */
     public ChatMessage.Attachment describe(Connection c, long messageId) throws SQLException {
         try (var q = c.prepareStatement("""
                 SELECT a.id, a.file_name, a.content_type, a.size_bytes, a.sha256, v.duration_ms, v.codec, v.sample_rate

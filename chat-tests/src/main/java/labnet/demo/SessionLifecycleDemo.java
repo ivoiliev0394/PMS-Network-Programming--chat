@@ -18,7 +18,9 @@ import static labnet.Frame.*;
 /** Deterministic fault injection: no PostgreSQL or timing-dependent TCP failures needed. */
 public final class SessionLifecycleDemo {
     private static final byte[] TOKEN = bytes("demo-token-for-session-test");
+    /** Fails the session lifecycle test with message when ok is false. */
     private static void check(boolean ok, String message) { if (!ok) throw new AssertionError(message); }
+    /** Waits up to three seconds for latch to open. */
     private static void await(CountDownLatch latch) throws InterruptedException {
         check(latch.await(3, TimeUnit.SECONDS), "latch timeout");
     }
@@ -29,8 +31,12 @@ public final class SessionLifecycleDemo {
         volatile boolean failOpen, failAfterOpen;
         volatile CountDownLatch openGate;
         final CountDownLatch opening = new CountDownLatch(1);
+        /** Returns the general chat ID from the backing test store. */
         public long generalChatId() { return delegate.generalChatId(); }
+        /** Identifies this test store as the fault-injection backend. */
         public String describe() { return "fault-store"; }
+        /** Signals the start of session id and applies the test gate before recording user, remote address and
+         * transport. */
         public void openSession(UUID id, String user, String remote, String transport) throws Exception {
             opening.countDown();
             var gate = openGate;
@@ -40,30 +46,40 @@ public final class SessionLifecycleDemo {
             active.add(id);
             if (failAfterOpen) throw new SQLException("simulated lost commit acknowledgement");
         }
+        /** Injects configured close failures before forwarding session id and reason to the backing store. */
         public void closeSession(UUID id, String reason) throws Exception {
             if (closeFailures.getAndUpdate(n -> Math.max(0, n - 1)) > 0)
                 throw new SQLException("simulated temporary close failure");
             delegate.closeSession(id, reason);
             active.remove(id);
         }
+        /** Delegates the group message from sender with content to the memory store. */
         public ChatMessage saveGroupMessage(String sender, String content) { return delegate.saveGroupMessage(sender, content); }
+        /** Delegates content from sender to recipient to the memory store. */
         public ChatMessage savePrivateMessage(String sender, String recipient, String content) { return delegate.savePrivateMessage(sender, recipient, content); }
+        /** Reads user history from the backing store using the before cursor and limit. */
         public HistoryPage history(String user, long before, int limit) { return delegate.history(user, before, limit); }
     }
     private static final class Peer extends Room.Peer {
         final Room room;
         final BlockingQueue<Frame> replies = new LinkedBlockingQueue<>();
+        /** Registers an NIO test peer in room without opening a network socket. */
         Peer(Room room) { this.room = room; model = "NIO"; room.enter(this); }
+        /** Queues frame for test assertions and reports a successful write. */
         public CompletableFuture<Boolean> send(Frame frame) { replies.add(frame); return CompletableFuture.completedFuture(true); }
+        /** Simulates a peer disconnect by leaving the room. */
         public void close() { room.leave(this); }
+        /** Waits for a reply and checks its type, ID and body. */
         void expect(int type, long id, String body) throws Exception {
             Frame f = replies.poll(3, TimeUnit.SECONDS);
             check(f != null && f.type() == type && f.id() == id && text(f.body()).equals(body), "unexpected frame: " + f);
         }
     }
+    /** Submits a demo authentication request to room for peer using request id. */
     private static CompletableFuture<Boolean> auth(Room room, Peer peer, long id) {
         return room.handle(peer, new Frame(AUTH, id, new Named("ana", TOKEN).pack()));
     }
+    /** Waits for store and gateway to finish session cleanup. */
     private static void empty(FaultStore store, StoreGateway gateway) throws Exception {
         long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(4);
         while (!store.active.isEmpty() || !gateway.stats().contains(";sessionClosing=0;")) {
@@ -71,6 +87,7 @@ public final class SessionLifecycleDemo {
             Thread.sleep(20);
         }
     }
+    /** Exercises the session lifecycle with delayed opens, disconnects and injected store failures. */
     public static void main(String[] args) throws Exception {
         var store = new FaultStore();
         var gateway = new StoreGateway(store);

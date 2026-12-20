@@ -37,11 +37,13 @@ final class DesktopNotifier implements AutoCloseable {
     private static final boolean WINDOWS = System.getProperty("os.name","").startsWith("Windows");
     private volatile boolean used, closed, unavailable;
 
+    /** Stores the callback to invoke when the user clicks a desktop alert. */
     DesktopNotifier(Runnable onClick) { this.onClick = onClick; }
 
     /** False when the system has no tray (or it failed once); the caller then shows the in-window pop-up. */
     boolean available() { return !closed && !unavailable; }
 
+    /** Schedules a desktop notification with the given title and text when supported. */
     void show(String title, String text) {
         if (!available()) return;
         used = true;
@@ -82,8 +84,7 @@ final class DesktopNotifier implements AutoCloseable {
         }
     }
 
-    /** A lightweight, non-focusable desktop card, not a notification-center entry. */
-
+    /** Renders title and text in a desktop popup that leaves keyboard focus in the current window. */
     private void brandedToast(String title, String text) {
         dismiss();
 
@@ -202,6 +203,7 @@ final class DesktopNotifier implements AutoCloseable {
 
         // Preserve notification click behavior
         MouseAdapter open = new MouseAdapter() {
+            /** Dismisses the clicked popup and opens the associated notification. */
             @Override
             public void mouseClicked(MouseEvent e) {
                 dismiss();
@@ -276,11 +278,13 @@ final class DesktopNotifier implements AutoCloseable {
         dismissTimer.start();
     }
 
+    /** Stops the dismissal timer and removes the current popup. */
     private void dismiss() {
         if(dismissTimer!=null){dismissTimer.stop();dismissTimer=null;}
         if(popup!=null){popup.dispose();popup=null;}
     }
 
+    /** Loads the bundled application image for desktop alerts. */
     private static BufferedImage image() {
         try {
             return javax.imageio.ImageIO.read(DesktopNotifier.class.getResource("leafgram.png"));

@@ -11,14 +11,18 @@ import java.util.*;
 public final class LocalOutbox {
     public static final int LIMIT=100;
     private final Path directory;
+    /** Selects the outbox directory under root for the server-issued account scope. */
     public LocalOutbox(Path root, UUID scope) { directory=root.resolve(scope.toString()); }
+    /** Resolves the JSON file for a client message id. */
     private Path file(UUID id) { return directory.resolve(id+".json"); }
+    /** Validates a saved send request and returns its client message UUID. */
     private static UUID validate(ObjectNode request) throws IOException {
         if(!"MESSAGE_SEND".equals(request.path("type").asText()) || !request.path("chatId").isIntegralNumber() || request.path("chatId").asLong()<=0 ||
             !JsonCodec.onlyFields(request,Set.of("type","chatId","clientMessageId","content","quotes","forwardId","attachmentId"))) throw new IOException("Invalid saved message request");
         try { return UUID.fromString(request.path("clientMessageId").asText()); }
         catch(IllegalArgumentException ex) { throw new IOException("Invalid saved client ID",ex); }
     }
+    /** Loads bounded, validated requests and checks each filename against its message ID. */
     public synchronized Map<UUID,ObjectNode> load() throws IOException {
         var result=new LinkedHashMap<UUID,ObjectNode>();
         if(!Files.exists(directory)) return result;
@@ -35,6 +39,7 @@ public final class LocalOutbox {
         }
         return result;
     }
+    /** Persists request through an atomic move and rejects conflicting reuse of the same client ID. */
     public synchronized void save(ObjectNode request) throws IOException {
         UUID id=validate(request);byte[] bytes=JsonCodec.encode(request);
         if(bytes.length>Frame.MAX_PAYLOAD-8) throw new IOException("Outbox entry too large");
@@ -56,5 +61,6 @@ public final class LocalOutbox {
             Files.move(tmp,file(id),StandardCopyOption.ATOMIC_MOVE);
         } finally { Files.deleteIfExists(tmp); }
     }
+    /** Deletes the saved request for id if it exists. */
     public synchronized void remove(UUID id) throws IOException { Files.deleteIfExists(file(id)); }
 }

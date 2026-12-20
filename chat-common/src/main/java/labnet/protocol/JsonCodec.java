@@ -29,6 +29,7 @@ public final class JsonCodec {
             .enable(JsonParser.Feature.STRICT_DUPLICATE_DETECTION)
             .build();
 
+    /** Prevents construction of this shared JSON codec. */
     private JsonCodec() {}
 
     /** A new object with its {@code type} field set. */
@@ -36,10 +37,12 @@ public final class JsonCodec {
         return MAPPER.createObjectNode().put("type", type);
     }
 
+    /** Converts value to a JSON tree with the shared mapper. */
     public static JsonNode tree(Object value) {
         return MAPPER.valueToTree(value);
     }
 
+    /** Serializes value as JSON bytes for transmission. */
     public static byte[] encode(Object value) {
         try {
             return MAPPER.writeValueAsBytes(value);
@@ -56,6 +59,7 @@ public final class JsonCodec {
         return node;
     }
 
+    /** Maps node to an instance of the requested Java type. */
     public static <T> T read(JsonNode node, Class<T> type) throws IOException {
         return MAPPER.treeToValue(node, type);
     }

@@ -31,8 +31,10 @@ import java.nio.file.StandardCopyOption;
  * cached file, already checked by SHA-256, so nothing is downloaded again). Esc closes it.
  */
 final class ImageViewer {
+    /** Prevents construction of this image viewer utility. */
     private ImageViewer() {}
 
+    /** Opens the cached image under owner using the attachment metadata in file and available screen area. */
     static void show(Window owner, ChatMessage.Attachment file, Path cached) {
         var screen = owner == null ? Screen.getPrimary().getVisualBounds()
                 : Screen.getScreensForRectangle(owner.getX(), owner.getY(), owner.getWidth(), owner.getHeight()).stream()
@@ -89,6 +91,7 @@ final class ImageViewer {
         close.requestFocus();
     }
 
+    /** Prompts from stage for a destination and saves a copy of cached using file's suggested name. */
     private static void saveCopy(Stage stage, ChatMessage.Attachment file, Path cached) {
         var chooser = new FileChooser();
         chooser.setTitle("Save image");

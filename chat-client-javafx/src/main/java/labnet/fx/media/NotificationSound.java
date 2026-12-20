@@ -19,12 +19,14 @@ public final class NotificationSound {
     private final byte[] chime = chime();
     private final AtomicLong last = new AtomicLong(System.nanoTime() - TimeUnit.MILLISECONDS.toNanos(MIN_GAP_MS));
 
+    /** Schedules a sound unless another notification played too recently. */
     public void play() {
         long now = System.nanoTime(), before = last.get();
         if (now - before < TimeUnit.MILLISECONDS.toNanos(MIN_GAP_MS) || !last.compareAndSet(before, now)) return;
         Thread.ofVirtual().name("notification-sound").start(this::playNow);
     }
 
+    /** Opens an audio output line and plays the notification tone. */
     private void playNow() {
         try (SourceDataLine line = AudioSystem.getSourceDataLine(FORMAT)) {
             line.open(FORMAT, chime.length);

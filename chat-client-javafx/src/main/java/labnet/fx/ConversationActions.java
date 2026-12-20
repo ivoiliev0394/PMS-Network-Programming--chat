@@ -16,22 +16,29 @@ import java.util.function.*;
 
 /** Account-scoped asynchronous management views; no raw protocol output. */
 final class ConversationActions {
+    /** Creates a JSON request tagged with the operation name op. */
     private static ObjectNode req(String op) { return JsonCodec.object(op); }
+    /** Adds the target username to a request for op. */
     private static ObjectNode user(String op,String name) { return req(op).put("username",name); }
+    /** Reads key k from node n as text, defaulting to an empty string. */
     private static String text(JsonNode n,String k) { return n.path(k).asText(""); }
+    /** Converts a nonblank protocol label s to sentence case for display. */
     private static String human(String s) { return s.isBlank()?"":s.substring(0,1).toUpperCase(Locale.ROOT)+s.substring(1).toLowerCase(Locale.ROOT); }
+    /** Creates a button with the given name, action and matching visual style. */
     private static Button button(String name,Runnable action) {
         var b=new Button(name);
         String style=Set.of("Open chat","Search","Save profile","Accept","New group","New category","Add member","Unblock").contains(name)?"management-primary":
                 Set.of("Decline","Remove","Block","Delete","Delete group","Clear profile data","Cancel request","Leave group","Transfer ownership").contains(name)?"management-danger":"management-secondary";
         b.getStyleClass().addAll("management-button",style); b.setMaxWidth(Double.MAX_VALUE); b.setOnAction(e->action.run()); return b;
     }
+    /** Builds a wrapping label for value. */
     private static Label label(String value) { var l=new Label(value); l.setWrapText(true); return l; }
     private static final class View {
         final AccountContext account; final Dialog<Void> dialog=new Dialog<>(); final VBox body=new VBox(12); final Label status=label("");
         boolean busy;
         // Retained for this management view only; never silently retry a mutation with a new UUID.
         ObjectNode pendingGroupCreate;
+        /** Creates a management dialog for account a with the supplied owner, title and subtitle. */
         View(AccountContext a,Window owner,String title,String subtitle) {
             account=a; dialog.setTitle(title+" | Leafgram"); dialog.initOwner(owner); dialog.setResizable(true);
             var pane=dialog.getDialogPane(); pane.getStyleClass().addAll("auth-dialog","management-dialog"); FontScale.style(pane);
@@ -44,6 +51,7 @@ final class ConversationActions {
             pane.setContent(container); pane.getButtonTypes().add(ButtonType.CLOSE);
             styleDialogButtons(pane);
         }
+        /** Sends request when online and idle, then passes the successful reply to done. */
         void call(ObjectNode request,Consumer<JsonNode> done) {
             if(busy || !account.online()) { status.setText(busy?"Please wait for the current action.":"Sign in first."); return; }
             busy=true; body.setDisable(true); status.setText("Working…");
@@ -54,18 +62,28 @@ final class ConversationActions {
                 status.setText(""); done.accept(reply);
             });
         }
+        /** Runs a modifying request, refreshes the account's chat list and invokes done on success. */
         void mutate(ObjectNode request,Runnable done) { call(request,r->{account.refreshUsers();status.setText("Changes saved.");done.run();}); }
+        /** Opens the private conversation for name using the server's chat ID. */
         void open(String name) { call(user("PRIVATE_OPEN",name),r->{account.openChat(r.path("chatId").asLong());dialog.close();}); }
+        /** Shows the dialog and runs first when it becomes visible. */
         void show(Runnable first) { dialog.setOnShown(e->first.run());dialog.show(); }
+        /** Returns the window that owns this view's child dialogs. */
         Window window(){return dialog.getDialogPane().getScene().getWindow();}
     }
+    /** Creates a list whose cells use renderer to format JSON rows. */
     private static ListView<JsonNode> list(Function<JsonNode,String> renderer) {
         var list=new ListView<JsonNode>(); list.setPrefHeight(235); list.getStyleClass().add("management-list"); list.setPlaceholder(label("Nothing to show yet"));
-        list.setCellFactory(v->new ListCell<>() { @Override protected void updateItem(JsonNode n,boolean empty){super.updateItem(n,empty);setText(empty||n==null?null:renderer.apply(n));} });
+        list.setCellFactory(v->new ListCell<>() {
+            /** Renders node n or clears the text when the reused cell is empty. */
+            @Override protected void updateItem(JsonNode n,boolean empty){super.updateItem(n,empty);setText(empty||n==null?null:renderer.apply(n));} });
         return list;
     }
+    /** Populates list from the items array of reply. */
     private static void fill(ListView<JsonNode> list,JsonNode reply){var rows=new ArrayList<JsonNode>();reply.path("items").forEach(rows::add);var selected=list.getSelectionModel().getSelectedItem(); list.getItems().setAll(rows); if(selected!=null) for(var item:rows) if((selected.has("id")&&selected.path("id").equals(item.path("id")))||(selected.has("username")&&selected.path("username").equals(item.path("username")))) {list.getSelectionModel().select(item);break;}}
+    /** Runs action on the selected list row or reports the missing selection in view v. */
     private static void selected(View v,ListView<JsonNode> list,Consumer<JsonNode> action){var n=list.getSelectionModel().getSelectedItem();if(n==null)v.status.setText("Select an item first.");else action.accept(n);}
+    /** Groups the supplied buttons under a titled section heading. */
     private static VBox section(String title,Button... bs){
         var heading=label(title); heading.getStyleClass().add("management-section-title");
         var grid=new GridPane(); grid.setHgap(10); grid.setVgap(10);
@@ -74,20 +92,25 @@ final class ConversationActions {
         if(bs.length==1)GridPane.setColumnSpan(bs[0],2);
         var box=new VBox(10,heading,grid);box.getStyleClass().add("management-section");return box;
     }
+    /** Applies management styles to the buttons in pane. */
     private static void styleDialogButtons(DialogPane pane){
         for(var type:pane.getButtonTypes()){
             var node=pane.lookupButton(type);
             if(node!=null)node.getStyleClass().addAll("management-button",type.getButtonData()==ButtonBar.ButtonData.OK_DONE?"management-primary":"management-secondary");
         }
     }
+    /** Disables the supplied buttons until list l has a selected row. */
     private static void selectionRequired(ListView<JsonNode> l,Button... buttons){
         for(var button:buttons)button.disableProperty().bind(l.getSelectionModel().selectedItemProperty().isNull());
     }
+    /** Creates a text field with the supplied prompt. */
     private static TextField field(String prompt){var t=new TextField();t.setPromptText(prompt);return t;}
+    /** Prompts in view v with title and initial text and passes confirmed input to done. */
     private static void input(View v,String title,String initial,Consumer<String> done){
         var d=new Dialog<String>(); d.initOwner(v.window());d.setTitle(title);d.setResizable(true);var p=d.getDialogPane();p.getStyleClass().addAll("auth-dialog","management-dialog");FontScale.style(p);
         var t=field(title);t.setText(initial);var form=new VBox(10,label(title),t);form.getStyleClass().add("management-form");p.setContent(form);p.setPrefWidth(430);var save=new ButtonType("Save",ButtonBar.ButtonData.OK_DONE);p.getButtonTypes().addAll(save,ButtonType.CANCEL);styleDialogButtons(p);p.lookupButton(save).disableProperty().bind(t.textProperty().isEmpty());d.setResultConverter(b->b==save?t.getText().strip():null);d.showAndWait().ifPresent(done);
     }
+    /** Shows a confirmation under owner with title, explanation and the requested action label. */
     static boolean confirm(Window owner,String title,String explanation,String action){
         var d=new Dialog<ButtonType>(); d.initOwner(owner);d.setTitle(title+" | Leafgram");
         var p=d.getDialogPane();p.getStyleClass().addAll("auth-dialog","management-dialog");FontScale.style(p);
@@ -97,12 +120,15 @@ final class ConversationActions {
         ((Button)p.lookupButton(yes)).setDefaultButton(false);((Button)p.lookupButton(ButtonType.CANCEL)).setDefaultButton(true);
         return d.showAndWait().filter(b->b==yes).isPresent();
     }
+    /** Displays options in view v using title and render, then passes the selected item to done. */
     private static void choose(View v,String title,List<JsonNode> options,Function<JsonNode,String> render,Consumer<JsonNode> done){
         if(options.isEmpty()){v.status.setText("No eligible items.");return;}
         var d=new Dialog<JsonNode>();d.initOwner(v.window());d.setTitle(title);d.setResizable(true);var p=d.getDialogPane();p.getStyleClass().addAll("auth-dialog","management-dialog");FontScale.style(p);
         var l=list(render);l.getItems().setAll(options);p.setContent(l);p.setPrefWidth(450);var ok=new ButtonType("Select",ButtonBar.ButtonData.OK_DONE);p.getButtonTypes().addAll(ok,ButtonType.CANCEL);styleDialogButtons(p);p.lookupButton(ok).disableProperty().bind(l.getSelectionModel().selectedItemProperty().isNull());d.setResultConverter(b->b==ok?l.getSelectionModel().getSelectedItem():null);d.showAndWait().ifPresent(done);
     }
+    /** Collects the items array from reply r into a list. */
     private static List<JsonNode> items(JsonNode r){var a=new ArrayList<JsonNode>();r.path("items").forEach(a::add);return a;}
+    /** Opens username search and contact actions for account a under owner. */
     static void find(AccountContext a,Window owner){
         var v=new View(a,owner,"Find people","Search by username to start a conversation or add a contact.");
         var q=field("Enter username");var l=list(n->text(n,"username")+ (n.path("can_open").asBoolean()?"   ·   Chat available":"   ·   Contact required"));
@@ -119,6 +145,7 @@ final class ConversationActions {
         var hint=label("Private chats require mutually accepted contacts.");hint.getStyleClass().add("auth-hint");
         v.body.getChildren().addAll(bar,l,hint,section("Conversation",open,view),section("Connect",request));v.show(q::requestFocus);
     }
+    /** Shows contacts and pending contact actions for account a under owner. */
     static void contacts(AccountContext a,Window owner){
         var v=new View(a,owner,"Contacts","Manage your contacts and incoming requests.");
         var l=list(n->text(n,"username")+"   ·   "+(text(n,"status").equals("PENDING")?(n.path("outgoing").asBoolean()?"Request sent":"Incoming request"):human(text(n,"status")))+(text(n,"category").isBlank()?"":"   ·   "+text(n,"category")));
@@ -142,11 +169,15 @@ final class ConversationActions {
         v.body.getChildren().addAll(l,section("Conversation",open,view),requests,sent,section("Manage selected contact",move,remove,block),section("Contact tools",button("Find people",()->find(a,v.window())),button("Categories",()->categories(a,v.window())),button("Blocked users",()->blocked(a,v.window())),button("Refresh",refresh)));
         l.setOnMouseClicked(e->{if(e.getClickCount()==2&&!open.isDisabled())open.fire();});v.show(refresh);
     }
+    /** Moves contact to category id through view v and refreshes the list on success. */
     private static void moveCategory(View v,JsonNode contact,long id,Runnable refresh){
         var request=user("CATEGORY_MOVE",text(contact,"username"));if(id==0)request.putNull("categoryId");else request.put("categoryId",id);v.mutate(request,refresh);
     }
+    /** Opens the blocked-user list for account a under owner. */
     private static void blocked(AccountContext a,Window owner){var v=new View(a,owner,"Blocked users","Manage blocked contacts.");var l=list(n->text(n,"username"));Runnable refresh=()->v.call(req("BLOCKS"),r->fill(l,r));v.body.getChildren().addAll(l,section("Blocked contact",button("Unblock",()->selected(v,l,n->v.mutate(user("UNBLOCK",text(n,"username")),refresh))),button("Refresh",refresh)));v.show(refresh);}
+    /** Opens category management for account a under owner. */
     private static void categories(AccountContext a,Window owner){var v=new View(a,owner,"Contact categories","Organize your contact list.");var l=list(n->text(n,"name"));Runnable refresh=()->v.call(req("CATEGORIES"),r->fill(l,r));v.body.getChildren().addAll(l,section("Category actions",button("New category",()->input(v,"Category name","",n->v.mutate(req("CATEGORY_CREATE").put("name",n),refresh))),button("Rename",()->selected(v,l,n->input(v,"Category name",text(n,"name"),name->v.mutate(req("CATEGORY_RENAME").put("categoryId",n.path("id").asLong()).put("name",name),refresh)))),button("Delete",()->selected(v,l,n->{if(confirm(v.window(),"Delete category?","Contacts in this category will become uncategorized. Contacts and messages remain.","Delete"))v.mutate(req("CATEGORY_DELETE").put("categoryId",n.path("id").asLong()),refresh);}))));v.show(refresh);}
+    /** Shows group creation and management for account a under owner. */
     static void groups(AccountContext a,Window owner){
         var v=new View(a,owner,"Groups","Create a group or select an existing one.");var l=list(n->text(n,"title")+"   ·   "+human(text(n,"role")));
         Runnable refresh=()->v.call(req("CHAT_LIST"),r->{l.getItems().setAll(items(r).stream().filter(n->text(n,"type").equals("GROUP")&&!n.path("is_system").asBoolean()).toList());});
@@ -163,10 +194,12 @@ final class ConversationActions {
             if(v.pendingGroupCreate!=null&&confirm(v.window(),"Forget pending creation?","The server may already have created this group. Refresh the list before starting a new creation.","Forget")){v.pendingGroupCreate=null;refresh.run();}
         })),section("Manage group",membersButton,photo,edit,leave,button("Refresh",refresh)),section("Owner actions",remove));v.show(refresh);
     }
+    /** Keeps the group creation request in view v until its outcome is known. */
     private static void sendGroupCreate(View v,ObjectNode request){
         v.pendingGroupCreate=request;
         v.call(request,r->{v.pendingGroupCreate=null;v.account.refreshUsers();v.account.openChat(r.path("chatId").asLong());v.dialog.close();});
     }
+    /** Creates or edits group in view v and invokes refresh after a successful change. */
     private static void groupForm(View v,JsonNode group,Runnable refresh){
         if(group==null&&v.pendingGroupCreate!=null){
             if(confirm(v.window(),"Retry group creation?","Retry the previous group creation with its original operation ID. This cannot create a duplicate if the server already accepted it.","Retry"))sendGroupCreate(v,v.pendingGroupCreate);
@@ -176,6 +209,7 @@ final class ConversationActions {
         var name=field("Group name");var desc=new TextArea();desc.setPromptText("Description (optional)");desc.setPrefRowCount(3);if(group!=null){name.setText(text(group,"title"));desc.setText(text(group,"description"));}var form=new VBox(10,label("Group name"),name,label("Description"),desc);form.getStyleClass().add("management-form");p.setContent(form);p.setPrefWidth(460);var save=new ButtonType("Save",ButtonBar.ButtonData.OK_DONE);p.getButtonTypes().addAll(save,ButtonType.CANCEL);styleDialogButtons(p);p.lookupButton(save).disableProperty().bind(name.textProperty().isEmpty());
         d.setResultConverter(b->{if(b!=save)return null;var n=req(group==null?"GROUP_CREATE":"GROUP_EDIT").put("title",name.getText().strip());if(!desc.getText().isBlank())n.put("description",desc.getText().strip());if(group!=null)n.put("chatId",group.path("id").asLong());else n.put("operationId",UUID.randomUUID().toString());return n;});d.showAndWait().ifPresent(n->{if(group==null)sendGroupCreate(v,n);else v.call(n,r->{v.account.refreshUsers();refresh.run();});});
     }
+    /** Shows membership and role actions for group using account a and the owner window. */
     private static void members(AccountContext a,Window owner,JsonNode group){
         long id=group.path("id").asLong(); var v=new View(a,owner,"Group members",text(group,"title"));
         var l=list(n->text(n,"username")+"   ·   "+human(text(n,"role")));
@@ -206,9 +240,11 @@ final class ConversationActions {
         transfer.disableProperty().bind(Bindings.createBooleanBinding(()->selected.get()==null||!myRole.get().equals("OWNER")||a.name().equals(text(selected.get(),"username")),selected,l.getItems()));
         v.body.getChildren().addAll(l,section("Membership",add,remove),section("Roles and ownership",ownerButton,adminButton,memberButton,transfer,button("Refresh",refresh)));v.show(refresh);
     }
+    /** Pairs a profile field title with its displayed value. */
     private static VBox profileValue(String title,String value){
         var key=label(title);key.getStyleClass().add("auth-hint");var data=label(value.isBlank()?"Not provided":value);data.getStyleClass().add("profile-value");return new VBox(4,key,data);
     }
+    /** Shows username's profile under owner using account a and enables changes in edit mode. */
     static void profile(AccountContext a,Window owner,String username,boolean edit){
         var v=new View(a,owner,edit?"My profile":username,edit?"Edit personal details and privacy":"Profile information");
         if(!edit){
@@ -255,16 +291,19 @@ final class ConversationActions {
         v.body.disableProperty().addListener((o,old,disabled)->save.setDisable(disabled||visibility.getSelectedToggle()==null));
         v.show(()->v.call(req("PROFILE_GET"),r->{var n=r.path("items").path(0);if(n.isMissingNode()){v.status.setText("Profile unavailable.");return;}read.accept(n);save.setDisable(visibility.getSelectedToggle()==null);}));
     }
+    /** Opens group and call invitation preferences for account a under owner. */
     private static void invitationPrivacy(AccountContext a,Window owner){
         var v=new View(a,owner,"Invitation privacy","These controls apply on the server to new invitations, not to calls you already joined.");
         var calls=new CheckBox("Allow incoming audio/video call invitations");var groups=new CheckBox("Allow other users to add me to groups");
         var save=button("Save privacy",()->v.call(req("PRIVACY_SET").put("allowCalls",calls.isSelected()).put("allowGroupAdd",groups.isSelected()),r->v.status.setText("Invitation privacy saved")));
         v.body.getChildren().addAll(calls,groups,save);v.show(()->v.call(req("PRIVACY_GET"),r->{calls.setSelected(r.path("allowCalls").asBoolean());groups.setSelected(r.path("allowGroupAdd").asBoolean());}));
     }
+    /** Adds the chat menu style to menu only once. */
     static void styleMenu(ContextMenu menu) {
         if (!menu.getStyleClass().contains("pms-menu")) menu.getStyleClass().add("pms-menu");
         FontScale.style(menu.getScene());   // Step 10: with the font size of the shown account
     }
+    /** Configures the messaging dialog's pane, optional owner, title and width. */
     private static DialogPane messagingPane(Dialog<?> dialog, Window owner, String title, double width) {
         if (owner != null) dialog.initOwner(owner);
         dialog.setTitle(title + " | Leafgram"); dialog.setResizable(true);
@@ -273,11 +312,14 @@ final class ConversationActions {
         FontScale.style(pane);
         pane.setPrefWidth(width); return pane;
     }
+    /** Builds the title and subtitle area shared by messaging dialogs. */
     private static VBox messagingBody(String title, String subtitle) {
         var heading = label(title); heading.getStyleClass().add("auth-title");
         var sub = label(subtitle); sub.getStyleClass().add("auth-subtitle");
         var body = new VBox(10, heading, sub); body.getStyleClass().add("messaging-body"); return body;
     }
+    /** Presents rendered options under owner with title, subtitle and action label, returning the optional
+     * selection. */
     static <T> Optional<T> selectOption(Window owner, String title, String subtitle, String action, List<T> options, Function<T,String> render) {
         if (options.isEmpty()) return Optional.empty();
         boolean retry = "Retry sending".equals(title);
@@ -288,6 +330,7 @@ final class ConversationActions {
         if (retry) { choices.setMinHeight(160); VBox.setVgrow(choices,Priority.ALWAYS); }
         choices.getItems().setAll(options);
         choices.setCellFactory(v -> new ListCell<>() {
+            /** Renders the option item and clears reused cell content when empty. */
             @Override protected void updateItem(T item, boolean empty) {
                 super.updateItem(item, empty); setText(null); setGraphic(null);
                 if (!empty && item != null) {
@@ -306,6 +349,7 @@ final class ConversationActions {
         dialog.setResultConverter(type -> type == ok ? choices.getSelectionModel().getSelectedItem() : null);
         return dialog.showAndWait();
     }
+    /** Opens the message editor under owner with the original text. */
     static Optional<String> edit(Window owner,String original) {
         var dialog = new Dialog<String>();
         var pane = messagingPane(dialog,owner,"Edit message",580);
@@ -339,6 +383,7 @@ final class ConversationActions {
         return dialog.showAndWait();
     }
 
+    /** Opens a reaction chooser under owner for the requested action. */
     static Optional<String> reaction(Window owner,String action) {
         var dialog=new Dialog<String>();
         var pane=messagingPane(dialog,owner,action,410);
@@ -356,6 +401,7 @@ final class ConversationActions {
         return dialog.showAndWait();
     }
 
+    /** Shows message state information for account in a dialog attached to owner. */
     static void states(Window owner, AccountContext account) {
         var d=new Dialog<Void>();
         var pane=messagingPane(d,owner,"Message states",580);
@@ -394,7 +440,8 @@ final class ConversationActions {
         d.show();
     }
 
-    /** Explicit multi-selection; each target gets its own reliable MESSAGE_SEND request. */
+    /** Shows rendered options under owner with title, subtitle and action label. Each selected destination gets
+     * its own reliable send. */
     static <T> Optional<List<T>> selectOptions(Window owner, String title, String subtitle, String action, List<T> options, Function<T,String> render) {
         if (options.isEmpty()) return Optional.empty();
         var dialog = new Dialog<List<T>>(); var pane = messagingPane(dialog, owner, title, 460);
@@ -417,6 +464,7 @@ final class ConversationActions {
         dialog.setResultConverter(type -> type == ok ? List.copyOf(selected) : null);
         return dialog.showAndWait();
     }
+    /** Rebuilds target with the forwarded marker and quoted references from line. */
     static void renderReferences(VBox target, labnet.fx.model.ChatLine line) {
         target.getChildren().clear();
         if (line.forwarded()) { var tag = label("Forwarded message"); tag.getStyleClass().add("forward-label"); target.getChildren().add(tag); }
@@ -427,10 +475,12 @@ final class ConversationActions {
         }
         target.setVisible(!target.getChildren().isEmpty()); target.setManaged(target.isVisible());
     }
+    /** Creates a titled section for the message details dialog. */
     private static VBox detailSection(String title) {
         var heading = label(title); heading.getStyleClass().add("management-section-title");
         var section = new VBox(8, heading); section.getStyleClass().add("management-section"); return section;
     }
+    /** Sets the chooser's initial safe filename and derives a filter from its extension. */
     static void configureSaveChooser(javafx.stage.FileChooser chooser, String safeName) {
         chooser.setInitialFileName(safeName);
         int dot = safeName.lastIndexOf('.');
@@ -440,10 +490,12 @@ final class ConversationActions {
         }
         chooser.getExtensionFilters().add(new javafx.stage.FileChooser.ExtensionFilter("All files", "*.*"));
     }
+    /** Formats a receipt timestamp for display, handling an unparseable value gracefully. */
     private static String receiptTime(String value) {
         try { return java.time.OffsetDateTime.parse(value.replace(' ', 'T')).atZoneSameInstant(java.time.ZoneId.systemDefault()).format(java.time.format.DateTimeFormatter.ofPattern("dd.MM.yyyy HH:mm:ss")); }
         catch (java.time.DateTimeException invalid) { return value; }
     }
+    /** Builds a delivery and read status row from receipt node n. */
     private static HBox receiptRow(JsonNode n) {
         String read = text(n,"read_at"), delivered = text(n,"delivered_at");
         String state = !read.isBlank() ? "Read" : !delivered.isBlank() ? "Delivered" : "Pending delivery";
@@ -455,6 +507,7 @@ final class ConversationActions {
         dates.getStyleClass().add("auth-hint"); dates.setVisible(!delivered.isBlank()||!read.isBlank()); dates.setManaged(dates.isVisible());
         var box=new VBox(3,row,dates); var container=new HBox(box); HBox.setHgrow(box,Priority.ALWAYS); return container;
     }
+    /** Requests message details through account a and displays them in the focused window. */
     static void show(AccountContext a,ObjectNode request) {
         var owner=Window.getWindows().stream().filter(Window::isFocused).findFirst().orElse(null);
         if(owner==null)return;
@@ -479,6 +532,8 @@ final class ConversationActions {
             pane.getScene().getWindow().sizeToScene();
         })); dialog.show();
     }
+    /** Opens account history under owner using the supplied cells, focuses focusId and invokes onClose when
+     * dismissed. */
     static void history(AccountContext account, Window owner,
                         java.util.function.Supplier<ListCell<labnet.fx.model.ChatLine>> cells,
                         long focusId, Runnable onClose) {
@@ -551,6 +606,7 @@ final class ConversationActions {
         older.setOnAction(e->{pageNumber[0]++;load.run();});newest.setOnAction(e->restart.run());
         dialog.setOnShown(e->load.run());dialog.show();
     }
+    /** Translates failure into a short user-facing error dialog. */
     static void error(Throwable failure) { error("Unable to continue", UiText.describe(failure)); }
     /** A refused action, in the same dialog as the errors: {@code heading} says what happened, {@code text} why. */
     static void error(String heading, String text) {

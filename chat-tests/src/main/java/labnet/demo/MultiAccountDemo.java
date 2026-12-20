@@ -10,6 +10,7 @@ import java.util.concurrent.*;
 
 /** Uses the same async ChatService as JavaFX; no GUI toolkit is required. */
 public final class MultiAccountDemo {
+    /** Exercises multiple account sessions against the configured test database when available. */
     public static void main(String[] args) throws Exception {
         var optional=DbConfig.fromEnvironment(DbConfig.TESTS);
         if(optional.isEmpty()){System.out.println("SKIP three-account check: no test DB");return;}

@@ -15,7 +15,8 @@ import java.util.Collections;
 public final class MessageRepository {
     public record Inserted(long id, Instant createdAt) {}
 
-    /** {@code senderId == null} only for SYSTEM messages (a CHECK constraint enforces it). */
+    /** Inserts content and kind for chatId on connection and returns the generated ID and time. Only system
+     * messages allow a null senderId. */
     public Inserted insert(Connection connection, long chatId, Long senderId, String kind, String content)
             throws SQLException {
         try (var insert = connection.prepareStatement("""
@@ -33,7 +34,8 @@ public final class MessageRepository {
         }
     }
 
-    /** Undelivered backlog, ordered by id; does not depend on the 1000-row recent-history cap. */
+    /** Reads up to limit undelivered messages for userId with IDs above afterId on connection, independent of the
+     * recent history cap. */
     public HistoryPage pending(Connection connection,long userId,long afterId,int limit) throws SQLException {
         try(var q=connection.prepareStatement("""
             SELECT m.id,m.chat_id,c.type,sender.username,low.username,high.username,
@@ -61,10 +63,8 @@ public final class MessageRepository {
         }
     }
 
-    /**
-     * Newest {@code limit} messages before {@code beforeId}, only from chats the user is a member of,
-     * returned oldest first. Reads one extra row to know whether older messages exist.
-     */
+    /** Reads the latest visible messages for userId before the cursor on connection, oldest first. One row beyond
+     * limit signals another page. */
     public HistoryPage page(Connection connection, long userId, long beforeId, int limit) throws SQLException {
         try (var query = connection.prepareStatement("""
                 SELECT m.id, m.chat_id, c.type, sender.username, low.username, high.username,

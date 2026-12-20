@@ -10,6 +10,7 @@ import java.util.function.Consumer;
 public final class BlockingSession extends Session implements Runnable {
     private final SSLSocket socket;
     private final ScheduledExecutorService timers;
+    /** Wraps the accepted socket in TLS and binds it to the room, removal callback, timers and handshake limiter. */
     public BlockingSession(Socket accepted, SSLContext context, Room room, Consumer<Session> removed,
                            ScheduledExecutorService timers, Semaphore handshakes) throws IOException {
         super(room, removed, handshakes);
@@ -18,6 +19,7 @@ public final class BlockingSession extends Session implements Runnable {
         socket.setUseClientMode(false);
         socket.setEnabledProtocols(new String[]{"TLSv1.3"});
     }
+    /** Enforces the TLS handshake deadline and reads frames until the session ends. */
     public void run() {
         try {
             var deadline = timers.schedule(this::close, 3, TimeUnit.SECONDS);
@@ -35,6 +37,7 @@ public final class BlockingSession extends Session implements Runnable {
             // The writer closes the connection after the final QUIT response.
         } catch (IOException | RuntimeException failure) { close(); }
     }
+    /** Drains queued writes to the socket and reports their completion in order. */
     private void write() {
         try {
             var output = socket.getOutputStream();
@@ -46,6 +49,8 @@ public final class BlockingSession extends Session implements Runnable {
             }
         } catch (IOException | InterruptedException | RuntimeException failure) { close(); }
     }
+    /** Leaves wakeup to the session monitor used by the blocking writer. */
     protected void wakeWriter() { /* awaitHead uses the session monitor */ }
+    /** Closes the TLS socket to unblock pending I/O. */
     protected void closeTransport() throws IOException { socket.close(); }
 }
