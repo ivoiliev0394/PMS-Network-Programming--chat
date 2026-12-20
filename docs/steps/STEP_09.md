@@ -1,119 +1,80 @@
-# Step 9 — Files and Voice Messages
+# Step 9 — Files and voice messages
 
-[Начало](../../README.md) · [Индекс](../README.md) · [Назад](STEP_08.md) · [Напред](STEP_10.md)
+[Project](../../README.md) · [Index](../README.md) · [Previous](STEP_08.md) · [Next](STEP_10.md)
 
-## В текущата версия
+## Try a transfer
 
-Качете малък документ чрез **Attach file**, изтеглете го с втори акаунт и сравнете SHA-256. Проверете и **Record voice**. При `BUSY` или `EXPIRED` след дисковата проверка сървърът прави до пет опита общо за запис на `READY`. Няма повторно качване на байтовете за тези опити. [Възстановяване и гранични случаи](STEP_12.md).
+Choose **Attach file** in a private chat, send a small document, download it from the second account and compare SHA-256. Repeat in a group and with an offline recipient. **Record voice** starts the microphone. Press again to send or use **Discard**. The second account can play, pause, seek and save a WAV copy.
 
-## Разработка и първоначални проверки
-
-**Историческа проверка** — реализиран и локално приет на 13.12.2026; FileTransferDemo 137 assertions PASS.
-
-## Какво прави
-
-| Функция | Поведение |
+| Feature | Behaviour |
 |---|---|
-| Attach file | Избор на файл до 25 MiB, качване на части с прогрес и Cancel, после съобщение `FILE` в текущия чат. По-голям или празен файл се отказва още в клиента с прозорец за грешка (името, размерът и границата) |
-| Download | Карта с тип, име и размер; Save диалог, изтегляне на части с прогрес, проверка на SHA-256 преди записа |
-| Record voice | Запис от микрофона (16 kHz, 16-bit, mono WAV) до 10 минути; второ натискане изпраща, Discard отказва |
-| Play voice | ▶ / ❚❚, позиция и време; изтегля се веднъж и се пази в `.local/cache/voice/<акаунт>` |
-| Forward / Delete | Препращането използва същия файл; файлът се изтрива от диска, когато няма видимо съобщение с него |
-| Offline | Съобщението с файл се пази в базата; получателят го вижда в историята и изтегля по-късно |
-| Картинки в чата (разширение) | PNG, JPEG и BMP се показват като умалена снимка над картата на файла. До 5 MiB се зареждат сами; по-голяма се изтегля чак след „Show image · размер“. Клик отваря отделен прозорец (до размера на екрана, „Save as…“, Esc). Файл, който не е картинка, GIF с друго име или над 40 мегапиксела получава бележка вместо снимка |
+| Upload | Accepts 1 byte to 25 MiB. The desktop reports the name, size and limit for invalid files. Progress and Cancel remain available during transfer. |
+| Download | The file card displays its type, name and size. Choose a destination and verify all bytes before accepting the download. |
+| Voice | The desktop records uncompressed mono 16 kHz, 16-bit WAV for up to ten minutes, approximately 32 KB/s or 19 MB for ten minutes. |
+| Reuse | A forwarded message references the same attachment. A recipient can retrieve it from history after reconnecting. Cleanup accounts for remaining references. |
 
-## Протокол накратко
+## From a file to a message
 
-Подробно в [PROTOCOL.md](../PROTOCOL.md#файлове-и-гласови-съобщения-step-9). Качването е в три стъпки, после обикновено надеждно изпращане от Step 8:
+| Request | Payload | Successful result |
+|---|---|---|
+| `FILE_UPLOAD_START` | Name, content type, size, SHA-256 and optional voice, resume and operation fields | `FILE_UPLOAD_READY` with upload ID, part size and count |
+| `FILE_PART` (0x31) | 8-byte upload ID, 4-byte part index and raw bytes | `OK`, with up to two parts in flight |
+| `FILE_UPLOAD_FINISH` | Upload ID | `FILE_UPLOAD_DONE` with attachment ID and optional voice duration |
+| `MESSAGE_SEND` | Chat ID, client UUID and attachment ID | `MESSAGE_ACCEPTED` with kind `FILE` or `VOICE` |
+| `FILE_DOWNLOAD_OPEN` | Attachment ID | Authorised connection grant and metadata |
+| `FILE_CHUNK` (0x32) | 8-byte attachment ID, 8-byte offset and 4-byte length | `DATA` containing raw bytes after a fresh access check |
 
-```text
-FILE_UPLOAD_START {fileName, contentType, size, sha256, voice?}  →  FILE_UPLOAD_READY {uploadId, partBytes, parts}
-FILE_PART (0x31): uploadId(8) | part(4) | bytes                   →  OK            (по 2 части на път)
-FILE_UPLOAD_FINISH {uploadId}                                     →  FILE_UPLOAD_DONE {attachmentId, …, durationMs?}
-MESSAGE_SEND {chatId, clientMessageId, attachmentId}              →  MESSAGE_ACCEPTED (kind FILE или VOICE)
-```
+See the [wire reference](../PROTOCOL.md#files-and-voice-messages). The 32 KiB part fits the 65,528-byte frame body and avoids Base64 expansion. The server checks declared size before accepting data. Part `i` always goes to offset `i × 32768`. Retrying an uncertain part overwrites the same range. Pull-based downloads let slow clients request data when ready, keeping the session within its 64-frame and 256 KiB output limits.
 
-Изтегляне: `FILE_DOWNLOAD_OPEN {attachmentId}` проверява правото веднъж и дава достъп на връзката; после `FILE_CHUNK` (0x32) `attachmentId(8) | offset(8) | length(4)` връща `DATA` със суровите байтове.
+`FileService` writes a private temporary file, verifies its size and digest once and reads WAV metadata when appropriate. The server accepts valid PCM WAV with one or two channels, 8 or 16 bits, 8–192 kHz and up to 15 minutes within the file size limit. Java Sound handles recording and playback. File publication then uses the normal message UUID and access checks.
 
-## Решения и защо
+## Recovery and storage
 
-| Решение | Причина |
+- Ordinary unfinished uploads are cancelled on disconnect. An opt-in resumable upload can be reclaimed by the same authorised owner using the resume key and hash while the server process retains it. Send only missing parts. A restart or expiry requires a new upload.
+- In `901403e`, `BUSY` and `EXPIRED` during the database transition to `READY` allow up to five total attempts. The file stays verified during these retries. See [the finalisation regression](STEP_12.md).
+- V6 introduced `messages.attachment_id` for FILE and VOICE. A forward shares the same ID. `voice_messages` uses the attachment key and a unique `message_id` assigned on first send. A partial status index supports cleanup.
+- `attachments.status` normally moves from `UPLOADING` to `READY` and eventually `DELETED`. Cancellation, invalid data or a failed non-resumable transfer can lead to `FAILED`. Startup reconciles abandoned uploads if immediate cleanup failed.
+- PostgreSQL stores metadata. Disk names under `PMS_FILES_DIR` default to `.local/files/<random-uuid>.bin`. The client-supplied filename is display data. Server-side storage has no built-in disk encryption or malware scanner.
+
+## Image previews and caches
+
+PNG, JPEG and BMP have previews. Images up to 5 MiB load automatically. **Show image** fetches a larger original on demand. Open the viewer to save a copy or press Escape to close it. The server generates no thumbnails.
+
+The client reads dimensions before decoding and declines previews above 40 megapixels. Renaming text or a GIF to PNG does not change its detected format. Animated GIF, WebP, HEIC, SVG and video remain ordinary downloads. A missing network response can expose **Try again**. An invalid image cannot be repaired by downloading the same bytes again.
+
+Background decoding targets up to 640 × 520 and displays up to 320 × 260 without enlarging small images. The thumbnail set retains the latest 60. The viewer limits decoding to twice the screen size. Account-specific images and voice data live under `.local/cache/images` and `.local/cache/voice`. Sent images can be cached directly. Check size and SHA-256 before reuse and replace corrupt copies. V8 profile and group photos use separate PHOTO operations.
+
+## Execution and code
+
+| Worker | Work |
 |---|---|
-| Части по 32 KiB, двоични рамки | Тялото на рамка е до 65 528 B; JSON/base64 би добавил 33 %. 32 KiB дели 512 KiB точно, както изисква Telegram за `upload.saveFilePart`. |
-| Размер и SHA-256 се обявяват в START | Твърде голям файл се отказва преди първия байт (като upload slot в XMPP, XEP-0363). Сървърът сам смята SHA-256 при FINISH, клиентът — след изтегляне. |
-| Повторена част презаписва същото място | Частите са идемпотентни (номер × 32 KiB), затова клиентът може да повтори част с неизвестен резултат. Като `FILE_PART_X_MISSING` в Telegram. |
-| Изтеглянето се тегли от клиента | `Session` затваря връзка с над 256 KiB или 64 чакащи рамки. Ако сървърът бута целия файл, бавен клиент ще бъде изключен. Клиентът иска следващото парче, когато е готов (като `upload.getFile` с offset/limit). |
-| Двуфазно: качване, после MESSAGE_SEND | Повторно използване на UUID, fingerprint и Retry от Step 8; препращане без ново качване. |
-| Прекъсване | При качване с възобновяване сървърът запазва временно слота и проверява собственика, ключа и SHA-256. Обикновено качване без възобновяване се прекратява при затваряне на връзката. |
-| Файлове на диска, метаданни в PostgreSQL | Файл `<случаен UUID>.bin` в `PMS_FILES_DIR` (по подразбиране `.local/files`). Името от клиента само се показва и никога не става път. |
-| Картинките се решават в клиента | Сървърът и протоколът не се променят: снимката е същото изтегляне със SHA-256 в `.local/cache/images/<акаунт>`. Изпратена от теб картинка се копира направо в кеша, без изтегляне. |
-| Заглавието се чете преди декодирането | `ImageIO` чете само ширина и височина. Над 40 MP няма снимка, защото малък файл може да се разгъне в гигабайти памет (8000 × 6000 = 48 MP ≈ 190 MB). Типът от клиента не е доказателство, затова текст с име `.png` получава „Not an image“, а GIF с име `.png` — „No preview for GIF pictures“. |
-| Умалено копие, никога уголемено | Декодира се във фонова нишка до 640 × 520 и се показва до 320 × 260; малка картинка остава в своя размер. Пазят се последните 60. Прозорецът декодира най-много два пъти размера на екрана. |
-| „Try again“ само при грешка в изтеглянето | Прекъсната връзка може да мине при повторение; картинка, която не е картинка или е твърде голяма, няма да се оправи. |
-| WAV вместо компресиран формат | `javax.sound.sampled` записва и възпроизвежда без нова зависимост. Сървърът сам чете WAV заглавието (продължителност, кодек, честота) и не вярва на клиента. Цена: около 32 KB/s, 10 минути ≈ 19 MB. |
+| `chat-selector` | Frame parsing and dispatch without waiting for disk or JDBC |
+| `file-io-1/2` | Writes, reads and verification, with a 64-job queue and `BUSY` on saturation |
+| `store-writer` and read pool | Attachment rows and download permissions |
+| `file-sweeper` | Idle checks every 30 seconds. Periodic cleanup roughly every five minutes covers deleted and unsent uploads older than 60 minutes. |
+| `file-upload-*` and `file-download-*` | Virtual threads share two of four per-account request slots, preserving room for interactive work. |
+| `voice-recorder` and `voice-open` | Microphone access and audio opening away from the FX thread |
 
-## Нишки
+Trace [FileTransfer](../../chat-common/src/main/java/labnet/client/FileTransfer.java), [FileService](../../chat-server/src/main/java/labnet/files/FileService.java), [AttachmentRepository](../../chat-server/src/main/java/labnet/db/AttachmentRepository.java) and [Wav](../../chat-common/src/main/java/labnet/media/Wav.java). `Room` and `ConversationRepository` connect transfers to messages. JavaFX uses `AccountContext`, `Transfer`, `MainController`, `ImageViewer`, `VoiceRecorder` and `VoicePlayer`.
 
-| Нишка | Работа |
+## Regression matrix
+
+Run `file-transfer-checks` with a [disposable database](../TESTING.md). `FileTransferDemo` passed 137 assertions on 13 December 2026 and 178 in the later release run. These figures describe successive revisions.
+
+| ID | Scenario |
 |---|---|
-| `chat-selector` | Чете рамките и проверява полетата; никога не чака диск или база |
-| `file-io-1/2` | Запис на части, SHA-256, четене на парчета (опашка 64, при пълна → `BUSY`) |
-| `store-writer` / `store-pool` | Редове в `attachments`; проверка на правото за изтегляне |
-| `file-sweeper` | На 30 s спира мълчащи качвания; на 5 минути чисти неизпратени (след 60 min) и изтрити файлове |
-| Клиент: `file-upload-*` / `file-download-*` | Виртуална нишка на прехвърляне; всички прехвърляния на акаунт делят 2 от 4-те слота за заявки, затова текстовите съобщения не чакат зад файл |
-| JavaFX: `voice-recorder`, `voice-open` | Микрофонът и отварянето на звука са извън FX нишката |
+| f01 | Reordered and repeated parts, repeated FINISH and sanitising `../../secret/report.pdf` to `report.pdf` |
+| f02 | File delivery, idempotent send, verified download and invalid byte ranges |
+| f03 | Outsider, unknown ID, chunk before OPEN and another user's attachment |
+| f04 | Oversize, empty, malformed hash, MIME type, unexpected fields and invalid voice declaration |
+| f05 | Bad index or length, different peer, incomplete file, upload limits, repeated cancellation and UUID conflict |
+| f06 | Wrong digest produces `FILE_INTEGRITY`, a failed row, cleanup and refusal to publish |
+| f07 | Disconnect aborts an ordinary upload and removes the partial file |
+| f08 | Verified 1,500 ms PCM at 16 kHz, invalid WAV rejection and no outsider event |
+| f09 | Forward, delete original and keep bytes until the last reference is removed |
+| f10 | Unsent upload expiry |
+| f11 | Offline recipient, server restart, history and download |
+| f12 | 20 MiB transfer, progress, cache validation, temporary cleanup, cancellation and voice API |
+| f13 | In-memory mode refuses file operations with `BAD_TYPE` |
 
-## База данни
-
-Миграция `V6__message_attachments.sql`:
-
-- `messages.attachment_id` — съобщенията `FILE`/`VOICE` сочат файла; препратеното копие сочи същия файл. Проверка: `attachment_id` има точно когато kind е FILE или VOICE.
-- `voice_messages` вече е ключ по `attachment_id` (гласът е свойство на файла, проверено при FINISH), `message_id` остава уникален и се попълва при първото изпращане.
-- Частичен индекс по статус за чистенето.
-
-Жизнен цикъл в `attachments.status`: `UPLOADING` → `READY` → (съобщение) → `DELETED`; при отказ, прекъсване или грешен SHA-256 → `FAILED`.
-
-## Основни класове
-
-`FileService` (сървър), `AttachmentRepository`, `ConversationRepository` (MESSAGE_SEND и препращане), `PostgresChatStore`, `Room` (насочване), `Wav` (общ), `FileTransfer` и `ChatService` (клиентска библиотека), `AccountContext`, `Transfer`, `MainController`, `ImageViewer`, `VoiceRecorder`, `VoicePlayer` (JavaFX).
-
-## Автоматични проверки
-
-`chat-tests` → `labnet.demo.FileTransferDemo` (изпълнение `file-transfer-checks`), само с тестовата база и временна папка:
-
-| № | Сценарий |
-|---|---|
-| f01 | Части в разбъркан ред, повторена част, повторен FINISH; зловредно име `../../secret/report.pdf` → `report.pdf` |
-| f02 | Съобщение FILE, събитие при получателя, идемпотентно MESSAGE_SEND, изтегляне със SHA-256, невалидни offset/length |
-| f03 | Неучастник, несъществуващ id, парче без OPEN, чужд attachmentId → FORBIDDEN |
-| f04 | Над лимита, празен файл, лош SHA-256, лош MIME тип, непознато поле, voice без WAV |
-| f05 | Грешна дължина/номер на част, чужда връзка, FILE_INCOMPLETE, UPLOAD_LIMIT, идемпотентен Cancel, CLIENT_ID_CONFLICT |
-| f06 | Несъвпадащ SHA-256 → FILE_INTEGRITY, редът FAILED, файлът изтрит, изпращането отказано |
-| f07 | Прекъсната връзка → качването FAILED, `.part` изтрит |
-| f08 | Глас: 1500 ms, `pcm_s16le`, 16000 Hz от сървърната проверка; шум като WAV → BAD_VOICE; неучастник без събитие |
-| f09 | Препращане, изтриване на оригинала, файлът остава до изтриване на последното съобщение |
-| f10 | Неизпратено качване изтича |
-| f11 | Получател офлайн, рестарт на сървъра, история и изтегляне след това |
-| f12 | Клиентският API: прогрес до 100 %, описание, изтегляне без остатъчен временен файл, Cancel по средата, глас |
-| f13 | Демо режим (памет): няма файлове, `BAD_TYPE` |
-
-## Ръчни тестове (приемателни сценарии)
-
-Личен чат: изображение и документ; група; офлайн получател; файл над 25 MiB; Cancel по средата; прекъсване на сървъра по време на качване; картинки в чата (малка, над 5 MiB, фалшив `.png`) и прозорецът за разглеждане; запис и възпроизвеждане на глас в двата акаунта; препращане на файл; неучастник не вижда файла.
-
-## Ограничения
-
-- Профилни и групови снимки са реализирани отделно чрез V8.
-- При включено възобновяване клиентът може да продължи прекъснат трансфер. При изтекло качване или отказ за възстановяване е нужен нов трансфер.
-- Картинките се показват само за PNG, JPEG и BMP. GIF остава обикновен файл: JavaFX държи в паметта всеки кадър на анимацията, а проверката за 40 MP вижда само първия. WebP, HEIC и SVG също остават обикновени файлове. Сървърът не прави умалени копия, затова снимка над 5 MiB се тегли цяла при „Show image“.
-- Видео (например MP4) се изпраща и изтегля като всеки файл, но не се пуска в чата. `MainController.MessageCell.openVideo()` е заготовка (stub) за бъдещо надграждане: бутон „Open“, който дава изтегленото видео на плейъра на системата. Плейър в самия чат би искал модула `javafx-media`.
-- Гласът е некомпресиран WAV; сървърът приема и чужд WAV (PCM 8/16 bit, 1–2 канала, до 15 минути).
-- Файловете на сървъра не са криптирани на диска и не се проверяват за вируси; достъпът се пази от проверката на членство.
-- Локалният медиен кеш има проверка на размер/SHA-256, разделяне по акаунт и почистване; повредено копие се заменя с проверено изтегляне.
-
-
-**Backlog update:** профилни и групови снимки са добавени чрез V8 и отделни PHOTO операции. Това не променя файловия трансфер; ръчното локално приемане е успешно.
-
-## Финална стабилизация
-
-Download на гласови съобщения в самостоятелен WAV и автоматично файлово разширение са ръчно приети. Проверка при изтегляне: права на достъп, размер/SHA-256; f12 отхвърля повреден временен cache файл и го заменя чрез проверено изтегляне. Ръчно Cancel при бърз upload не бе възпроизведен; автоматичният Cancel е PASS. [Отчет](../FINAL_ACCEPTANCE_1_10.md).
+Manual scenarios include oversized files, interrupting a transfer, invalid and large image previews, voice playback on both accounts, forwarding and access denial. WAV download with automatic extension passed. Fast uploads made manual cancellation hard to reproduce. Automated cancellation passed. See the [acceptance report](../FINAL_ACCEPTANCE_1_10.md).

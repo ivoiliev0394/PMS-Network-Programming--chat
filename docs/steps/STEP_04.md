@@ -1,23 +1,19 @@
-# Step 4 — PostgreSQL и съхранение
+# Step 4 — PostgreSQL and storage
 
-[Начало](../../README.md) · [Индекс](../README.md) · [Назад](STEP_03.md) · [Напред](STEP_05.md)
+[Project](../../README.md) · [Index](../README.md) · [Previous](STEP_03.md) · [Next](STEP_05.md)
 
-## В текущата версия
+## Inspect the current schema
 
-Flyway прилага V1–V15. При проверката на PostgreSQL 16 са отчетени 29 приложни таблици плюс `flyway_schema_history`. Сравнете последната успешна версия с имената на миграциите. Не изпълнявайте SQL миграции ръчно върху съществуваща база. [Създаване на роли и проверки](../DATABASE.md).
+Use the [database guide](../DATABASE.md) to create the role and database. Start the server and compare successful entries in `flyway_schema_history` with the [migration directory](../../chat-server/src/main/resources/db/migration). Flyway applies V1–V15. The PostgreSQL 16 check found 29 application tables plus Flyway history. Let Flyway apply migrations in order.
 
-## Разработка и първоначални проверки
+## Storage design
 
-**Историческа проверка** — реализиран и проверен с тогавашната схема.
+`DbConfig` supplies JDBC settings. `Database` configures HikariCP and Flyway. `StoreGateway` limits pending database work and serialises writes. `PostgresChatStore` and repositories run transactions. A committed message can then generate a live event and appear in history. `MemoryChatStore` remains available for the teaching demo.
 
-## Реализация
+The original V1 and V2 scripts created 22 project tables. V3 constrained password hashes, V4 added the request fingerprint and V5 added `message_hidden` and a per-user history cutoff. The Step 8 snapshot had 23 application tables plus migration history. Application protocol v2 added JSON models and history while preserving the binary Frame version.
 
-JDBC, HikariCP и Flyway управляват устойчивото съхранение. `Database` и `DbConfig` настройват връзката, `StoreGateway` ограничава и сериализира записите, `PostgresChatStore` и repository класовете изпълняват транзакции. `MemoryChatStore` остава за учебните демонстрации. Първоначалните V1/V2 създават 22 проектни таблици. V3 добавя проверка на password hash, V4 — request fingerprint, V5 — индивидуално изтриване (`message_hidden` и cutoff). Към Step 8 има 23 проектни таблици и Flyway history.
+## Baseline tests
 
-Протокол v2 добавя JSON модели и история без промяна на двоичната версия на Frame. Сесии, история и запис на съобщение след commit са основата на по-късните функционалности.
+Steps 1–4 reported 36 scenarios across seven networking, ten asynchronous, five storage, four regression and ten database cases. `db01`–`db10` included slow and unavailable storage, session cleanup and a local run with 20 clients, 200 publications and 4,000 events. The [original measurements](../archive/BENCHMARK_STEP_04.md) reached 32 clients on one machine. Later internet and release tests have their own [record](STEP_12.md).
 
-## Проверки
-
-36 базови сценария общо за Steps 1–4 (7 network, 10 async, 5 store, 4 regression, 10 DB). Докладвани `db01`–`db10`, сценарии за недостъпна/бавна база, затваряне на сесии и локално натоварване с 20 клиента, 200 публикации, 4000 събития. Исторически измервания до 32 клиента са проведени на една машина, не на версията от стъпка 8 в реална мрежа.
-
-[Актуална база и безопасно стартиране](../DATABASE.md) · [Оригинални измервания](../archive/BENCHMARK_STEP_04.md) · [Тестове](../TESTING.md).
+[Testing](../TESTING.md) · [Storage architecture](../ARCHITECTURE.md)

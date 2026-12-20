@@ -1,54 +1,43 @@
-# Step 8 — Reliable Messaging
+# Step 8 — Reliable messaging and history
 
-[Начало](../../README.md) · [Индекс](../README.md) · [Назад](STEP_07.md) · [Напред](STEP_09.md)
+[Project](../../README.md) · [Index](../README.md) · [Previous](STEP_07.md) · [Next](STEP_09.md)
 
-## В текущата версия
+## Message actions
 
-В контекстното меню на съобщение проверете редакция, реакция, закрепване и препращане. В **History** използвайте филтри за търсене. Повторението след неизвестен резултат трябва да използва същия UUID. V11 добавя редакции и реакции, V13 пази резултатите от операции и събитията за синхронизация. [Подробности](../PROTOCOL.md).
+Open the context menu on a message. Try an edit, reaction, pin and forward. Use **History** to search with filters. V11 added revisions and reactions. V13 added operation receipts and account events for synchronisation.
 
-## Разработка и първоначални проверки
-
-**Историческа проверка** — `229515d` · реализиран и ръчно приет на 01.12.2026. **12/12 ръчни теста**; 130 автоматични assertions преди финалните UI/Retry корекции.
-
-## Реализация
-
-| Функция | Поведение |
+| Action | Behaviour |
 |---|---|
-| Quote selected | Цитира до 5 видими съобщения от текущия чат, откъси до 500 символа |
-| Forward | Препраща текст в разрешен разговор и пази връзка към оригинала |
-| Mention | Вмъква @username; сървърът проверява членството и записва mention/notification |
-| Message details | Awaiting delivery / Delivered / Read; индивидуални receipts |
-| History | По подразбиране 20 съобщения на страница, Older messages / Newest messages |
-| Retry sending | Повтаря оригиналната заявка със същия UUID при временен неуспех |
-| Idempotency | Сървърът връща оригиналния запис без повторна доставка при идентична заявка |
+| Quote selected | Quote up to five visible messages from the current chat, with excerpts of up to 500 characters. |
+| Forward | Copy into an allowed destination and retain a reference to the original. |
+| Mention | Insert `@username`. The server verifies membership and records the mention and eligible notification. |
+| Message details | Inspect individual delivery and read receipts. A group can have partial results. |
+| History | The default page contains 20 messages. Use **Older messages** and **Newest messages**. |
+| Retry sending | Replay the original payload with its original client UUID after a temporary failure. |
 
-Основни класове: `ConversationRepository`, `ChatMessage`, `ChatService`, `AccountContext`, `MainController`, `ConversationActions`, `ChatLine`. Част от сървърния фундамент е въведен в Step 7; Step 8 излага действията през JavaFX. Не добавя SQL миграция. UUID и fingerprint се пазят в `messages`; metadata в `message_quotes`, `message_forwards`, `message_mentions`, `message_receipts`, `notifications`.
+## Why the UUID matters
 
-## Статуси и Retry
+**Accepted** means the server committed a row. **Delivered** means a recipient client acknowledged it. **Read** records the reading action. The same sender, UUID and payload recover the original ID without a second publication. A changed fingerprint gives `CLIENT_ID_CONFLICT`.
 
-Sent/Accepted означава успешен запис в DB. Delivered е потвърждение от получаващ клиент; Read означава маркиране като прочетено. В група има и частични статуси. При идентичен UUID и същия sender сървърът връща същия ID, а различен fingerprint води до CLIENT_ID_CONFLICT. Последната корекция в `AccountContext.java` задържа `FAILED`, `BUSY`, `EXPIRED` за Retry, но премахва окончателни откази. Не генерирайте нов UUID при повторен опит на същата заявка.
+`AccountContext` keeps `FAILED`, `BUSY` and `EXPIRED` available for retry while dropping permanent refusals. The later local outbox scopes retries to the database, clears the stale error row on confirmation and backs off acknowledgement retries.
 
-## Приемане
+The original Step 8 UI built on Step 7 server support without adding a migration. `ConversationRepository` stores the UUID and fingerprint in `messages`. Related tables are `message_quotes`, `message_forwards`, `message_mentions`, `message_receipts` and `notifications`. Follow `ChatMessage`, `ChatService`, `AccountContext`, `MainController`, `ConversationActions` and `ChatLine` in the [message sequence](../ARCHITECTURE.md).
 
-| № | Ръчен сценарий | Резултат |
-|---|---|---|
-| 01 | UI, контекстно меню, история, диалози | PASS след UI Polish |
-| 02 | Личен цитат | PASS |
-| 03 | Групов цитат | PASS |
-| 04 | Forward към личен чат | PASS |
-| 05 | Forward към група | PASS |
-| 06 | Mentions и известия | PASS |
-| 07 | Sent / Delivered / Read | PASS |
-| 08 | History pagination | PASS |
-| 09 | Reconnect | PASS |
-| 10 | Retry и idempotency | PASS при контролирана симулация |
-| 11 | Достъп при премахване/повторно добавяне на участник | PASS според ръчната проверка |
-| 12 | Рестарт и persistence | PASS |
+## Acceptance record
 
-При Test 10 първоначалната временна грешка оставя Retry неактивен, а заявката няма DB запис. След корекция се симулира неуспех при обработка на потвърждение след действителен запис. Съобщението `Idempotency retry test 002` е един запис (`id=99`, същият client_message_id) преди и след Retry; Maria вижда само едно съобщение и статусът е Read. Временният тестов блок е премахнат; финалната компилация е успешна. Не се препоръчва повторно блокиране на основната DB таблица за fault injection.
+Revision `229515d` recorded **12/12 manual checks** on 1 December 2026. The 130 automatic assertions preceded the final UI and retry adjustments.
 
-## Ограничения
+| Check | Result |
+|---|---|
+| 01 | UI, menus, history and dialogs passed after visual adjustments. |
+| 02–03 | Private and group quotes passed. |
+| 04–05 | Forwarding to a private chat and to a group passed. |
+| 06–08 | Mentions, notifications, receipt transitions and pagination passed. |
+| 09 | Reconnect passed. |
+| 10 | Retry and deduplication passed under controlled simulation. |
+| 11 | Removal and readmission of a participant met the manual access check. |
+| 12 | Restart and persistence passed. |
 
-В историческата Step 8 версия Retry не беше траен и старият червен ред можеше да остане. Backlog пакетът добавя локално съхранение по DB scope, премахване на реда след потвърждение и ACK backoff; финалните локални тестове са успешни. Центърът за известия е добавен в Step 10; отделно оцветяване на @username не е заявено като прието. Изпитването на Retry след неизвестен резултат е контролирано, не доказателство за всички мрежови аварии. 130 assertions са докладвани за версията преди последните UI/Retry корекции, не са повторно изпълнени в този отчет.
+The first simulation left Retry disabled and created no row. The revised check simulated a lost acceptance after a successful commit. `Idempotency retry test 002` remained one row, ID 99 with the original UUID, before and after retry. The recipient saw one message marked Read. The temporary simulation was removed and the final build succeeded. Use an isolated test database for fault injection.
 
-[Финален приемателен отчет](../FINAL_ACCEPTANCE_1_10.md): ръчен Retry след рестарт и неизвестен резултат, един запис, премахнат стар ред за грешка, timestamps и автор на цитат.
+The initial retry state was volatile and could leave an old error row. [Later acceptance](../FINAL_ACCEPTANCE_1_10.md) covered retry after restart, a single stored row, removal of the error, timestamps and quote authorship. Separate mention highlighting was outside that record. [Step 10](STEP_10.md) added the notification centre.

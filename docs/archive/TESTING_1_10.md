@@ -1,34 +1,34 @@
-> Исторически документ. За текущата версия използвайте [индекса](../README.md) и [инструкциите за инсталация](../../README.md).
+# Test history for Steps 1–10
 
-# Тестове и приемателни резултати — Step 1–10
+> Historical record. For the current revision see the [documentation index](../README.md), [test instructions](../TESTING.md) and [release evidence](../steps/STEP_12.md).
 
-[Главен README](../../README.md) · [Документация](../README.md)
+[Project](../../README.md) · [Acceptance report](../FINAL_ACCEPTANCE_1_10.md)
 
-Историческа контролна точка `229515d`; финалната контролна точка е 13.12.2026. Резултатите са от предоставени локални логове и потвърждения на разработчика. Този документационен пакет не изпълнява Maven или PostgreSQL. PASS за ръчен тест означава потвърждение от разработчика; не всички ръчни действия имат отделна снимка.
+The earlier reference was `229515d`. The final local checkpoint was 13 December 2026. Results came from local logs and developer confirmation. Some manual actions had screenshots and others had written confirmation.
 
-| Етап | Автоматични проверки | Ръчни проверки |
+| Stage | Automated checks | Manual evidence |
 |---|---|---|
-| 1–4 | 36 базови сценария: 7 network + 10 async + 5 store + 4 regression + 10 DB | UI, restart, локално натоварване |
-| 5 | Password checks и AuthIntegrationDemo PASS | 22/22 |
-| 6 | MultiAccountDemo PASS | 3 едновременни акаунта и независими сесии |
-| 7 | UpgradeDemo: 126 assertions PASS | 16/16 |
-| 8 | UpgradeDemo: 130 assertions PASS (преди последните UI/Retry промени) | 12/12; финална компилация SUCCESS |
-| 9 | FileTransferDemo: 137 assertions PASS (13.12.2026) | Локално приет |
-| 10 | PresenceDemo: p01–p18, 237 assertions PASS (13.12.2026) | Локално приет |
+| 1–4 | 36 baseline scenarios across 7 network, 10 async, 5 storage, 4 regression and 10 database cases | UI, restart and local load |
+| [5](../steps/STEP_05.md) | Password checks and AuthIntegrationDemo passed | 22/22 |
+| [6](../steps/STEP_06.md) | MultiAccountDemo passed | Three simultaneous accounts with independent sessions |
+| [7](../steps/STEP_07.md) | UpgradeDemo passed 126 assertions | 16/16 |
+| [8](../steps/STEP_08.md) | UpgradeDemo passed 130 assertions before the last UI and retry fixes | 12/12 and final build successful |
+| [9](../steps/STEP_09.md) | FileTransferDemo passed 137 assertions on 13 December | Accepted locally |
+| [10](../steps/STEP_10.md) | PresenceDemo passed 237 assertions across p01–p18 on 13 December | Accepted locally |
 
-Step 8 log: `PASS upgrade TLS/PostgreSQL (130 assertions)`, `BUILD SUCCESS`, 6.600 s на 30.11.2026. Финална компилация след премахване на временния Retry код: 6/6 reactor проекта, `BUILD SUCCESS`, 2.903 s на 01.12.2026. `git grep` за временното test marker не връща резултат. Не сумирайте assertions от версиите 126 и 130; много се припокриват. Тези резултати не заменят нова финална регресия след следващите промени.
+The Step 8 log on 30 November recorded `PASS upgrade TLS/PostgreSQL (130 assertions)` and `BUILD SUCCESS` in 6.600 seconds. After removing the temporary retry code, the 1 December build completed all six projects in 2.903 seconds. A Git search found no temporary marker. The 126- and 130-assertion runs overlap.
 
-## Компилация без тестове
+## Build without test execution
 
 ```powershell
 mvn clean install "-DskipTests" "-Dexec.skip=true"
 ```
 
-`-DskipTests` сам по себе си не спира exec тестовете. `chat-tests` използва Maven exec plugin, не само Surefire.
+`chat-tests` also runs scenarios through the exec plugin, so both flags matter.
 
-## Автоматични проверки с отделна DB
+## Historical targeted check
 
-Спрете реалния сървър и клиента, за да няма конфликт на портове. Уверете се, че съществува **само тестовата цел** `pms_chat_test`, с отделен собственик `pms_test`. Тестовете могат да нулират схемата. Не използвайте URL на основната база.
+Use an isolated checkout with no application credentials, an unused set of ports and a disposable `pms_chat_test` owned by `pms_test`. The commands can reset that schema. For the current setup, prefer the [scoped test environment](../TESTING.md#3-run-a-regression).
 
 ```powershell
 $env:PMS_TEST_DB_URL = "jdbc:postgresql://localhost:5432/pms_chat_test"
@@ -39,20 +39,18 @@ try {
     mvn -pl chat-tests exec:java "-Dexec.mainClass=labnet.demo.UpgradeDemo"
     if ($LASTEXITCODE -ne 0) { throw "UpgradeDemo failed" }
 } finally {
-    Remove-Item Env:PMS_TEST_DB_RESET -ErrorAction SilentlyContinue
+    Remove-Item Env:PMS_TEST_DB_* -ErrorAction SilentlyContinue
 }
 ```
 
-За цялата регресия, със същите тестови настройки и разрешение само за test DB, заменете Maven командата в try блока с `mvn clean install`. Проверете всички PASS/SKIP и exit code; `BUILD SUCCESS` при пропуснати DB проверки не е доказателство за DB PASS. Автоматичен reset никога не се използва с `pms_chat`. Новите destructive/fault-injection тестове се правят в изолирана среда.
+For the full historical regression, the Maven line was `mvn clean install` under those same test settings. Check the exit code and every PASS or SKIP. A skipped database test supplies no database result.
 
-## Ръчна проверка
+## Manual and load checks
 
-Използвайте реалния server/client от [README](../../README.md) и специално създадени тестови акаунти. Сценариите са в [Step 5](../steps/STEP_05.md), [Step 6](../steps/STEP_06.md), [Step 7](../steps/STEP_07.md), [Step 8](../steps/STEP_08.md), [Step 9](../steps/STEP_09.md) и [Step 10](../steps/STEP_10.md). При промяна на UI проверявайте реално отваряне на FXML, layout и контекстни менюта. При reconnect проверявайте и получаване на точно едно съобщение, не само Online статус. SQL проверките в основната база са read-only.
+Use dedicated accounts in the [real client and server](../../README.md). Check FXML loading, layout and context menus visually. After reconnect, check a single delivery as well as the Online indicator. Limit inspection of the main database to read-only queries.
 
-## Историческо натоварване
+The [Step 4 benchmark](BENCHMARK_STEP_04.md) used 3, 16, 20 and 32 local clients on Windows 11, Java 21 and PostgreSQL 17.12. The 20 × 10 exercise recorded 4,000 events without loss or duplication. Cross-network testing was still pending at this checkpoint.
 
-[Benchmark от Step 4](../archive/BENCHMARK_STEP_04.md): локални тестове при 3, 16, 20 и 32 клиента, Windows 11 / Java 21 / PostgreSQL 17.12. За 20 клиента × 10 публикации са отчетени 4000 събития без липсващи/дублирани. Това не е нов real-mode benchmark на Step 8. Финален локален тест с актуалния протокол е успешен; тест между различни мрежи предстои.
+## Final run on 13 December 2026
 
-## Финална регресия — 13.12.2026
-
-`mvn clean verify` с `pms_chat_test` / `pms_test`: **13/13 тестови групи PASS, 6/6 reactor SUCCESS, 47.062 s**. Backlog 98, Upgrade 697, FileTransfer 137 и Presence 237 assertions (общо 1169 в тези четири групи). [Пълен приемателен отчет и измервания](../FINAL_ACCEPTANCE_1_10.md).
+`mvn clean verify` with `pms_chat_test` and `pms_test` completed 13/13 groups and 6/6 reactor projects in 47.062 seconds. Backlog 98, Upgrade 697, FileTransfer 137 and Presence 237 totalled 1,169 assertions within those four groups. See the [full measurements](../FINAL_ACCEPTANCE_1_10.md).

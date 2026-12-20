@@ -1,29 +1,27 @@
-# Step 5 — Регистрация и удостоверяване
+# Step 5 — Registration and authentication
 
-[Начало](../../README.md) · [Индекс](../README.md) · [Назад](STEP_04.md) · [Напред](STEP_06.md)
+[Project](../../README.md) · [Index](../README.md) · [Previous](STEP_04.md) · [Next](STEP_06.md)
 
-## В текущата версия
+## Sign in
 
-Влезте през **Register**, излезте и повторете входа през **Login**. Удостоверяването минава по TLS. V9 добавя временни токени за сесии, а V14 позволява независимото им съхранение по устройства. След излизане или изтекъл токен е нужен нов вход. [Сесии](STEP_11.md).
+Use the [PostgreSQL setup](../../README.md#4-run-locally-with-postgresql). Register an unused name, log out and return with **Login**. Authentication runs over TLS. V9 added time-limited resume tokens and V14 separated them by device. Logout or an expired credential can require another login. See [session recovery](STEP_11.md).
 
-## Разработка и първоначални проверки
+## Credential handling
 
-**Историческа проверка** — `3926571` · реализиран и приет.
+`AccountRepository`, `PasswordHasher`, `Room`, `ChatService` and JavaFX dialogs cover validation and session lifecycle. Password length is 12–128 Java UTF-16 code units. The hash uses PBKDF2-HMAC-SHA256 with 600,000 iterations, a random 128-bit salt and a 256-bit result. The stored form is `pbkdf2-sha256$iterations$saltBase64$hashBase64`.
 
-## Реализация
+V3 permits null hashes for legacy users. Registration rejects duplicate names and cannot claim those accounts. Passwords stay out of local preferences, although a Java heap can contain transient copies. The original three attempts per connection did not impose a global rate limit. See [later login protections](../STEP_1_8_BACKLOG_FIXES.md).
 
-Register и Login използват реална PostgreSQL база и TLS. `AccountRepository`, `PasswordHasher`, `Room`, `ChatService` и JavaFX диалозите осигуряват регистрация, валидиране, password auth и session lifecycle. Пароли 12–128 Java char units; PBKDF2-HMAC-SHA256, 600 000 итерации, случайна 128-bit сол и 256-bit hash. Хешът е във формат `pbkdf2-sha256$iterations$saltBase64$hashBase64`. V3 валидира формат и допуска NULL за стари акаунти. Дублирано име и грешна парола се отказват. Пароли не се пазят в локални preferences; ограниченията на Java heap остават. Три опита на връзка не са глобален rate limiter.
+## Enrol a legitimate legacy user
 
-## Legacy акаунти
-
-Старите users без хеш не се присвояват чрез публична регистрация. При нужда администраторът архивира DB, спира сървъра, настройва `PMS_DB_*` и изпълнява от истински terminal след компилация:
+An administrator should verify the account, back up the database, stop the server, build the project and configure `PMS_DB_*`. Run the following in a real terminal and replace `ana` with the authorised account name.
 
 ```powershell
 mvn -q -pl chat-server exec:java "-Dexec.mainClass=labnet.security.EnrollLegacyAccount" "-Dexec.args=ana"
 ```
 
-Инструментът изисква `System.console()` за скрит вход; ако няма конзола, прекратява. Не подавайте парола в аргумент. Не презаписва вече зададена парола. Това е администраторска процедура за легитимен стар акаунт, не публично възстановяване на парола.
+The tool requires `System.console()` for hidden input. It exits without a console and refuses to replace an existing password. Keep the password out of command arguments.
 
-## Приемане
+## Acceptance record
 
-22/22 ръчни проверки са докладвани: Register/Login, невалидно име, кратка/несъвпадаща парола, duplicate, грешен вход, Logout, Forget account, legacy enrollment, хеш и сесии, история след рестарт. Автоматичните password и TLS/PostgreSQL проверки са преминали на съответния етап. Няма реализирано пълно изтриване на акаунт или самостоятелен reset/change password поток, удостоверен в този отчет.
+Revision `3926571` reported 22/22 manual checks. These covered registration, login, invalid names, short or mismatched passwords, duplicate accounts, wrong credentials, logout, forgetting a name, legacy enrolment, stored hash format, session rows and history after restart. Automated password and TLS/PostgreSQL checks passed at that stage. Full account deletion and self-service password reset or change were outside this acceptance record.

@@ -1,22 +1,25 @@
-# Предаване на Leafgram
+# Leafgram handoff
 
-[Старт от чиста машина](../README.md) · [Всички стъпки](README.md) · [Хостинг](HOSTING.md) · [История до стъпка 10](archive/HANDOFF_1_10.md)
+[First installation](../README.md) · [All steps](README.md) · [Hosting](HOSTING.md) · [Earlier handoff](archive/HANDOFF_1_10.md)
 
-## Последно потвърдена сървърна версия
+## Last verified server release
 
-На 20.12.2026 г. Windows, GitHub, работното копие в Azure и маркерът на работещата услуга са сравнени при `901403edab2af6ef3906cb4264cae392eec32e87`. Това е базата на [отчета за етап 12](steps/STEP_12.md). Промените по тестовете и документацията могат да придвижат Git напред при непроменен сървър.
+On 20 December 2026 the Windows checkout, GitHub main branch, Azure checkout and deployed version marker matched `901403edab2af6ef3906cb4264cae392eec32e87`. This is the reference point for [Step 12](steps/STEP_12.md). Later documentation and test commits can move the source ahead of the installed service.
 
-| Обект | Какво да проверите |
+| Item | Check |
 |---|---|
-| Изходен код | `git status -sb` и `git rev-parse HEAD` от корена |
-| Инсталиран сървър | `sudo cat /opt/leafgram/DEPLOYMENT_COMMIT` |
-| JAR за 901403e | SHA-256 `0ec3ad1d1c2e75200b729589f7751c18f10f8df7feed777a41f9297e4b96bb74` за конкретния внедрен файл |
-| Здраве на услугата | `systemctl show leafgram -p ActiveState -p SubState -p NRestarts -p Result` |
-| Данни | PostgreSQL, `PMS_FILES_DIR` и `PMS_RECORDINGS_DIR`, архивирани отделно от Git |
+| Source | `git status -sb` and `git rev-parse HEAD` at the project root |
+| Installed release | `sudo cat /opt/leafgram/DEPLOYMENT_COMMIT` |
+| Installed JAR | `sudo sha256sum /opt/leafgram/chat-server-0.1.0-SNAPSHOT.jar` |
+| Recorded JAR checksum | `0ec3ad1d1c2e75200b729589f7751c18f10f8df7feed777a41f9297e4b96bb74` for that exact deployed artifact |
+| Service | `systemctl show leafgram -p ActiveState -p SubState -p NRestarts -p Result` |
+| Persistent data | PostgreSQL, `PMS_FILES_DIR` and `PMS_RECORDINGS_DIR`, backed up separately from source |
 
-## Обновяване само на кода след сливане в main
+## Synchronise a checkout
 
-На Windows и на Azure влезте в съответната папка. Изпълнете `git status -sb`. Продължете само на чист `main`. При локални промени прегледайте ги отделно. Не прилагайте стария patch или запазен stash върху вече синхронизирани файлове.
+Check `git status -sb` on each machine first. If reviewing an existing local tracking branch such as `docs/leafgram-setup-stress`, use `git pull --ff-only` on that clean branch. Review any local changes before updating. Keep old patches and stashes separate from already integrated work.
+
+After changes merge into `main`, use this block on a clean `main` checkout on Windows and in `~/leafgram` on Azure.
 
 ```shell
 git fetch origin main
@@ -26,11 +29,11 @@ git rev-parse HEAD
 git rev-parse origin/main
 ```
 
-Последните два резултата трябва да съвпадат. На Azure проверете променените файлове спрямо внедрената версия с `git diff --name-only "$(sudo cat /opt/leafgram/DEPLOYMENT_COMMIT)" HEAD`. Ако промените са само в README, docs и chat-tests, не е нужно да обновявате JAR или да рестартирате услугата.
+The last two hashes should match. On Azure run `git diff --name-only "$(sudo cat /opt/leafgram/DEPLOYMENT_COMMIT)" HEAD`. If only README, docs and chat-tests changed, leave the JAR, service and deployment marker untouched. Follow [the deployment procedure](HOSTING.md) for runtime changes.
 
-## Какво се предава
+## Prepare a source submission
 
-- Кодът, тестовете, Maven конфигурацията, скриптовете и документацията от проверения commit.
-- За ZIP от чист commit използвайте `git archive --format=zip --output=../Leafgram-source.zip HEAD`. Прегледайте списъка чрез `git ls-tree -r --name-only HEAD` преди разпространение. Архивът не съдържа Git история и не включва некомитнати промени.
-- Архивът на временните 11 Java теста е исторически материал. Четирите полезни натоварвания са обединени в `StressSuite`, регресиите за FINISH са в `FileFinishRecoveryDemo`.
-- Частните ключове, конфигурацията на продукцията, базите и личните файлове на потребителите остават извън пакета. Архив само на `/opt/leafgram` и `/etc/leafgram` не възстановява историята и прикачените файлове.
+1. Review `git ls-tree -r --name-only HEAD` and the commit ID. Include the source, Maven configuration, scripts, tests and documentation.
+2. Run `git archive --format=zip --output=../Leafgram-source.zip HEAD`. This includes tracked files at the selected revision. Git history and uncommitted edits stay outside the archive.
+3. Include the [test instructions](TESTING.md) and identify which runs were actually performed on the selected revision. The original 11 temporary Java sources are historical evidence. Four workloads are represented by `StressSuite` and five finalisation scenarios by `FileFinishRecoveryDemo`.
+4. Keep production configuration, passwords, private keys, databases and personal data out of the package. A backup of `/opt/leafgram` and `/etc/leafgram` covers the runtime and configuration only. See [database and storage backups](DATABASE.md).

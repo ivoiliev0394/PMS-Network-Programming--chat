@@ -1,103 +1,117 @@
-# PMS Chat — регистър на оставащите задачи от одита на NEP.pdf
+# NEP audit register and subsequent implementation notes
 
-> Исторически документ за съответния етап. За работа с текущия код вижте [индекса](README.md), [тестовете](TESTING.md) и [резултатите](steps/STEP_12.md). Старите инструкции за прилагане на пакети и списъците с оставащи задачи се отнасят за тогавашната версия.
+> Historical record. For the current revision see the [documentation index](README.md), [test instructions](TESTING.md) and [release evidence](steps/STEP_12.md).
 
-Състояние: 14.12.2026, след ReceiptFix и одит на точки 2–8. База f1645ba + Step11 + MediaFix + FinalFix + ReceiptFix (без финален commit). Това е работен регистър, не официално приемане от преподавателя. Не съдържа пароли или ключове.
+**Audit date: 14 December 2026.** The baseline was `f1645ba` with Step11, MediaFix, FinalFix and ReceiptFix. The review covered NEP sections 2–8. Section 1 described the overall goal. This is a working engineering record. Only the course assessor can determine formal acceptance.
 
-## A. Стъпка 11 / NEP 3.4 — интернет (общи задачи, без дублиране)
-- [ ] A01 Публичен сървър, по възможност без лични плащания; проверка на безплатна/университетска инфраструктура или домашен публичен адрес.
-- [ ] A02 Валиден TLS сертификат за публичния адрес и безопасна конфигурация (PostgreSQL непубличен, отделни ключове, firewall).
-- [ ] A03 TCP/TLS тест между различни мрежи.
-- [ ] A04 UDP relay/NAT и групов аудио/видео тест между различни мрежи с минимум трима участници; контролирани загуби/закъснения. Локалните групови аудио/видео тестове са приети; не се изисква покупка на три микрофона.
+The **27 entries** comprised 4 network tasks, 1 synchronisation question, 15 Level III items, 4 documentation items, 1 persistence item and 2 non-functional checks. Some entries sought evidence or clarification for existing features. The original checkboxes below preserve the open scope **on the audit date**. Read the [candidate matrix](#local-completion-candidate) and [December deployment evidence](steps/STEP_12.md) for subsequent developments.
 
-## B. NEP 4.2.3 — синхронизация
-- [ ] B01 Проверка на възстановяването на всички изисквани пропуснати събития: актуално състояние, съобщения, известия; уточняване дали е необходим пълен хронологичен replay. Не е доказано, че такъв replay е задължителен.
+## A. Internet access and NEP 3.4
 
-## C. NEP 4.3 — Ниво III (15 изисквания, обхватът за оценяване не е уточнен)
-- [ ] C01 Редактиране на съобщения; изтриването вече е реализирано.
-- [ ] C02 Търсене в история по автор, дата, съдържание.
-- [ ] C03 Възобновяем файлов трансфер след прекъсване.
-- [ ] C04 Адаптивно качество на аудио/видео.
-- [ ] C05 Мрежова статистика latency, packet loss, throughput за реални медийни разговори (Benchmark и /stats вече налични).
-- [ ] C06 Административен панел (конзола вече налична).
-- [ ] C07 Множество устройства за един акаунт (сега втори вход се отказва).
-- [ ] C08 Разширена поверителност — уточняване на обхвата спрямо наличните настройки.
-- [ ] C09 Запис на разговори само след изрично съгласие.
-- [ ] C10 Разширено управление и ротация на ключове.
-- [ ] C11 Допълнителна оптимизация на групови медийни потоци.
-- [ ] C12 Реакции и закачане на съобщения.
-- [ ] C13 Препращане към няколко чата.
-- [ ] C14 Приоритетни опашки и допълнителна диагностика на доставки.
-- [ ] C15 Аудио вълна и скорост на възпроизвеждане.
+- [ ] **A01** Find a reachable host. Evaluate university, free or existing public infrastructure before incurring personal costs.
+- [ ] **A02** Provide a trusted certificate for the public address, separate keys, firewall rules and private PostgreSQL.
+- [ ] **A03** Exercise TCP/TLS across separate networks.
+- [ ] **A04** Exercise UDP relay and NAT, group audio and video with at least three participants, controlled loss and delay. The local group scenario had already been accepted. It did not require buying three microphones.
 
-## D. NEP 5 / Стъпка 12 — протокол и документация
-- [ ] D01 Актуализиране на docs/PROTOCOL.md: RESUME_AUTH/RESUME_TOKEN, PENDING_HISTORY, MENTION_SUGGEST, CHAT_ACTIVITY, CALL_* и събития, пагинация, ReceiptFix ACK семантика, public mode. Съществуващата спецификация е до Step 10, новостите са в docs/steps/STEP_11.md.
-- [ ] D02 Пълна двоична спецификация на UDP MediaPacket (77 B заглавие, 16 B GCM tag, 1200 B максимум, 1107 B payload, big-endian, единици, фрагментация, replay, ключове, примери и правила за грешки), съгласувана с кода.
-- [ ] D03 Целенасочени тестове на клиентския jitter buffer и сглобяване/отхвърляне на непълни кадри при загуби и закъснения; съществуващите тестове проверяват relay, replay, криптография и фрагментни метаданни. Свързано с A04, може да се проведе локално без разходи.
-- [ ] D04 Финална документация и демонстрация: 10 състояния на съобщенията, блокирана директна покана, доказателства за всички заявени функции; практическа проверка на отзивчивостта на JavaFX при бавна връзка, файлов трансфер и групов разговор (без да се повтарят вече приетите функционални тестове). Финален commit/push след приемането.
+## B. Synchronisation and NEP 4.2.3
 
-## E. NEP 6 — PostgreSQL / идемпотентност
-- [ ] E01 Разширяване на идемпотентността на повторни заявки с трайни странични ефекти. MESSAGE_SEND вече използва (sender_id, client_message_id) и request_hash; ACK пази първоначалните времена, FILE_PART/FINISH/CANCEL имат тестове за повторение. GROUP_CREATE обаче приема само title/description и прави INSERT при всяка заявка. Повторно изпращане след загубен отговор може да създаде втора група. Проверка и на останалите мутиращи операции (напр. задаване на статус, започване на разговор, създаване на качване); различаване на повторение на същата операция от съзнателно нова операция. Добавяне на устойчив идентификатор на операцията, проверка за конфликт на съдържанието и регресия при загубен отговор, където е необходимо. Съгласуване с D01 и C14; не се дублира с възобновяване на файлов трансфер C03.
+- [ ] **B01** Verify recovery of current state, messages and notifications after disconnection. Clarify whether the assignment expects full chronological replay. The audit found no explicit requirement to replay every transient event.
 
-## F. NEP 8 — нефункционални приемателни проверки
-- [ ] F01 Целенасочен тест за едновременно изпращане на текстови и гласови съобщения: активен upload на WAV и текстови заявки (същия и/или друг акаунт), проверка на отзивчивостта, доставка, ACK, SHA-256 и липса на дублиране; автоматизиран тест плюс кратка JavaFX демонстрация. Съществуващите тестове за текст и глас поотделно не доказват този сценарий. Свързано с D04, без повторение на вече приетите тестове.
-- [ ] F02 Приемателна проверка на локалната защита на файлове, outbox, кеш и настройки на реалната Windows машина: наследени ACL, достъп от други OS потребители, изолация на акаунтите в приложението, недопускане на секрети/локални данни във финалния Git/архив. PrivateFiles задава owner-only права на POSIX, Windows разчита на ACL; JSON outbox не е криптиран на диска. Публичната конфигурация, отделните ключове и firewall остават A02. Не е доказан пробив или изрично изискване за криптиране на диска; корекции само при установен недостатък/необходимо ниво на защита.
+## C. Level III features in NEP 4.3
 
-## Приети уточнения / налични доказателства
-- 2.3: user_presence пази текущо състояние, user_status_messages история на статус съобщенията, sessions история на сесиите, message_receipts времена по получател. Потвърдени в pgAdmin. Пълна история на преходите на присъствието не е изрично конкретизирана в 4.1.3, не добавяме отделна таблица без основание.
-- 3.3: OP_ACCEPT/READ/WRITE реализирани; OP_CONNECT не се използва при клиентски Socket/SSLSocket извън UI нишката; NEP казва „когато са приложими“. Не е планирана преработка без изрично изискване.
-- 4.1: досегашният одит отчита основна реализация на 22/22 подточки, не означава изчерпателно независимо приемателно тестване на всяка функция.
-- 4.2: 5/6 локално приети, 4.2.3 с уточнение; интернет тестовете остават.
-- Последен предоставен Maven лог: 15/15 групи, 4483 изрично отчетени assertions, 6/6 проекта, BUILD SUCCESS; 157 реални заявки без грешки след ReceiptFix.
-- 5.1: реализация налична; документацията за актуалната версия е разделена.
-- 5.2: всички изисквани семейства събития са реализирани по код/досегашни проверки.
-- 5.3: реализация на формата и обработката на загуби налична; целенасочените клиентски тестове и интернет доказателства остават.
+The assessment scope for these 15 items had yet to be clarified.
 
-- 6: Проверени 9 SQL миграции и 25 приложни таблици, включително всички 22 от NEP. PK, FK, индекси, ограничения, транзакции и файлово съхранение с DB метаданни са реализирани. Общата идемпотентност е частична (E01); не е извършен нов runtime тест на GROUP_CREATE, заключението е от кода.
+- [ ] **C01** Edit messages. Deletion already existed.
+- [ ] **C02** Search history by author, date and text.
+- [ ] **C03** Resume file transfers after a connection loss.
+- [ ] **C04** Adapt live audio and video quality.
+- [ ] **C05** Measure relay latency, packet loss and throughput during calls alongside the existing benchmark and `/stats`.
+- [ ] **C06** Add an administration panel alongside the server console.
+- [ ] **C07** Allow multiple devices for one account. The baseline rejected a second login.
+- [ ] **C08** Extend privacy settings and identify the gap beyond the original controls.
+- [ ] **C09** Record a call only with explicit consent.
+- [ ] **C10** Expand media key management and rotation.
+- [ ] **C11** Optimise group media streams.
+- [ ] **C12** Add reactions and pinning.
+- [ ] **C13** Forward to multiple chats.
+- [ ] **C14** Prioritise queued operations and expand delivery diagnostics.
+- [ ] **C15** Show an audio waveform and control playback speed.
 
-- 7: Проверени main.fxml, MainController, ConversationActions, VoicePlayer, AccountContext, AccountManager, ChatApplication, ChatService и CallWindows. Всички изрично изисквани UI контроли и операции са налични. MESSAGE_DETAILS показва потребител, доставка и прочитане по получател, с автоматично странициране. Състояния Created/Queued са комбинирани, Accepted може да е краткотрайно; визуалната демонстрация на 10 състояния остава в D04. Мрежовите заявки са асинхронни; проверките client01–03 потвърждават клиентската услуга, не измерват реалния JavaFX rendering. Декодирането на видео кадри се извършва в CallWindows.paint() на FX нишката; това не е блокираща мрежова операция, но натоварването на интерфейса при много потоци не е измерено. Няма нова доказана липсваща UI функция от точка 7.
+## D. Protocol and documentation in NEP 5
 
-- 8.1: Последна регресия: NIO+Memory 20 клиента, 200 съобщения, 4000/4000 събития, 14616.70 събития/s, P95 3.273 ms; NIO+PostgreSQL 4000/4000, 14388.50 събития/s, P95 8.820 ms, без загуби/дублиране. TLS+PostgreSQL отделно: 20 клиента, 20 съобщения, 400 събития, 0.07 s. Три акаунта и три участника локално приети; 1105 чакащи съобщения извлечени през TLS от SQL fixtures (не е тест за визуализация на всички в JavaFX). 4/5 изисквания потвърдени; остава смесеният текст/глас тест F01.
-- 8.2: Автоматичните тестове за framing, невалидни заявки, прекъсвания, недостъпен сървър/DB, трансфери, heartbeat и дублиране на MESSAGE_SEND са успешни. Обработката на UDP загуби е реализирана, но целенасочен тест на jitter/сглобяване остава D03. Общата идемпотентност остава E01. ReceiptFix потвърден с 19 нови assertions и 157 реални заявки без грешки; не доказва всички възможни състояния.
-- 8.3: PBKDF2-HMAC-SHA256 600000 итерации, TLS с hostname verification, AES-GCM с индивидуални ключове и replay защита, сървърни проверки, валидация и ограничители са реализирани. 57 media/security assertions; тестове за невалиден сертификат/hostname, права и файлове. Публичният TLS и интернет тестовете остават A01–A04, локалните права и данни F02. Relay криптирането е hop-by-hop, не E2E; не е изрично изисквано E2E. Public-mode автоматичният тест е loopback с тестов TLS контекст, не публично внедряване. Квотата е проверена с метаданни, не физическо качване на 1 GiB. Flyway предупреждава за PostgreSQL 19 спрямо проверена 18; регресията минава, проверка на съвместимостта при внедряване.
+- [ ] **D01** Extend the [TCP specification](PROTOCOL.md) with RESUME_AUTH, RESUME_TOKEN, PENDING_HISTORY, MENTION_SUGGEST, CHAT_ACTIVITY, call control and events, pagination, historical ACK behaviour and public mode.
+- [ ] **D02** Document the [UDP wire format](UDP_MEDIA_PROTOCOL.md), including byte order, 77-byte header, 16-byte tag, 1,200-byte maximum, 1,107-byte payload, units, fragmentation, replay, key use, examples and rejection rules.
+- [ ] **D03** Target jitter buffering and incomplete frame assembly under loss and delay. Existing tests covered the relay, replay, authentication and fragment metadata. Local synthetic tests can precede A04.
+- [ ] **D04** Demonstrate ten message states, a blocked direct invitation and the evidence for claimed features. Observe JavaFX responsiveness under slow connections, file transfers and group calls. Keep the final revision tied to reviewed results.
 
-## Общо след точка 8
-27 работни позиции: A 4, B 1, C 15, D 4, E 1, F 2. Това включва разработки, уточнения, внедряване, документация и тестове, не 27 липсващи функции. Одит на точки 2–8 приключен; точка 1 е обща цел, не отделен набор приемателни подточки. Няма ново изпълнение на Maven, промени в кода/DB или commit. Следва приоритизиране и изпълнение на задачите, без задължително платен VPS.
+## E. PostgreSQL and repeatable operations in NEP 6
 
+- [ ] **E01** Audit mutations with durable side effects. MESSAGE_SEND already used `(sender_id, client_message_id)` and `request_hash`. ACK retained original times. Repeated FILE_PART, FINISH and CANCEL had tests. At the baseline GROUP_CREATE only took a title and description, so a lost response could lead to a duplicate group. Distinguish deliberate new operations from retries using durable operation IDs, reject changed content under an existing identity and cover lost responses for groups, status, call and upload creation. Coordinate with D01 and C14. Transfer resumption in C03 is a different concern.
 
+## F. Non-functional acceptance in NEP 8
 
-## Local completion candidate — актуално състояние
+- [ ] **F01** Send text during an active WAV upload from the same or another account. Check responsiveness, delivery, ACK, SHA-256 and duplicates with an automated scenario and a short JavaFX demonstration. Separate text and voice tests cannot establish their interaction.
+- [ ] **F02** Inspect effective Windows ACLs, other OS users' access, separation of application accounts, outbox, caches, settings and the submission archive. `PrivateFiles` applies owner-only POSIX access. Windows inherits ACLs. The JSON outbox contains plaintext. A02 covers public keys and network configuration. The audit did not establish a breach or a mandatory disk-encryption requirement.
 
-Историческият одит по-горе описва ReceiptFix, не резултат от приемка на този кандидат. 23 локални позиции са адресирани с код, документация или тестове; това НЕ е 23/23 PASS. Четирите интернет позиции остават отложени.
+## Evidence available on 14 December
 
-| ID | Промяна | Оставаща приемка / граница |
+| Section | Finding |
+|---|---|
+| 2.3 | pgAdmin showed current state in `user_presence`, status history in `user_status_messages`, session history in `sessions` and recipient times in `message_receipts`. Section 4.1.3 did not clearly request a separate history of every presence transition. |
+| 3.3 | The selector used OP_ACCEPT, OP_READ and OP_WRITE. The client used Socket and SSLSocket outside the UI thread, so OP_CONNECT was inapplicable to that path. |
+| 4.1 and 4.2 | The audit identified implementation for 22/22 core items. Five of six local items were accepted. Section 4.2.3 needed clarification and internet testing remained separate. |
+| 5.1–5.3 | Application framing, event families and media loss handling were present. Consolidated documentation, direct client buffer tests and external evidence remained open. |
+| 6 | Nine SQL migrations and 25 application tables included the 22 required tables. Keys, constraints, indexes, transactions and metadata-backed files were present. The GROUP_CREATE finding was based on source inspection. |
+| 7 | The review covered main.fxml, MainController, ConversationActions, VoicePlayer, AccountContext, AccountManager, ChatApplication, ChatService and CallWindows. Requested controls were present. MESSAGE_DETAILS paged recipient timestamps. Created/Queued shared a presentation and Accepted could be brief. Service tests client01–03 did not measure JavaFX rendering. Decoding in `CallWindows.paint()` still needed multi-stream UI observation. |
+| 8.1 | Four of five observed requirements were confirmed. Three accounts and a local three-person call were accepted. The TLS fixture fetched 1,105 pending items without measuring their full rendering. F01 remained open. |
+| 8.2 | Framing, validation, disconnect, unavailable server/database, transfer, heartbeat and send deduplication checks passed. ReceiptFix added 19 assertions and a run of 157 real requests without errors. D03 and E01 remained distinct. |
+| 8.3 | PBKDF2-HMAC-SHA256 at 600,000 iterations, TLS hostname verification, per-endpoint AES-GCM, replay checks, access controls and limits were present. There were 57 media/security assertions and certificate, hostname, permission and file checks. The trusted relay terminates encryption. Public-mode fixtures ran on loopback with test TLS. The 1 GiB quota check used metadata. Flyway warned about PostgreSQL 19 relative to verified 18. |
+
+The supplied Maven log showed **15/15 groups**, 4,483 explicitly reported assertions, 6/6 projects and BUILD SUCCESS. The audit itself added no new runtime test or database changes.
+
+| Local NIO mode | Clients | Publications | Events | Events/s | Sender p95 |
+|---|---:|---:|---:|---:|---:|
+| Memory | 20 | 200 | 4,000/4,000 | 14,616.70 | 3.273 ms |
+| PostgreSQL | 20 | 200 | 4,000/4,000 | 14,388.50 | 8.820 ms |
+
+No missing or duplicate events were reported. A separate TLS/PostgreSQL run produced 400 events from 20 clients and 20 publications in 0.07 s.
+
+## Local completion candidate
+
+The [later candidate](steps/STEP_11_NEP_LOCAL_COMPLETION.md) addressed 23 local positions in code, tests or documentation. That count describes coverage of work items. It does not certify 23 successful acceptance runs.
+
+| ID | Candidate work | Remaining evidence or boundary at the time |
 |---|---|---|
-| A01 | Отложено | Публичен сървър |
-| A02 | Отложено | Публичен TLS сертификат |
-| A03 | Отложено | TCP/TLS между мрежи |
-| A04 | Отложено | UDP/NAT и разговори между мрежи |
-| B01 | Account event journal, cursor, snapshot refresh | PostgreSQL, reconnect; не възпроизвежда временни събития |
-| C01 | Редакция с revision | DB/UI права, конкуренция |
-| C02 | История по автор/дата/съдържание | DB/UI, текущ чат |
-| C03 | Resume upload и download след reconnect | DB/TLS; не през рестарт на процеса |
-| C04 | Адаптивни PCM, JPEG и FPS | Реални устройства и загуби |
-| C05 | RTT, loss, throughput | Оценки към relay, реални измервания |
-| C06 | Локален dashboard и disconnect/revoke | GUI, не пълен панел за редакция на потребители |
-| C07 | До 4 устройства, независими токени, fanout | Opt-in PMS_MULTI_DEVICE=true; PostgreSQL/TLS/UI |
-| C08 | Поверителност на покани и групи | DB/UI права |
-| C09 | Единодушно съгласие, WAV/JPEG архив | Реална сигнализация/UI; локален архив, не MP4/download |
-| C10 | Епохи на медийни ключове | 151-тестовия независим набор; няма forward secrecy |
-| C11 | Приемник избира video off/full/half | UDP тест PASS, реални групови разговори |
-| C12 | Реакции и pin | DB/UI |
-| C13 | Forward към няколко чата | DB/UI; отделни заявки |
-| C14 | Ограничена приоритетна клиентска опашка | Независим тест PASS; реално натоварване |
-| C15 | Waveform и скорост | Независим тест PASS; JavaFX плейър |
-| D01 | TCP спецификация | Сверяване след интеграция |
-| D02 | UDP спецификация | Сверяване след интеграция |
-| D03 | Jitter/загуби, crypto, relay | 33 buffer + 65 media + 30 recording/rotation PASS; реални устройства |
-| D04 | Приемателен checklist и инструкции | Реални снимки, демонстрация и окончателни резултати |
-| E01 | Durable operation receipts, start IDs | DB/TLS; legacy и transient заявки не са универсално идемпотентни |
-| F01 | Тест за едновременен текст и voice transfer | Maven/PG, реален UI |
-| F02 | POSIX/Windows ACL, audit/hardening скрипт | Windows effective access; няма криптиране на локалните JSON |
+| A01 | Deferred | Public server |
+| A02 | Deferred | Public TLS certificate |
+| A03 | Deferred | Cross-network TCP/TLS |
+| A04 | Deferred | UDP, NAT and multi-network calls |
+| B01 | Account events, cursor and snapshot refresh | PostgreSQL reconnect, transient events expire |
+| C01 | Revision-based edits | Database/UI rights and concurrent changes |
+| C02 | Filtered history | Database/UI checks within one chat |
+| C03 | Upload and download resume | Live process and TLS reconnect only |
+| C04 | Adaptive PCM, JPEG size and frame rate | Real devices and loss |
+| C05 | RTT, loss and throughput | Relay estimates and real measurements |
+| C06 | Local dashboard, disconnect and revoke | UI checks, limited user administration |
+| C07 | Independent tokens and fan-out to four devices | Opt-in `PMS_MULTI_DEVICE=true`, PostgreSQL, TLS and UI |
+| C08 | Call and group invitation privacy | Database and UI permissions |
+| C09 | Unanimous consent and WAV/JPEG archive | Signalling and UI, local archive only |
+| C10 | Media key epochs | Independent subset, no forward secrecy against seed compromise |
+| C11 | Receiver selects off, all or alternate frames | UDP check passed, real group calls separate |
+| C12 | Reactions and pin | Database and UI |
+| C13 | Multiple forward destinations | Separate writes, database and UI |
+| C14 | Bounded priority outbox | Independent check passed, real load separate |
+| C15 | Waveform and playback speed | Independent check passed, JavaFX player separate |
+| D01 | TCP reference | Review against integrated code |
+| D02 | UDP reference | Review against integrated code |
+| D03 | Jitter, loss, media and relay checks | 33 buffer, 65 media and 30 recording/rotation assertions passed. Hardware separate. |
+| D04 | Acceptance instructions | Real screenshots, presentation and final results |
+| E01 | Operation receipts and start IDs | Database/TLS checks, limited legacy and transient replay guarantees |
+| F01 | Text during voice transfer | Maven, PostgreSQL and live UI |
+| F02 | POSIX and Windows audit/hardening tools | Effective access in Windows, local JSON remains plaintext |
 
-**Изпълнени в подготовителната среда:** Java 21 независим production subset, 151 assertions (33+65+23+30), syntax parse 105 Java файла. Няма пълна Maven компилация, PostgreSQL, JavaFX или PS5.1 execution. V10–V15 не са прилагани към реалната база. Не публикувай и не commit/push преди пълна приемка.
+During preparation, Java 21 parsed 105 Java sources and the selected subset passed 151 assertions (33 + 65 + 23 + 30). That preparation lacked a full Maven run, PostgreSQL, JavaFX and PowerShell 5.1. V10–V15 were yet to be applied to the application database there.
+
+## Later evidence
+
+The [deployment record](steps/STEP_12.md) covers the Azure VM, trusted TLS, PostgreSQL 16, load and PL-01. It distinguishes separate group-call and cross-network observations from a combined three-NAT experiment. Use [the current hosting guide](HOSTING.md) to reproduce the server configuration.

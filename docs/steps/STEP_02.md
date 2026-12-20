@@ -1,32 +1,26 @@
-# Step 2 — JavaFX визуален интерфейс
+# Step 2 — JavaFX desktop interface
 
-[Начало](../../README.md) · [Индекс](../README.md) · [Назад](STEP_01.md) · [Напред](STEP_03.md)
+[Project](../../README.md) · [Index](../README.md) · [Previous](STEP_01.md) · [Next](STEP_03.md)
 
-## В текущата версия
+## Open a window
 
-От основната папка стартирайте `mvn -pl chat-client-javafx javafx:run` за локалния сървър. Проверете **Register**, **Login**, превключването на акаунти и отварянето на чат. В него се показват **History**, **Mention**, **Attach file**, **Record voice**, **Audio call** и **Video call**. [Слой на интерфейса](../ARCHITECTURE.md).
+With the local server running, execute `mvn -pl chat-client-javafx javafx:run` from the project root. For a registered account use **Register** or **Login**, switch accounts and open a conversation. Check **History**, **Mention**, **Attach file**, **Record voice**, **Audio call** and **Video call** in the current client.
 
-## Разработка и първоначални проверки
+## From layout to actions
 
-**Историческа проверка** — реализиран; интерфейсът е надграден в Steps 5–8.
+`Main` and `ChatApplication` start the desktop module. The main window separates accounts, conversations and the selected chat. [Step 3](STEP_03.md) connected this view to the network. Steps 5–8 added authentication, account and conversation management and message actions.
 
-## Реализация
-
-Модулът `chat-client-javafx` съдържа `Main`, `ChatApplication`, `MainController`, FXML и CSS. Основният прозорец разделя акаунтите, разговорите и текущия чат. Първоначалният визуален слой е учебна основа; Step 3 свързва реалния мрежов клиент, а по-късните етапи добавят автентикация, управление на разговори и действия.
-
-## Интерфейс към стъпка 8
-
-Зелена тема, изцяло английски надписи, бели входящи и зелени изходящи балончета, час и статус. Login/Register са отделни действия; Contacts, Groups, Find people, My profile и Refresh са видими в главната навигация. History и Mention са четливи бутони над полето за писане. Контекстното меню и новите диалози следват същата тема. Цитатите и препратените съобщения имат отделни визуални секции.
-
-| Файл | Предназначение |
+| File in the JavaFX module | Purpose |
 |---|---|
-| `src/main/resources/labnet/fx/main.fxml` | Layout |
-| `src/main/resources/labnet/fx/style.css` | Общ дизайн |
-| `src/main/java/labnet/fx/MainController.java` | Контролер |
-| `ConversationActions.java`, `UiText.java`, `model/ChatLine.java` | Диалози, текстове и представяне |
+| [main.fxml](../../chat-client-javafx/src/main/resources/labnet/fx/main.fxml) | Layout and action bindings |
+| [style.css](../../chat-client-javafx/src/main/resources/labnet/fx/style.css) | Shared theme and visual states |
+| [MainController](../../chat-client-javafx/src/main/java/labnet/fx/MainController.java) | Event handlers and view coordination |
+| `ConversationActions`, `UiText`, `model/ChatLine` | Dialogs, text and message presentation |
 
-Пътищата са относителни към JavaFX модула (Java класовете са в `labnet/fx`).
+The Step 8 interface used English labels, white incoming and green outgoing bubbles, time and status. Navigation exposed **Contacts**, **Groups**, **Find people**, **My profile** and **Refresh**. Quotes and forwarded material had distinct sections. The context menus followed the same theme.
 
-## Проверки
+## Verification
 
-Компилация и визуално приемане на Step 8 са потвърдени локално. Тест 01 от [Step 8](STEP_08.md) проверява дизайна и менюто. При добавяне на FXML текст, който започва с `@`, внимавайте за FXML resource URL синтаксиса; затова надписът на бутона е `Mention`, а не `@ Mention`.
+The local Step 8 build and visual check 01 covered the interface, dialogs and menus. FXML interprets a leading `@` as a resource reference. The button therefore uses **Mention**, while the resulting text contains `@username`.
+
+[Architecture](../ARCHITECTURE.md) · [Message actions](STEP_08.md)

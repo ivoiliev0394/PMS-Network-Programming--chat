@@ -1,47 +1,40 @@
-# Step 7 — Контакти, групи, поверителност и изтриване
+# Step 7 — Contacts, groups and privacy
 
-[Начало](../../README.md) · [Индекс](../README.md) · [Назад](STEP_06.md) · [Напред](STEP_08.md)
+[Project](../../README.md) · [Index](../README.md) · [Previous](STEP_06.md) · [Next](STEP_08.md)
 
-## В текущата версия
+## Exercise the access rules
 
-В **Find people** намерете втори акаунт, изпратете покана и я приемете от **Contacts**. Проверете личния чат и добавянето в група. V12 добавя настройки за покани за разговор и за добавяне в група. Решението за достъп се взема и от сървъра.
+In **Find people**, invite another account. Accept from **Contacts**, open a private chat, create a group and add the contact. V12 added separate preferences for incoming calls and group additions. `ConversationRepository` checks permissions inside transactions.
 
-## Разработка и първоначални проверки
+**Contacts** supports accepting, declining and cancelling requests, removing contacts, blocking and unblocking. Categories can be created, renamed and deleted, with contacts moved between them. **My profile** manages profile data, visibility and **Clear profile data**.
 
-**Историческа проверка** — `dbd6662` · реализиран и приет. **126 assertions / 16 ръчни теста.**
-
-## Функционалност
-
-Find people, Contacts, Groups, My profile; заявки, Accept/Decline/Cancel request, Remove contact, Block/Unblock, категории (създаване, преместване, преименуване, изтриване). Лични и групови chat IDs; роли Owner/Admin/Member, добавяне/премахване, напускане, Owner-only изтриване на група. Профилни данни, Clear profile data и правила за видимост. Offline delivery чрез запис и възстановяване на историята. `ConversationRepository` проверява правата и изпълнява операции транзакционно.
-
-| Visibility | Достъп до профилните полета | Лично писане |
+| Profile visibility | Who can see protected fields | Private messaging |
 |---|---|---|
-| Everyone | Достъпни за неблокиран потребител | Само взаимно приети контакти (backlog корекция) |
-| Contacts | Приети двустранни контакти | Само взаимно приети контакти (backlog корекция) |
-| Only me / NOBODY | Само собственикът | Приети контакти могат да пишат; скриването на полетата не е блокиране |
+| Everyone | Unblocked users | Mutually accepted contacts |
+| Contacts | Accepted contacts in both directions | Mutually accepted contacts |
+| Only me / `NOBODY` | Profile owner | Accepted contacts can still write |
 
-След backlog корекцията публичният профил определя само видимостта на данните, не позволява личен чат без контакт. Блокиране в която и да е посока отменя разрешението. Груповото членство е отделно от правото на личен чат. Не обещаваме, че премахване от група изтрива вече видяна информация от паметта на потребителя.
+A block in either direction takes priority. Public visibility alone grants no permission to start a private chat. A shared group has separate membership rules. Owners, admins and members have different rights to add or remove participants. The owner can confirm group deletion. **Make owner** and last-owner protection were added during stabilisation. Revoking membership cannot retract information someone has already seen.
 
-## Изтриване и миграции
+## History and deletion
 
-V4 добавя request_hash; V5 добавя `message_hidden` и `chat_settings.cleared_through_id`. Delete for me скрива конкретно съобщение; Delete conversation for me скрива личния разговор и старата история за конкретния акаунт (ново съобщение го възстановява без старата изтрита история). Delete for everyone е soft delete на собствен текст. Цитирани/препратени копия могат да останат. Групата се изтрива от Owner след потвърждение. Пълно изтриване на акаунт не е реализирано.
+- V4 added `request_hash`. V5 introduced `message_hidden` and `chat_settings.cleared_through_id`.
+- **Delete for me** hides one item. **Delete conversation for me** hides an old private history up to a cutoff. A new message brings the chat back without revealing the cleared history.
+- **Delete for everyone** soft-deletes the sender's own message. Quoted and forwarded copies can survive. Full account deletion is a different operation.
+- Offline recipients recover stored messages from history. Profile and group photo dialogs are independent. Changing a group avatar refreshes it for participants.
 
-Новият пакет добавя Make owner и отделни диалози за снимки; историческите резултати по-долу са за старата версия, не за новите корекции.
+## Original acceptance
 
-## Ръчни проверки
+Revision `dbd6662` reported V1–V5, 126 assertions in `UpgradeDemo` and 16/16 manual checks. The public-chat scenario predates the mutual-contact correction.
 
-| № | Сценарий |
+| Checks | Scenario |
 |---|---|
-| 01–04 | Регистрация на тестови акаунти, профил, публичен чат, offline delivery |
-| 05–07 | Contacts only, Accept, Only me |
-| 08 | Категории |
-| 09–11 | Delete for me, Delete for everyone, Delete conversation for me |
-| 12–13 | Групи, роли, премахване, напускане, изтриване |
-| 14–15 | Block/Unblock, покани и контакти |
-| 16 | Рестарт и PostgreSQL |
+| 01–04 | Test accounts, profile, early public chat and offline delivery |
+| 05–07 | Contacts-only visibility, acceptance and Only me |
+| 08 | Categories |
+| 09–11 | Hide for me, delete for everyone and clear private history |
+| 12–13 | Groups, roles, removal, leaving and deletion |
+| 14–15 | Block, unblock, invitations and contacts |
+| 16 | Restart and PostgreSQL persistence |
 
-Докладвани 16/16 PASS и 126 assertions от UpgradeDemo на Step 7. Миграциите V1–V5 са успешни. [База](../DATABASE.md) · [Протокол](../PROTOCOL.md).
-
-## Финална стабилизация
-
-Взаимните контакти, блокирането, правата и защитата на последния Owner са проверени локално. Профилни/групови снимки имат отделни диалози; груповият аватар се обновява при участниците. [Отчет](../FINAL_ACCEPTANCE_1_10.md).
+[Database](../DATABASE.md) · [Protocol](../PROTOCOL.md) · [Later acceptance](../FINAL_ACCEPTANCE_1_10.md)

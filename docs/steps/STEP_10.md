@@ -1,132 +1,82 @@
-# Step 10 — Presence, Notifications and Settings
+# Step 10 — Presence, notifications and settings
 
-[Начало](../../README.md) · [Индекс](../README.md) · [Назад](STEP_09.md) · [Напред](STEP_11.md)
+[Project](../../README.md) · [Index](../README.md) · [Previous](STEP_09.md) · [Next](STEP_11.md)
 
-## В текущата версия
+## Check three independent accounts
 
-Променете статуса и заглушете чат за единия акаунт. Проверете, че другият запазва настройките си. Дори клиент, който само получава събития, има нужда от heartbeat. В смесения тест `PING` запазва сесиите на приключилите с файловете клиенти. [Смесено натоварване](STEP_12.md).
+Sign in with three accounts in one window. Give each a different combination of sound, pop-up, preview and font preferences. Change one status and mute one chat. Verify that the others retain their settings. The server stores `user_settings` and `notification_settings` per account so they follow the user to another computer.
 
-## Разработка и първоначални проверки
-
-**Историческа проверка** — реализиран и локално приет на 13.12.2026; PresenceDemo p01–p18, 237 assertions PASS.
-
-Критерий за приемане от плана: *трите активни акаунта управляват независимо своите известия и настройки.* Настройките се пазят на сървъра за всеки акаунт поотделно (`user_settings`, `notification_settings`), затова всеки акаунт в прозореца има свои и те го следват и на друг компютър.
-
-## Какво прави
-
-| Функция | Поведение |
+| Control | Behaviour |
 |---|---|
-| Състояние | Бутон до името: Online, Away, Busy, Do not disturb, Invisible (изглежда Offline за другите). Изборът се помни и се връща при следващия вход |
-| Status message | Текст до 140 знака под името, с изтичане след 30 min, 1 h, 4 h, днес, седмица или без изтичане |
-| Автоматично Away | След N минути без мишка/клавиатура в прозореца Online става Away; при активност се връща. Избрано от потребителя състояние не се пипа |
-| Присъствие на другите | Цветна точка в списъка с разговори и ред под името на личния чат: „Online“, „Away · In a meeting“, „Last seen today at 14:05“ |
-| Heartbeat | Клиентът праща PING след 15 s тишина; сървърът затваря протокол-2 сесия без нито една рамка 45 s (полуотворена връзка) |
-| Известия | Toast в долния десен ъгъл, когато прозорецът е отпред; Windows известие, когато е минимизиран или друга програма е отпред; звук |
-| Непрочетени | Брояч до всеки разговор (и след нов вход, от сървъра); значката на акаунта не брои заглушените чатове |
-| Заглушаване | Десен бутон върху разговор → Mute: 15 min, 1 h, 8 h, 24 h, седмица, Custom duration (минути/часове/дни) или докато не се включи отново. Споменаванията минават |
-| Notifications | Списък на запазените известия (споменавания, покани за контакт, промени в групи); отварянето ги маркира прочетени |
-| Settings | За всеки тип: On / Pop-up / Sound; текст на съобщението в известието; тихи часове; автоматично Away; размер на шрифта |
+| Presence | Choose Online, Away, Busy, Do not disturb or Invisible. The connection badge independently says Connected or Disconnected. |
+| Status message | Up to 140 characters with a visible character. Expiry options include 30 minutes, one or four hours, today, a week and no expiry. |
+| Automatic Away | Window inactivity can change Online to Away. New input restores an automatically selected Away. Explicit choices survive late timer updates. |
+| Contacts | A coloured dot and detail text show authorised presence, status or last seen. |
+| Unread counts | Conversation counts survive sign-in. Muted chats do not contribute to the account badge. |
+| Mute | Right-click a conversation. Choose 15 minutes, 1, 8 or 24 hours, a week, a custom duration or indefinite mute. Enabled mentions can break through a chat mute. |
+| Notifications | Open the saved list to mark notifications read. A foreground window uses an in-app toast. Windows can display a tray notification in the background. |
+| Settings | Enable a category, choose pop-up and sound, control previews, quiet hours, Away delay and font size. |
 
-## Протокол накратко
+## Presence and heartbeat
 
-Подробно в [PROTOCOL.md](../PROTOCOL.md#присъствие-известия-и-настройки-step-10).
+`user_presence.state` tracks current presence. `preferred_state` survives logout. `manual` distinguishes a deliberate choice from the timer. The server accepts automatic Away only from Online and automatic Online only from automatic Away.
 
-```text
-HELLO_OK {…, heartbeatTimeoutMs: 45000}
-PRESENCE_SET {state, auto?}  /  STATUS_SET {text, expiresInMinutes?}  /  STATUS_CLEAR   →  PRESENCE {presence}
-PRESENCE_LIST                                                                         →  PRESENCE_LIST {self, items}
-SETTINGS_GET  /  SETTINGS_SET {awayAfterMinutes, showPreview, quietFrom, quietTo, fontSize, notifications}  →  SETTINGS
-NOTIFICATIONS {limit?}  /  NOTIFICATIONS_READ {ids?}  /  CHAT_MUTE {chatId, minutes | forever}  /  CHAT_UNMUTE {chatId}
-събития:  PRESENCE {presence}   NOTIFICATION {notification, sound, visual}
-```
+Only eligible contacts and private-chat partners receive updates, subject to visibility and blocks. Losing access produces Offline without a last-seen timestamp. Regaining access refreshes the state. Invisible appears Offline to others and avoids advancing last seen while invisible. A change targets up to 500 related users.
 
-## Решения и защо
+In protocol 2, `HELLO_OK` announces `heartbeatTimeoutMs=45000`. Every inbound client frame counts. `ChatService` sends `PING` after 15 seconds of outbound silence. Ten seconds without the PING reply closes the client connection. The server closes a silent connection after 45 seconds. A client receiving events still needs to send frames. This distinction mattered during [mixed traffic](STEP_12.md). Protocol 1 remains compatible with the original console.
 
-| Решение | Причина |
+## Notification rules
+
+1. The server applies per-type settings. Disabled types create no entry. If mention alerts are disabled, the ordinary message policy applies.
+2. Chat mute suppresses sound and pop-ups except for eligible mentions. Do Not Disturb suppresses both channels. Enabled durable events can still appear in the centre.
+3. Only `MENTION`, `CONTACT_REQUEST`, `CALL_INVITE` and `GROUP_CHANGE` persist. Ordinary messages already have history. Online and offline events are transient. Call invitations use the call UI without a separate Settings toggle.
+4. With `showPreview=false` the server omits message text from notification events. A saved mention in the app can still display text. A 120-character preview avoids splitting UTF-16 surrogate pairs.
+5. Deleting a message also removes related alerts. Hiding or clearing removes them only for the requesting account. The client refreshes counts.
+6. Quiet hours follow the client clock. Windows notifications use an AWT `TrayIcon` created on demand and removed on exit. The system can identify Java as their source. Two generated PCM tones, A5 and E6, are rate limited to one alert per 1.2 seconds.
+
+## Protocol, workers and storage
+
+[Protocol fields](../PROTOCOL.md#presence-and-notifications) cover `PRESENCE_LIST`, `PRESENCE_SET`, `STATUS_SET`, `STATUS_CLEAR`, `SETTINGS_GET`, `SETTINGS_SET`, `NOTIFICATIONS`, `NOTIFICATIONS_READ`, `CHAT_MUTE` and `CHAT_UNMUTE`. The server pushes `PRESENCE` and `NOTIFICATION` events.
+
+| Worker | Responsibility |
 |---|---|
-| Сървърът решава кой вижда присъствието | Само свързаните потребители (взаимни контакти и партньори в личен чат), и то според `profile_visibility` от Step 7 и блокиранията. Клиентът не може да поиска чуждо присъствие |
-| INVISIBLE се праща на другите като OFFLINE | Другите не могат да различат невидим от излязъл; само собственото копие казва INVISIBLE. „Last seen“ не се мести, докато потребителят е невидим |
-| Две състояния в `user_presence` | `state` е текущото (OFFLINE без сесия), `preferred_state` е избраното и се връща при вход; `manual` различава автоматичното Away от избраното |
-| Автоматичното Away е отделна заявка (`auto: true`) | Сървърът прилага правилото: Away само от Online, обратно само от автоматично Away. Така закъсняла заявка от таймера не презаписва избрано Busy |
-| Промяна във видимостта праща присъствие веднага | При NOBODY, премахнат контакт или блокиране загубилите достъп получават OFFLINE без „last seen“; новите получават текущото състояние. Иначе клиентът би показвал старото |
-| Heartbeat само за протокол 2 | Конзолният клиент (протокол 1) не праща PING; той не се засяга. Всяка рамка от клиента е знак за живот, PING се праща само при тишина |
-| Решението за известието е на сървъра | Типът изключен → нищо, дори не се записва. Заглушен чат или Do not disturb → без звук и pop-up, но запазените типове остават в списъка. Споменаване минава през заглушаване |
-| Тихите часове са на клиента | Те са по часовника на компютъра (часовата зона на потребителя); сървърът не я знае |
-| Записват се само 4 типа | MENTION, CONTACT_REQUEST, CALL_INVITE, GROUP_CHANGE имат стойност и по-късно. Съобщенията вече са в историята, а Online/Offline е мигновено |
-| Без текст в известието → полето липсва | При `showPreview: false` събитието NOTIFICATION за съобщение идва без `text`: сървърът не го праща изобщо, не само клиентът го скрива. Списъкът Notifications в приложението показва текста на споменаването, както и самият чат; настройката е за pop-up и Windows известията |
-| Windows известие през AWT `TrayIcon` | JavaFX няма API за системни известия. Иконата се създава при първото известие и се маха при изход, иначе AWT нишката държи програмата жива |
-| Шрифтът като втори stylesheet | Темата задава размер в px за всеки клас. Правилата с `-fx-font-size` се повтарят с изместен размер в `data:` stylesheet, така пропорциите се пазят и нищо не се пише на диска |
-| Звукът се генерира в кода | Два тона (A5, E6) като 16-bit PCM през `javax.sound.sampled`, без звуков файл; на виртуална нишка, не повече от един на 1,2 s |
-| Текстът на известието се реже до 120 знака, без да разделя емоджи | Емоджито е два UTF-16 знака; половината не е валиден текст и `jsonb` я отказва, а с нея и цялото съобщение |
-| Изтрито съобщение изтрива и известията за него | Съобщението остава в базата (меко изтриване), затова споменаването с текста му се маха изрично: за всички при MESSAGE_DELETE, само за мен при MESSAGE_HIDE и CHAT_CLEAR. Клиентът чете брояча наново |
-| Изключени споменавания → обикновено съобщение | Иначе съобщение със споменаване не би дало нищо, а същото без споменаване би дало известие. Тогава и заглушаването важи както за всяко съобщение |
-| Статусът трябва да съдържа видим знак | Само интервали без прекъсване (NBSP) или знаци с нулева ширина биха дали празен на вид статус |
-| Отказаният вход се показва във формата за вход | Login, Register и Reconnect отварят формата наново с причината (например „Invalid username or password“) и запазеното име, вместо червен ред в чата. Формата предупреждава при включен Caps Lock. Име, добавено само от неуспешния опит (сгрешено или заето), не остава в списъка с акаунти. Изгубена връзка и демо акаунтите още пишат ред в чата |
-| Значката за връзката пише Connected | До нея е бутонът за присъствие („● Online“). Две еднакви думи с различен смисъл объркват, затова връзката е Connected/Disconnected, а Online е само присъствие |
+| `chat-selector` | Records frames and checks liveness roughly once a second |
+| `store-writer` | Commits presence, settings and notification updates before publishing |
+| `presence-sweeper` | Every 30 seconds expires status text, reconciles disconnected users and deletes read notifications older than 30 days |
+| `chat-timer-*` | Checks whether to ping at one third of the heartbeat interval |
+| JavaFX `Timeline` | Every ten seconds updates window inactivity and expired mutes |
+| AWT and `notification-sound` | Handle desktop alerts and audio outside the UI thread |
 
-## Нишки
+**Run one server per database.** The sweeper decides who is online using that server's live sessions. Window inactivity is local to the app. Quiet hours can differ across devices.
 
-| Нишка | Работа |
+V7 adds `user_presence.preferred_state` and `user_settings`. Away delay ranges from 0 to 240 minutes, font size from 11 to 20, and quiet times must be distinct and supplied together or both absent. A descending user notification index and partial status expiry index support lookups. The code reuses `user_status_messages`, `notifications`, `notification_settings` and `chat_settings.muted_until`.
+
+On the server, follow `PresenceRepository`, `NotificationRepository`, `PresenceService`, `Room` and `ConversationRepository`. Shared models include `Presence`, `Notification` and `AccountSettings`. JavaFX uses `AccountDialogs`, `Alerts`, `DesktopNotifier`, `NotificationSound` and `FontScale`. Font scaling applies a second in-memory stylesheet while preserving theme proportions. Login failures return to the form with the name, reason and Caps Lock hint. A failed new name stays out of the account list.
+
+## Acceptance record
+
+`PresenceDemo` in `presence-notification-checks` passed 237 assertions across p01–p18 on 13 December 2026. Use the [test database instructions](../TESTING.md).
+
+| ID | Behaviour checked |
 |---|---|
-| `chat-selector` | Чете рамките, отбелязва „чут“ на всяка; около веднъж в секунда проверява heartbeat |
-| `store-writer` | Всяка промяна на присъствие, статус, настройки и известия е транзакция; събитията се пращат след commit |
-| `presence-sweeper` | На 30 s: изтекли статуси, OFFLINE за записи без жива сесия (отказан запис или предишно пускане), трие прочетени известия по-стари от 30 дни |
-| Клиент: `chat-timer-*` | Проверява на ⅓ от интервала дали да прати PING; PING без отговор за 10 s затваря връзката |
-| JavaFX: `Timeline` на 10 s | Предава на всеки акаунт времето без вход; освежава изтеклите заглушавания |
-| `notification-sound`, AWT event thread | Звукът и Windows известието са извън FX нишката |
+| p01 | HELLO timeout, initial self presence and an empty contacts list |
+| p02 | Saved contact request, acceptance and stranger isolation |
+| p03 | Busy status, expiry sweep and invalid values |
+| p04 | Automatic Away respects explicit choices |
+| p05 | Invisible appears Offline, returning produces the default silent visual contact alert |
+| p06 | Switching privacy from NOBODY to CONTACTS updates presence immediately |
+| p07–p08 | Three accounts retain independent settings and notification output, invalid settings leave them intact |
+| p09 | Disabling an alert still allows message delivery |
+| p10 | Account-specific mute, mention exception, duration, cancellation, permissions and validation |
+| p11 | Do Not Disturb keeps saved mentions silent |
+| p12 | Unread count falls after a read receipt |
+| p13 | List and mark only owned entries, no storage for disabled types |
+| p14 | Group changes generate the corresponding event |
+| p15 | Logout, last seen and preferred presence on return |
+| p16 | Silent session expires while the heartbeat client stays connected |
+| p17 | Emoji boundary, deleted mentions, disabled mention fallback and invisible-only status rejection |
+| p18 | 105 saved entries paged as 100 plus 5, strict order, no duplicates and total unread |
 
-## База данни
+For manual checks, minimise the app and click a Windows alert, test quiet hours, mute exceptions, DND, Invisible, Away after five minutes, expiry, the saved list and unread counts after login. Custom mute, shortened-name tooltips, counters and adaptive text were accepted locally. The separate above-history-limit UI case lacked manual confirmation. Group avatars use `GROUP_PHOTO_CHANGED`. Reconnect feedback is kept separate from chat messages.
 
-Миграция `V7__presence_settings.sql`:
-
-- `user_presence.preferred_state` — състоянието, което се връща при вход (CHECK за петте избора).
-- `user_settings` — един ред на акаунт: `away_after_minutes` (0–240), `show_preview`, `quiet_from`/`quiet_to` (двете или нито едно, различни), `font_size` (11–20).
-- Индекси: `notifications (user_id, id DESC)` за списъка и частичен индекс за изтичащите статуси.
-
-Вече използвани таблици от V1–V2: `user_presence`, `user_status_messages`, `notifications`, `notification_settings`, `chat_settings.muted_until`.
-
-## Основни класове
-
-Сървър: `PresenceRepository`, `NotificationRepository`, `PresenceService`, `Room` (heartbeat, HELLO), `ConversationRepository` (CHAT_LIST, известия при съобщения, контакти и групи). Общи: `Presence`, `Notification`, `AccountSettings`, `ChatService` (PING и събитията). JavaFX: `AccountContext`, `MainController`, `AccountDialogs`, `Alerts`, `DesktopNotifier`, `NotificationSound`, `FontScale`.
-
-## Автоматични проверки
-
-`chat-tests` → `labnet.demo.PresenceDemo` (изпълнение `presence-notification-checks`), само с тестовата база:
-
-| № | Сценарий |
-|---|---|
-| p01 | `heartbeatTimeoutMs` в HELLO_OK, собствено PRESENCE след HELLO, празен списък без връзки |
-| p02 | Покана и приемане: запазени CONTACT_REQUEST известия; контактите се виждат; несвързан потребител не се вижда |
-| p03 | BUSY, статус с изтичане (sweep), валидиране на текст, време и състояние |
-| p04 | Автоматично Away не презаписва избрано състояние |
-| p05 | INVISIBLE изглежда OFFLINE; връщане → CONTACT_ONLINE без звук, с pop-up (по подразбиране) |
-| p06 | `profile_visibility` NOBODY скрива веднага, CONTACTS показва отново текущото състояние |
-| p07 | Три акаунта, три различни настройки, всеки чете своите; невалидни настройки не променят нищо |
-| p08 | Настройките на всеки акаунт определят звук, pop-up и текст на неговите известия |
-| p09 | Изключен тип → няма известие, съобщението пристига |
-| p10 | Заглушаване само за единия акаунт; споменаване минава; срок, отмяна, FORBIDDEN, валидиране |
-| p11 | DO_NOT_DISTURB: тихо, но споменаването се записва |
-| p12 | Брояч на непрочетени в CHAT_LIST и намаляване след read receipt |
-| p13 | Списък, маркиране (само собствени), изключен тип не се записва |
-| p14 | Промяна в група → GROUP_CHANGE |
-| p15 | Изход → OFFLINE с „last seen“; избраното състояние се връща при вход |
-| p16 | Heartbeat: мълчаща сесия се затваря; `ChatService` праща PING и остава свързан |
-| p17 | Гранични случаи: емоджи точно на мястото на рязане на текста; изтрито споменаване изчезва от списъка; при изключени споменавания споменаването идва като обикновено съобщение; статус само от невидими знаци се отказва |
-
-## Ръчни тестове (приемателни сценарии)
-
-Три акаунта в един прозорец с различни настройки (звук, pop-up, текст, шрифт); минимизиран прозорец → Windows известие и отваряне на чата с клик; тихи часове; заглушен чат и споменаване; Do not disturb; Invisible в другия акаунт; автоматично Away след 5 минути; статус с изтичане; Notifications списък; брояч на непрочетени след нов вход.
-
-## Ограничения
-
-- **Един сървър на база.** Sweep маркира OFFLINE всеки без жива сесия на *този* сървър.
-- Броячът се сверява със сървърните данни; основните ръчни проверки са PASS, отделният UI сценарий над лимита на историята не е потвърден ръчно.
-- Неактивността се мери само в прозореца на приложението, не в цялата операционна система.
-- Тихите часове са по часовника на всеки компютър; при два компютъра могат да се различават.
-- Windows показва Java като източник на системното известие; в системния трей има икона, докато програмата работи.
-- CALL_INVITE се обработва от клиента за разговори. Отделна настройка за този тип известия не се показва в Settings.
-- Присъствие се праща на до 500 свързани потребители на промяна.
-
-## Финална стабилизация
-
-Custom Mute, tooltip за съкратени имена, броячи и адаптивен шрифт са ръчно приети. p18 проверява пагинация 100 + 5 в disposable DB. Груповите аватари се обновяват с GROUP_PHOTO_CHANGED (виж PROTOCOL). Системните състояния при reconnect са отделени от чата. [Отчет](../FINAL_ACCEPTANCE_1_10.md).
+[Acceptance report](../FINAL_ACCEPTANCE_1_10.md)

@@ -1,19 +1,22 @@
-# Step 3 — Асинхронна комуникация
+# Step 3 — Asynchronous communication
 
-[Начало](../../README.md) · [Индекс](../README.md) · [Назад](STEP_02.md) · [Напред](STEP_04.md)
+[Project](../../README.md) · [Index](../README.md) · [Previous](STEP_02.md) · [Next](STEP_04.md)
 
-## В текущата версия
+## Trace a request
 
-Всеки акаунт има собствена връзка. `ChatService` изпълнява мрежовата работа извън интерфейса и поддържа heartbeat. При кратко прекъсване проверете повторното свързване и състоянието на изходящата опашка. [Тестове при натоварване](STEP_12.md).
+One active account owns one connection. [ChatConnection](../../chat-common/src/main/java/labnet/blocking/ChatConnection.java) maintains the TLS stream, uses one reader and correlates response IDs. [ChatService](../../chat-common/src/main/java/labnet/client/ChatService.java) exposes futures and listeners over a bounded queue. New message events can arrive while a request is pending.
 
-## Разработка и първоначални проверки
+Keep blocking calls and file access off the JavaFX thread. Deliver view updates through `Platform.runLater`. Check the account and connection generation before applying a callback so late events from a closed session cannot change its replacement.
 
-**Историческа проверка** — реализиран и проверен в базовата версия.
+## Exercise recovery
 
-`ChatConnection` в `chat-common` поддържа TLS връзката, корелация на заявка/отговор и един reader. `ChatService` отделя мрежовите операции от JavaFX чрез ограничена опашка и `CompletableFuture`. UI обновяванията се изпълняват през `Platform.runLater`. Lifecycle обработва connect/disconnect, таймаути и прекъсване; не трябва да блокира FX нишката. Сесийни събития от неактуална връзка не трябва да променят състоянието на нова сесия.
+1. Open two accounts and send a message. Confirm that switching accounts remains responsive.
+2. On a disposable local installation, interrupt the server briefly. Observe the connection indicator and pending messages.
+3. Reconnect and compare the history with the outbox. Distinguish a request rejected locally before transmission from one whose response was lost. Keep the UUID for a retry of the latter.
+4. Leave a client idle to exercise heartbeat. Incoming events alone do not prove the client is still sending frames.
 
-## Проверки
+## Evidence
 
-`ClientServiceDemo` покрива `client01`–`client10`; регресионните сценарии за lifecycle и TCP write outcome са запазени. Докладваните базови проверки включват спрян/бавен сървър, бързи повторни свързвания, едновременни акаунти и двоен вход. `AccountManager` е разширен в [Step 6](STEP_06.md). Ръчният reconnect тест на Step 8 потвърждава възстановяване на комуникацията, но не означава постоянна опашка за неуспешни съобщения през рестарт на клиента.
+`ClientServiceDemo` covered `client01`–`client10`. Baseline lifecycle and TCP write-outcome regressions included a stopped or slow server, rapid reconnects, simultaneous accounts and duplicate login. The Step 8 reconnect check established communication recovery. Durable retry across a client restart came later in the [backlog changes](../STEP_1_8_BACKLOG_FIXES.md).
 
-Вижте [TESTING.md](../TESTING.md) за възпроизводимост. За нови функции: изпълнявайте блокиращите мрежови и файлови операции извън FX нишката, запазвайте ограниченията на опашките и проверявайте контекста при callback.
+[Multiple accounts](STEP_06.md) · [Test instructions](../TESTING.md) · [Mixed workload](STEP_12.md)

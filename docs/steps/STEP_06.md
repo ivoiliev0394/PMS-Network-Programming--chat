@@ -1,19 +1,24 @@
-# Step 6 — Множество едновременно активни акаунти
+# Step 6 — Independent accounts and devices
 
-[Начало](../../README.md) · [Индекс](../README.md) · [Назад](STEP_05.md) · [Напред](STEP_07.md)
+[Project](../../README.md) · [Index](../README.md) · [Previous](STEP_05.md) · [Next](STEP_07.md)
 
-## В текущата версия
+## Two kinds of concurrency
 
-Един прозорец поддържа до 20 различни локални акаунта с отделни връзки. За едно потребителско име на няколко устройства настройката на сървъра е `PMS_MULTI_DEVICE=true` преди стартиране. В този режим има ограничение до четири сесии за акаунт. Проверете дали изходът от една сесия оставя останалите активни.
+| Feature | Scope | Limit |
+|---|---|---|
+| Multiple accounts | Different usernames in a single desktop window | Up to 20 local accounts |
+| Multiple devices | Concurrent sessions for the same username | Up to four when the server starts with `PMS_MULTI_DEVICE=true` |
 
-## Разработка и първоначални проверки
+`AccountManager` owns the dynamic account list. Every `AccountContext` has its own `ChatService`, connection, status, conversations, history and unread counts. Changing selection leaves other sessions running. [Step 7](STEP_07.md) added the offline conversation workflow.
 
-**Историческа проверка** — `0f31d50` · реализиран и приет.
+## Check isolation
 
-## Реализация
+1. Use **Register** or **Login** to add three accounts. Switch between them and send messages.
+2. Choose **Logout** on one account. Check that the other two remain online and their history stays separate.
+3. Log in again. **Forget account** removes the remembered local name. The PostgreSQL account remains available.
+4. Restart the client. Names may be remembered. Passwords are never stored as preferences.
+5. On an opt-in multi-device test server, sign in from a second device using the same account. Log out of one session and verify the other remains active.
 
-`AccountManager` управлява динамичния списък с акаунти, а `AccountContext` поддържа независима връзка, състояние, разговори, история и unread информация. Превключването на акаунт не прекратява другите сесии. `Login` и `Register` позволяват добавяне; `Logout` прекратява текущата сесия; `Forget account` премахва локално запомненото име, не DB акаунта. Паролите не се запомнят трайно. Всеки контекст използва отделен `ChatService`.
+## Evidence
 
-## Приемане
-
-`MultiAccountDemo` е докладван PASS за три едновременно активни акаунта, независими сесии и изход. Ръчно: вход в три акаунта, превключване, комуникация, изход от единия при останалите Online, повторно влизане и Forget account. След рестарт могат да са запомнени имената, но се изисква удостоверяване. Офлайн комуникацията е завършена в Step 7.
+Revision `0f31d50` recorded a successful `MultiAccountDemo` for three active accounts, session independence and logout. Manual checks included switching, communication, signing in again and forgetting a name. The later [multi-device extension](STEP_11_NEP_LOCAL_COMPLETION.md) has a separate test scope.

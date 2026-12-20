@@ -1,25 +1,27 @@
-# Step 1–8 backlog — приет със Step 9–10
+# Steps 1–8 follow-up fixes accepted with Steps 9–10
 
-> Исторически документ за съответния етап. За работа с текущия код вижте [индекса](README.md), [тестовете](TESTING.md) и [резултатите](steps/STEP_12.md). Старите инструкции за прилагане на пакети и списъците с оставащи задачи се отнасят за тогавашната версия.
+> Historical record. For the current revision see the [documentation index](README.md), [test instructions](TESTING.md) and [release evidence](steps/STEP_12.md).
 
-Източници: PMS_Steps_1-8_Backlog.pdf, NEP.pdf, Step 8 и Step 9–10 архивите. Пакетът не включва Step 11/12 реализация.
+The backlog package drew on `PMS_Steps_1-8_Backlog.pdf`, `NEP.pdf` and the Step 8 and 9–10 archives. It preceded the live-call work.
 
-| Корекция | Реализация |
+| Area | Change |
 |---|---|
-| Личен чат | ConversationRepository изисква взаимно ACCEPTED независимо от публичността; UI текстът и UpgradeDemo са обновени. |
-| Профил/група | V8: photo_data, отделни PHOTO операции и диалози, PNG/JPEG до 24 KiB и 512×512. Сървърът проверява формат, размер, видимост и роли. Автоматично преоразмеряване/компресиране, аватар на собствения акаунт и групов аватар в Conversations; не се добавят аватари за всички лични разговори. |
-| Роли | Make owner и проверка срещу загуба на последния OWNER; Transfer ownership остава отделна операция. |
-| Retry | LocalOutbox атомарно записва оригиналния MESSAGE_SEND и UUID преди изпращане; максимум 100 заявки, отделни директории по удостоверен случаен DB scope. След успех/окончателен отказ записът се премахва. Ръчният Retry работи след рестарт; няма автоматично преизпращане. Старият ред за грешка се премахва при повторен опит/успех. |
-| ACK | PauseTransition с ограничен backoff 250 ms–8 s, без блокиране на UI. Временните грешки се връщат в опашка, окончателните server откази се прекратяват; при повторен вход се сверява scope и история. |
-| Auth | Server-wide in-memory LoginLimiter: 8 валидно форматирани PASSWORD_AUTH опита на акаунт и 60 на IP за фиксиран 60 s прозорец; включва успешните опити. Регистрацията запазва стария лимит на връзка. Не е разпределена production защита; лимитът се нулира при рестарт на сървъра. |
-| Регресия | BacklogDemo, UpgradeDemo, FileTransferDemo, PresenceDemo, пълно Maven изпълнение и 20 реални клиента. Финалните логове и ръчните потвърждения са описани в приемателния отчет. |
+| Private chat | `ConversationRepository` requires mutually ACCEPTED contacts regardless of profile visibility. UI copy and `UpgradeDemo` follow the same rule. |
+| Photos | V8 added `photo_data`, PHOTO operations and dialogs. The server validates PNG/JPEG, 24 KiB and 512 × 512 limits, visibility and roles. The client scales and compresses photos. The account and group avatars have dedicated views. |
+| Group roles | **Make owner** and last-owner protection accompany the separate ownership transfer operation. |
+| Retry | `LocalOutbox` atomically persists the original `MESSAGE_SEND` and UUID before sending, up to 100 pending entries per authenticated scope. Success and permanent rejection clear the entry. Manual retry survives restart and clears the previous error row. |
+| Receipts | `PauseTransition` schedules bounded 250 ms to 8 s backoff. Temporary ACK failures requeue. Permanent refusals terminate. Login rechecks scope and history. |
+| Authentication | The server-wide in-memory `LoginLimiter` counts well-formed PASSWORD_AUTH attempts including successes, eight per account and 60 per IP in a fixed 60-second window. Restart clears these counters. Registration retains its connection limit. |
+| Regression | `BacklogDemo`, `UpgradeDemo`, `FileTransferDemo`, `PresenceDemo`, Maven verification and a 20-client run were included. |
 
-## Данни и ограничения
+## Storage and failure boundaries
 
-`.local/outbox/<scope>/<clientMessageId>.json` съдържа самата заявка (включително текст на съобщението, не пароли или токени). Пази локалната директория с права на OS акаунта; не я споделяй и не я качвай в Git. Използването на уникален DB scope предотвратява зареждане на заявки от различен акаунт или новосъздадена база. При неуспешен локален запис заявката не се изпраща; аварийно затваряне преди записът да завърши не дава гаранция за запазване. Качен, но непубликуван attachment може да изтече по съществуващата политика на FileService — тогава е необходимо ново качване. Ако локалният диск е повреден или JSON е невалиден, опашката не се презаписва автоматично. Пази резервно копие и сверяваме грешката.
+`.local/outbox/<scope>/<clientMessageId>.json` contains the request and its message text. Passwords and tokens stay outside it. Protect the directory with OS permissions and exclude it from Git. A random database-specific user scope prevents another account or a recreated database from loading unrelated drafts.
 
-Standalone voice save и custom mute са реализирани и ръчно приети; добавени са проверка на права при download, SHA-256/почистване на кеша и сверяване на непрочетените със сървъра. Step 11 предстои. Локалните TLS ключове не се публикуват.
+If the local write fails, the request stays unsent. A crash before persistence completes can lose the draft. An uploaded but unpublished attachment can expire and require uploading again. Preserve corrupt files for diagnosis rather than overwriting unreadable JSON. Keep local TLS material private.
 
-## Статус
+The follow-up also covered standalone WAV saving, custom mute, per-chunk download access, SHA-256 and cache cleanup, and reconciliation of unread counts.
 
-Финална локална регресия: BacklogDemo 98, UpgradeDemo 697, FileTransferDemo 137 и PresenceDemo 237 assertions; 13/13 Maven тестови групи PASS. Вижте [приемателния отчет](FINAL_ACCEPTANCE_1_10.md).
+## Recorded outcome
+
+The [local acceptance report](FINAL_ACCEPTANCE_1_10.md) records 13/13 Maven groups. Counts were 98 for Backlog, 697 for Upgrade, 137 for Files and 237 for Presence.

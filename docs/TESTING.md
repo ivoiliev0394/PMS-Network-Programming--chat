@@ -1,24 +1,26 @@
-# Проверки на Leafgram
+# Running the Leafgram checks
 
-[Начало](../README.md) · [Резултати за етап 12](steps/STEP_12.md) · [Исторически проверки 1–10](archive/TESTING_1_10.md)
+[Project setup](../README.md) · [Recorded Step 12 runs](steps/STEP_12.md) · [Earlier results](archive/TESTING_1_10.md)
 
-## 1. Изберете обхвата
+## 1. Choose a scope
 
-| Цел | Команда от корена | Какво означава успехът |
+Run Maven from the parent directory containing all five modules. Use JDK 21. The test module runs executable Java scenarios through the [exec plugin](../chat-tests/pom.xml).
+
+| Goal | Command | Evidence |
 |---|---|---|
-| Само компилация и инсталация на модулите | `mvn clean install "-DskipTests" "-Dexec.skip=true"` | Модулите са налични локално. Няма резултат от тестове. |
-| Основни тестове без DB настройки | `mvn clean verify` в чиста среда | Тестовете с PostgreSQL могат да покажат `SKIP`. |
-| Пълен автоматизиран набор | `mvn clean install` със средата от раздел 3 | Проверете за `BUILD SUCCESS`, всички 20 изпълнения в `chat-tests` и липса на пропуснати DB сценарии. |
-| Само финализиране на файл | `mvn -pl chat-tests compile exec:exec@file-finish-recovery-checks` | Пет сценария в отделна JVM. |
-| Натоварване по избор | `mvn -pl chat-tests compile exec:exec@stress "-Dstress=mixed"` | Отделен локален сървър и клиенти. Проверете финалния `PASS stress mixed`. |
+| Build and install only | `mvn clean install "-DskipTests" "-Dexec.skip=true"` | Artifacts available locally. No test result. |
+| Basic checks without DB variables | `mvn clean verify` in a clean environment | PostgreSQL scenarios may report `SKIP`. |
+| Full automated regression | `mvn clean install` inside the isolated environment below | Check for `BUILD SUCCESS`, all 20 test-phase executions and no skipped DB scenarios. |
+| File finalisation only | `mvn -pl chat-tests compile exec:exec@file-finish-recovery-checks` | Five scenarios in a separate JVM. |
+| Optional load | `mvn -pl chat-tests compile exec:exec@stress "-Dstress=mixed"` | Dedicated local server and clients. Look for `PASS stress mixed`. |
 
-Изпълнете първия ред преди команди с `-pl chat-tests` и отново след промяна на сървъра. Така единичният модул няма да използва стар `SNAPSHOT`. Само `-DskipTests` не изключва демонстрациите на `exec-maven-plugin`. Изпълнението `stress` няма фаза и се стартира изрично.
+Run the build-only command before single-module invocations and after server changes. Otherwise Maven can resolve an older local `SNAPSHOT`. The `-DskipTests` flag alone leaves exec-plugin demos enabled. The `stress` execution has no lifecycle phase.
 
-## 2. Създайте изолирана среда
+## 2. Create an isolated environment
 
-**Тестовете могат да нулират схемата.** Използвайте отделно копие на проекта без ценни файлове в `.local` и отделна локална база за изхвърляне. Не задавайте продукционни пътища, секрети или адреси. Не стартирайте тестове едновременно върху една база. Локалните тестови сървъри могат да променят състоянието на сесии и файлове.
+**Database tests can reset a schema.** Use a disposable checkout with no important data in `.local`. Use a separate local test database and role. Keep production credentials and storage paths out of the environment. Avoid parallel runs against the same database. Starting test servers can change session and attachment state.
 
-При чиста инсталация отворете psql като администратор по инструкциите в [README](../README.md). Ако ролята и базата липсват:
+As a PostgreSQL administrator, open psql as described in the [installation guide](../README.md#4-run-locally-with-postgresql). Create only missing objects.
 
 ```sql
 CREATE ROLE pms_test LOGIN;
@@ -27,13 +29,13 @@ CREATE DATABASE pms_chat_test OWNER pms_test;
 \q
 ```
 
-Проверете с `psql -h 127.0.0.1 -U pms_test -d pms_chat_test -W -c "SELECT current_database(), current_user;"`. Очаквайте точно `pms_chat_test` и `pms_test`. В Windows може да използвате SQL Shell или пълния път до `psql.exe`.
+Verify with `psql -h 127.0.0.1 -U pms_test -d pms_chat_test -W -c "SELECT current_database(), current_user;"`. Expect exactly `pms_chat_test` and `pms_test`. On Windows you can use SQL Shell or the full path to `psql.exe`.
 
-## 3. Изпълнете избраната команда
+## 3. Run a regression
 
-Следващите блокове изпълняват **пълната регресия**. За единичен тест заменете единствено реда `mvn ...` вътре в блока с ред от таблицата. Използвайте нов терминал от корена на тестовото копие.
+Use a fresh terminal in the test checkout. Each block below runs the **full regression**. For one scenario, replace only the Maven line inside the block with the chosen command. The password prompt is for the disposable test role.
 
-### PowerShell 5.1
+### Windows PowerShell 5.1
 
 ```powershell
 & {
@@ -75,9 +77,11 @@ CREATE DATABASE pms_chat_test OWNER pms_test;
 )
 ```
 
-## 4. Четири отделни натоварвания
+If a check fails, capture the first failing execution ID and assertion. An expected protocol error in a negative test can be followed by a successful assertion. Confirm the final exit code. The dedicated recovery check runs outside Maven's JVM so delayed work ends with that process.
 
-В блока от раздел 3 изберете една от следните команди за всяко изпълнение. Всяка команда създава отделна JVM. Нужни са свободна памет и дисково пространство, особено за `files` и `mixed`. Не изпълнявайте върху работещ продукционен сървър.
+## 4. Run an optional workload
+
+Choose **one command per run** inside the block from section 3. Keep sufficient memory and disk free, especially for files and mixed traffic. Use a dedicated test environment away from production.
 
 ```shell
 mvn -pl chat-tests compile exec:exec@stress "-Dstress=steady"
@@ -86,21 +90,21 @@ mvn -pl chat-tests compile exec:exec@stress "-Dstress=files"
 mvn -pl chat-tests compile exec:exec@stress "-Dstress=mixed"
 ```
 
-| Сценарий | Обхват и критерий |
+| Scenario | Workload and acceptance criteria |
 |---|---|
-| `steady` | 32 клиента × 100 съобщения, старт през 50 ms и пауза 1 s след отговор. 3200 приети публикации и 102 400 доставки, включително към подателя. |
-| `spike` | 32 клиента в три фази по 10, 50 и 10 заявки на човек. Само в средната фаза се допускат `BUSY` и `EXPIRED`. Всеки приет текст трябва да стигне до всички. |
-| `files` | Последователни серии от 5 × 5 MiB и 10 × 20 MiB. Във всяка серия паралелно качване, публикация и паралелно изтегляне. Проверяват се размер, SHA-256, байтове и остатъчни качвания. |
-| `mixed` | 10 податели × 100 текста, 5 качвания и 5 изтегляния × 20 MiB. Проверки за 20 000 текстови събития, 1000 различни UUID в SQL, файлове, heartbeat и липса на изтекли сесии. |
+| `steady` | 32 clients × 100 messages. Starts staggered by 50 ms, with a one-second pause after each reply. Expect 3,200 accepted sends and 102,400 events including the senders. |
+| `spike` | 32 clients send 10, 50 and 10 requests each in three phases. Only the middle phase permits `BUSY` and `EXPIRED`. Every accepted text should reach every participant. |
+| `files` | Batches of 5 × 5 MiB and 10 × 20 MiB. Each batch uploads in parallel, publishes and downloads in parallel. Check sizes, digests, exact bytes and outstanding uploads. |
+| `mixed` | Ten senders × 100 texts, five uploads and five downloads of 20 MiB each. Check 20,000 text events, 1,000 distinct UUIDs in SQL, file integrity, heartbeat and session survival. |
 
-[StressSuite.java](../chat-tests/src/main/java/labnet/demo/StressSuite.java) обединява `StressDemo`, `SpikeDemo`, `ConcurrentFileDemo` и `MixedHeartbeatDemo`. По-ранните `MixedWorkloadDemo` и `MixedRecoveryDemo` служат за диагностика на проблема с heartbeat. Петте теста за FINISH вече са част от [FileFinishRecoveryDemo.java](../chat-tests/src/main/java/labnet/demo/FileFinishRecoveryDemo.java).
+[StressSuite](../chat-tests/src/main/java/labnet/demo/StressSuite.java) combines the earlier `StressDemo`, `SpikeDemo`, `ConcurrentFileDemo` and `MixedHeartbeatDemo`. `MixedWorkloadDemo` and `MixedRecoveryDemo` were diagnostic iterations. The five FINISH regressions live in [FileFinishRecoveryDemo](../chat-tests/src/main/java/labnet/demo/FileFinishRecoveryDemo.java).
 
-Натоварването работи през TLS на loopback с временни портове, отделна директория и уникални потребители. Приключването премахва временната директория. В базата остават тестови редове. Използвайте единствено предназначената за това база. При грешка запазете кода на отговора, фазата, p95 и броя приети и отказани заявки. Не сумирайте assertions от последователни версии на един тест.
+The workloads use loopback TLS, temporary ports, unique users and temporary file storage. Teardown removes the temporary directory. Test rows can remain in PostgreSQL. Record the commit, phase, response codes, p95, accepted and rejected requests, recovery data and final exit code. The [historical numbers](steps/STEP_12.md) predate consolidation. Run the new suite separately to obtain results for your checkout.
 
-## 5. Ръчна проверка след инсталация
+## 5. Check the user experience
 
-1. Регистрация и вход с два акаунта. Изходът от единия оставя другия свързан.
-2. Покана, приемане, личен разговор и група. Историята остава след повторно влизане.
-3. Изтегляне на файл и сравнение чрез `Get-FileHash` или `sha256sum`. Запис и възпроизвеждане на гласово съобщение.
-4. Разговор с два клиента в различни мрежи, после отделен групов разговор. Потвърдете двупосочен звук, картина, напускане и освобождаване на устройствата.
-5. За тестовия сървър прегледайте `/stats`. За хоствана услуга използвайте статуса и лога от [HOSTING.md](HOSTING.md). Не публикувайте лични данни, токени или записи в тестови отчети.
+1. Register and sign in with two accounts. Sign out of one and verify that the other stays connected.
+2. Exchange a contact invitation, accept it and send private and group messages. Check history after signing back in.
+3. Download a file and compare hashes with `Get-FileHash` or `sha256sum`. Record and replay a voice message.
+4. Call between two different networks. Separately test a group call. Confirm two-way audio and video, leaving and device release.
+5. Inspect `/stats` on a local console or the [service status and logs](HOSTING.md) on a hosted machine. Remove private data, tokens and recordings from reports.

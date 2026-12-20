@@ -1,12 +1,14 @@
-> Исторически документ. За текущата версия използвайте [индекса](../README.md) и [инструкциите за инсталация](../../README.md).
+# Handoff after Step 10
 
-# Предаване на проекта след Step 10
+> Historical record. For the current revision see the [documentation index](../README.md), [test instructions](../TESTING.md) and [release evidence](../steps/STEP_12.md).
 
-[Главен README](../../README.md) · [Тестове](../TESTING.md) · [Архитектура](../STEP_5_8_AUDIT.md)
+[Project](../../README.md) · [Earlier architecture review](../STEP_5_8_AUDIT.md) · [Current handoff](../HANDOFF.md)
 
-**База за следващата работа: локално приет Steps 1–10, 13.12.2026.** След commit/push използвайте актуалния main. Не прилагайте старите ZIP пакети повторно. Следва Step 11; вижте [финалния приемателен отчет](../FINAL_ACCEPTANCE_1_10.md).
+The local baseline on 13 December 2026 comprised [accepted Steps 1–10](../FINAL_ACCEPTANCE_1_10.md). It was the starting point for the subsequent media work.
 
-## Преди работа
+## Checkout procedure used at the time
+
+The following example assumes a clean local `main`. Check the branch and pending edits before pulling. Coordinate overlapping changes with collaborators. Resolve any divergence before continuing.
 
 ```powershell
 git status
@@ -14,23 +16,21 @@ git pull --ff-only origin main
 git --no-pager log -1 --oneline
 ```
 
-Изпълнете pull само при чиста работна директория. Съгласувайте кой работи върху кои файлове; не презаписвайте чужди промени и не използвайте force push. При конфликт спрете и съгласувайте промените. Настройте собствени DB роли/пароли, не копирайте реални secrets или `.local/tls` в Git. Използвайте [бърз старт](../../README.md) и [DB настройка](../DATABASE.md). Преди нова миграция направете backup.
+Use a separate set of [database roles](../DATABASE.md) and local teaching keys. Keep real secrets and `.local/tls` out of Git. Back up the database before applying another migration. The old ZIP overlays were already integrated.
 
-## Следващ обхват (предложение за реализация, не готов код)
+## Scope at handoff
 
-**Step 9 — файлове и гласови съобщения: реализирана.** Описание, решения, проверки и ограничения в [STEP_09.md](../steps/STEP_09.md); протоколът в [PROTOCOL.md](../PROTOCOL.md#файлове-и-гласови-съобщения-step-9). Ръчните тестове и финалните корекции са приети локално.
+- [Files and voice](../steps/STEP_09.md) were accepted locally, including follow-up fixes. See the [transfer protocol](../PROTOCOL.md#files-and-voice-messages).
+- [Presence and settings](../steps/STEP_10.md) passed their manual and automated checks. See [presence operations](../PROTOCOL.md#presence-and-notifications).
+- Live calls and final delivery were scheduled for Steps 11–12. They were outside this checkpoint's results.
 
-**Step 10 — присъствие, известия и настройки: реализирана.** Описание, решения, проверки и ограничения в [STEP_10.md](../steps/STEP_10.md); протоколът в [PROTOCOL.md](../PROTOCOL.md#присъствие-известия-и-настройки-step-10). Ръчните тестове и финалната регресия са приети локално.
+The [backlog changes](../STEP_1_8_BACKLOG_FIXES.md) included persistent retry per authenticated database account, obsolete-row removal, ACK retries and login throttling. The local JDK 21 regression passed. The desktop remained the primary authenticated client. The console targeted the teaching protocol.
 
-**Step 11–12:** останалите медийни функции (разговори) и финализиране според проектния план. Детайлният обхват и разпределението на задачите се съгласуват преди реализация; няма заявен PASS за тях.
+Public TLS and cross-network load were still pending. Quotes and forward snapshots could outlive deletion of the original. Complete account deletion was unavailable.
 
-## Известни ограничения за предаване
+## Checkpoints
 
-Backlog пакетът добавя устойчив Retry по удостоверен DB акаунт, премахване на стария визуален ред, повторение на ACK и лимит на опитите за вход. Финалните локални проверки са успешни. Реален конзолен клиент с пароли не е разработен; JavaFX е основният клиент. Цялостната локална регресия с JDK 21 е успешна. Публично TLS deployment и натоварване през реална мрежа предстоят. Съществуващите quote/forward копия могат да останат при изтриване на оригинала. Пълно изтриване на акаунт не е реализирано.
-
-## Контролни точки
-
-| Етап | Commit |
+| Steps | Commit |
 |---|---|
 | 1–4 | `1c95227` |
 | 5 | `3926571` |
@@ -38,6 +38,4 @@ Backlog пакетът добавя устойчив Retry по удостове
 | 7 | `dbd6662` |
 | 8 | `229515d` |
 
-Вижте [backlog корекциите и ограниченията](../STEP_1_8_BACKLOG_FIXES.md).
-
-Приемане на следващ етап: компилация, целеви автоматични тестове в `pms_chat_test`, реални ръчни тестове в `pms_chat`, проверка за временен код/тайни, документация и commit/push след потвърждение. Пазете английския интерфейс, зелената тема и независимите акаунти.
+The next acceptance plan combined compilation, targeted checks in `pms_chat_test`, manual checks with dedicated accounts in the local application database, inspection for temporary code and secrets, and updated documentation. The UI was to retain English labels, the green theme and account isolation.

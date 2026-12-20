@@ -1,74 +1,91 @@
-# Leafgram — PostgreSQL и миграции V1–V15
+# PostgreSQL and Flyway migrations V1–V15
 
-[Главен README](../README.md) · [Step 4](steps/STEP_04.md) · [Тестове](TESTING.md)
+[Installation](../README.md) · [Step 4](steps/STEP_04.md) · [Isolated tests](TESTING.md) · [Migration files](../chat-server/src/main/resources/db/migration)
 
-## Среда и конфигурация
+## Roles and configuration
 
-Azure използва PostgreSQL 16 на loopback. В историческата локална среда е използван PostgreSQL 19.0 на Windows 11, порт 5432. JDBC 42.7.10, HikariCP 5.1.0, Flyway 11.20.3 и Jackson 2.19.1 са версиите в базовата документация/пакети. PostgreSQL ≥15 е необходим за част от SQL синтаксиса. Flyway предупреждава за 19 спрямо последно верифицирана версия 18; Финалният db01 премина успешно на 13.12.2026; V8 добавя снимки и retry scope без нови таблици.
+Use PostgreSQL 15 or newer for the SQL syntax in this project. The recorded Azure installation used PostgreSQL 16 on loopback. The earlier Windows 11 installation used 19.0 on port 5432. Flyway warned that 18 was its last verified version in that run. The local `db01` check passed on 13 December 2026.
 
-| База | Роля | Употреба |
-|---|---|---|
-| `pms_chat` | `pms` | Реално приложение и ръчни тестове |
-| `pms_chat_test` | `pms_test` | Автоматизирани тестове, които могат да нулират схемата |
+The [parent POM](../pom.xml) pins JDBC 42.7.10, HikariCP 5.1.0, Flyway 11.20.3 and Jackson 2.19.1.
 
-При нова инсталация, ако ролите/базите не съществуват, създайте ги чрез pgAdmin или psql като администратор. Задайте различни пароли през pgAdmin (Login/Group Roles → Definition) или `\password` в psql. Изпълнете всяко `CREATE DATABASE` отделно, извън транзакция:
+| Database | Owner | Environment | Use |
+|---|---|---|---|
+| `pms_chat` | `pms` | `PMS_DB_URL`, `PMS_DB_USER`, `PMS_DB_PASSWORD` | Real accounts and manual checks |
+| `pms_chat_test` | `pms_test` | `PMS_TEST_DB_URL`, `PMS_TEST_DB_USER`, `PMS_TEST_DB_PASSWORD` | Disposable automated checks that may reset the schema |
+
+Use psql as an administrator for initial setup. Inspect `\du` and `\l` first. Create only missing roles and databases. Execute each `CREATE DATABASE` outside a transaction. The final three lines are optional for development.
 
 ```sql
 CREATE ROLE pms LOGIN;
-CREATE ROLE pms_test LOGIN;
+\password pms
 CREATE DATABASE pms_chat OWNER pms;
+CREATE ROLE pms_test LOGIN;
+\password pms_test
 CREATE DATABASE pms_chat_test OWNER pms_test;
 ```
 
-Не изпълнявайте повторно тези команди върху вече настроена среда. Вижте [бърз старт](../README.md) за `PMS_DB_*`. Не използвайте администраторската роля за нормалния сървър. Не записвайте пароли в SQL файлове, README или Git.
+Choose separate passwords at the prompts. In pgAdmin use **Login/Group Roles → Definition** for passwords and run the SQL statements separately without psql's backslash commands. Keep the application role unprivileged outside its database. Never point `PMS_TEST_DB_RESET=YES`, Flyway clean, DROP or TRUNCATE at application data.
 
-## Миграции
+## Migration history
 
-Път: `chat-server/src/main/resources/db/migration`.
+The server runs Flyway at startup. Keep applied migrations intact and add new numbered migrations for schema changes. The development step number and migration version are independent.
 
-| Версия | Предназначение |
+| Migration | Schema change |
 |---|---|
-| V1 | Core schema — основни таблици |
-| V2 | Remaining tables — разширена схема |
-| V3 | Account passwords — формат на password hash, допуска NULL за legacy |
-| V4 | Message request hash — fingerprint за надеждно изпращане |
-| V5 | Personal chat deletion — `chat_settings.cleared_through_id` и `message_hidden` |
-| V6 | Message attachments — `messages.attachment_id`, `voice_messages` с ключ по attachment (Step 9) |
-| V7 | Presence and settings — `user_presence.preferred_state`, таблица `user_settings`, индекси за известията и изтичащите статуси (Step 10) |
-| V8 | Profile/group photos (`photo_data`, ограничение 32768 Base64 символа) и `users.retry_scope` (случаен уникален UUID) |
+| V1–V2 | Core and supporting tables, 22 application tables in the initial schema. |
+| V3 | Password hash format constraint. Legacy users may have a null hash. |
+| V4 | `messages.request_hash` for idempotent sends. |
+| V5 | `message_hidden` and `chat_settings.cleared_through_id` for personal deletion. |
+| V6 | `messages.attachment_id` and attachment-based voice metadata. Step 9 reuses existing tables. |
+| V7 | `user_presence.preferred_state`, `user_settings` and notification and expiring-status indexes. |
+| V8 | Profile and group `photo_data` with a 32,768-character Base64 limit, plus a unique random `users.retry_scope` UUID. |
+| V9 | `session_resume_tokens` stores token hashes. The resume lifetime is 12 hours. |
+| V10 | `group_create_requests` records the creator, operation ID, fingerprint and original chat ID. |
+| V11 | Message revisions, edit and pin timestamps, a partial unique index for a live pin and `message_reactions`. |
+| V12 | `user_profiles.allow_calls` and `allow_group_add` default to true for existing accounts. |
+| V13 | `operation_receipts`, `account_events` and `messages.request_identity` support replay and synchronisation. |
+| V14 | Resume token primary key becomes `(user_id, token_hash)` to support independent devices. |
+| V15 | Durable upload and call initiation IDs, plus attachment start request hashes. |
 
-V1–V2 са запазени, V3–V8 надграждат. Стъпка 8 използва съществуващата схема; стъпка 9 добавя V6 без нови таблици; стъпка 10 добавя V7 с една нова таблица (`user_settings`). Не редактирайте вече приложени миграции. Следващите промени се правят с нова миграция при необходимост.
+**Why keep the original chat ID after deletion?** V10 records the operation, group and OWNER membership in one transaction. The key is `(user_id, operation_id)`. The user FK cascades on deletion. The chat ID deliberately has no FK to `chats` so a retry after group deletion cannot recreate it. The receipt stores a SHA-256 fingerprint without the raw request. V11 keys reactions by `(message_id, user_id, emoji)` with cascading references.
 
-## Таблици и използване
+## Table map
 
-Към V15 проверката отчита 29 приложни таблици и отделна история на Flyway. Броят 24 се отнася до стара локална проверка. За конкретната база използвайте read-only заявката по-долу.
+The V15 check reported **29 application tables** plus `flyway_schema_history`. Earlier totals were 23 after V5, 24 after V7–V8, 26 after V10 and 27 after V11–V12.
 
-| Група | Таблици |
+| Domain | Tables |
 |---|---|
-| Акаунти и сесии | `users`, `user_profiles`, `sessions` |
-| Контакти | `contacts`, `contact_categories`, `contact_blocks` |
-| Разговори | `chats`, `chat_members`, `chat_settings` |
-| Съобщения | `messages`, `message_quotes`, `message_forwards`, `message_mentions`, `message_receipts`, `message_hidden` |
-| Присъствие, известия и настройки (Step 10) | `user_presence`, `user_status_messages`, `notifications`, `notification_settings`, `user_settings`, `chat_settings.muted_until` |
-| Файлове и глас (Step 9) | `attachments`, `voice_messages` |
-| Предвидени функции | `calls`, `call_participants` |
-| Миграции | `flyway_schema_history` |
+| Accounts and sessions | `users`, `user_profiles`, `sessions`, `session_resume_tokens` |
+| Contacts | `contacts`, `contact_categories`, `contact_blocks` |
+| Conversations | `chats`, `chat_members`, `chat_settings`, `group_create_requests` |
+| Messages | `messages`, `message_quotes`, `message_forwards`, `message_mentions`, `message_receipts`, `message_hidden`, `message_reactions` |
+| Presence and notifications | `user_presence`, `user_status_messages`, `notifications`, `notification_settings`, `user_settings` |
+| Files and voice | `attachments`, `voice_messages` |
+| Live calls | `calls`, `call_participants` |
+| Reconciliation | `operation_receipts`, `account_events` |
 
-Наличието на таблица не означава, че съответната функция е реализирана. Центърът за известия и настройките са реализирани в Step 10. Таблиците за разговори в реално време не означават готова реализация на аудио/видео.
+## Access and consistency
 
-## Слой за достъп
+[DbConfig](../chat-server/src/main/java/labnet/db/DbConfig.java) reads settings. [Database](../chat-server/src/main/java/labnet/db/Database.java) owns the pool and migrations. HikariCP allows eight connections, with three seconds to acquire a connection and five seconds per SQL statement. `StoreGateway` serialises writes and separates reads from network processing. `PostgresChatStore` delegates to the [repositories](../chat-server/src/main/java/labnet/db). Prepared statements parameterise values.
 
-`Database` управлява HikariCP и Flyway; `DbConfig` чете настройките. `StoreGateway` ограничава DB работата, отделя я от мрежовата нишка и осигурява сериализиран writer. `PostgresChatStore` делегира към `UserRepository`, `SessionRepository`, `ChatRepository`, `MessageRepository`, `AccountRepository`, `ConversationRepository`. В базовата конфигурация пулът е до 8 връзки, connection timeout 3 s и statement timeout 5 s. Изпращането е транзакционно; събитие за прието съобщение след успешен commit. Подготвените SQL заявки параметризират стойностите.
+- Membership and privacy are checked server-side. The visibility options are `EVERYONE`, `CONTACTS` and `NOBODY`. A block in either direction takes priority.
+- Publication follows commit. Offline recipients retrieve persisted history. A matching sender, UUID and payload recover the same message ID. A changed request can conflict. The request fingerprint covers operation parameters and content.
+- `message_receipts.delivered_at` and `read_at` are separate from acceptance. `chat_settings.muted_until` controls a chat's mute period.
+- **Delete for me** hides one message. **Delete conversation for me** saves a history cutoff. **Delete for everyone** marks an owned text, file or voice message with `deleted_at`. Quotes and forwarded copies can survive. Only an owner can delete a group.
 
-## Права, изтриване и надеждност
+## Read-only checks
 
-- Преглед на лични данни: `EVERYONE`, `CONTACTS`, `NOBODY`; двустранно блокиране има приоритет. Членството в чат се проверява на сървъра.
-- Офлайн получател: съобщение се записва в `messages`, след което се възстановява от историята/събитията при достъп.
-- `client_message_id` е UUID; идентична заявка от същия автор връща съществуващия ID, различен fingerprint се отказва. `request_hash` е SHA-256 върху съдържание и параметри на заявката, не парола.
-- `message_receipts` пази `delivered_at` и `read_at`. Sent означава запис, не доставка.
-- Delete for me: `message_hidden`; Delete conversation for me: cutoff в `chat_settings`; Delete for everyone: `messages.deleted_at` за собствено съобщение (текст, файл или глас). Цитати/препратени копия могат да останат. Изтриването на група е операция на Owner.
+Use a permitted connection to the chosen database. The second query excludes Flyway history.
 
-## Безопасни проверки (pgAdmin)
+```sql
+SELECT version, description, success FROM flyway_schema_history
+WHERE version IS NOT NULL ORDER BY installed_rank;
+SELECT count(*) FROM information_schema.tables
+WHERE table_schema = 'public' AND table_type = 'BASE TABLE'
+  AND table_name <> 'flyway_schema_history';
+```
+
+For a disposable fixture, inspect related rows in psql or pgAdmin. The first count here includes Flyway. The Step 8 retry example had one row with ID 99. A fresh database will assign different IDs.
 
 ```sql
 SELECT version, description, success
@@ -93,13 +110,11 @@ FROM attachments ORDER BY id DESC LIMIT 20;
 SELECT * FROM voice_messages;
 ```
 
-Файловете на Step 9 са на диска в `PMS_FILES_DIR` (по подразбиране `.local/files`) с имена `<storage_path>.bin`; в базата са само метаданните. Архивът на базата не съдържа самите файлове.
+Keep account contents and hashes private. For password checks inspect format or presence without printing stored values.
 
-В локалната приемателна проверка на Step 8 Retry записът е един, `id=99`. На друга база ID е различен. Не публикувайте лични данни или записи с пароли; проверявайте хешове само като наличие/формат, без показване на стойността.
+## Back up before changing the schema
 
-## Архивиране преди миграции
-
-Спрете клиентите и сървъра. В терминал с `pg_dump` и `pg_restore` в PATH:
+Stop writers and clients during a coordinated backup. With `pg_dump` and `pg_restore` in PATH, the following PowerShell block creates a custom-format dump outside the project. Choose a private destination if the desktop is shared or synced.
 
 ```powershell
 $backup = Join-Path $env:USERPROFILE ("Desktop\pms_chat_" + (Get-Date -Format yyyyMMdd_HHmmss) + ".backup")
@@ -109,36 +124,8 @@ pg_restore -l $backup
 if ($LASTEXITCODE -ne 0) { throw "Backup validation failed" }
 ```
 
-Архивът съдържа чувствителни данни: пазете го извън Git. Списъкът от `pg_restore -l` проверява четимостта, не е пълен restore test. Пробно възстановяване се прави в отделна празна база. Файлов rollback на Java не връща SQL миграции. Никога не изпълнявайте `flyway clean`, DROP/TRUNCATE или тестов reset върху `pms_chat`.
+Back up `PMS_FILES_DIR` (default `.local/files`) and `PMS_RECORDINGS_DIR` (default `.local/recordings`) at the same point. Attachments are stored as `<storage_path>.bin` on disk. A database dump contains the metadata only. Protect all copies, including the service configuration and TLS files.
 
-[Исторически benchmark на Step 4](archive/BENCHMARK_STEP_04.md) — отделен от актуалните приемателни проверки.
+`pg_restore -l` checks that the archive catalog is readable. Validate a recovery by restoring into an isolated empty database with separate copies of the files. Check migration history, message counts, attachment access and checksums before relying on the backup. Rolling back Java files leaves SQL migrations in place.
 
-
-## Миграции след Step 10
-
-| Версия | Промяна |
-|---|---|
-| V9 | Токени за възстановяване на сесия |
-| V10 | Идентификатори на заявките за създаване на групи |
-| V11 | Ревизии, редакции, закрепване и реакции на съобщения |
-| V12 | Разрешения за разговори и добавяне в група |
-| V13 | Резултати от операции, събития за акаунти и идентичност на заявки |
-| V14 | Отделни токени за няколко устройства |
-| V15 | Устойчиви идентификатори за започване на качване и разговор |
-
-Проверка през psql при стандартна схема:
-
-```sql
-SELECT version, description, success FROM flyway_schema_history
-WHERE version IS NOT NULL ORDER BY installed_rank;
-SELECT count(*) FROM information_schema.tables
-WHERE table_schema = 'public' AND table_type = 'BASE TABLE'
-  AND table_name <> 'flyway_schema_history';
-```
-
-[Изходни миграции](../chat-server/src/main/resources/db/migration) · [Изолирани тестове](TESTING.md)
-
-V9 `session_resume_tokens`: хеширани токени с валидност 12 часа. V10 `group_create_requests`: първичен ключ (user_id, operation_id), FK users ON DELETE CASCADE, SHA-256 fingerprint и първоначален chat_id. Няма FK към chats умишлено: след изтриване на групата повторение не трябва да я създава отново. Не пази текст на заявката. Записът се създава в същата транзакция като групата и OWNER членството. V1–V9 остават непроменени; очакваните приложни таблици след V10 са 26 (22 от NEP + 4 допълнителни), без flyway_schema_history. V10 е кандидат и изисква `db01` и E01 тестовете с реална PostgreSQL. Направете backup на реалната база и файловете преди първото стартиране с V10. Никога не използвайте `PMS_TEST_DB_RESET=YES` върху pms_chat.
-
-
-V11: `messages.revision`, `edited_at`, `pinned_at`, partial unique index за един live pin и `message_reactions` с PK (message_id, user_id, emoji), FK cascade. V12: `user_profiles.allow_calls`, `allow_group_add`, default true за съвместимост със съществуващите потребители. Общо 27 приложни таблици след V1–V12, без Flyway history. Миграциите са написани, но не са изпълнени в PostgreSQL тук. Архивирайте основната база и файловете преди миграция; не редактирайте V1–V9.
+[Step 4 measurements](archive/BENCHMARK_STEP_04.md) · [Server upgrades](HOSTING.md#7-upgrades-and-rollback)

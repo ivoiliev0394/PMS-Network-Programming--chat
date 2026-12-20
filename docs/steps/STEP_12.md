@@ -1,48 +1,65 @@
-# Стъпка 12 — натоварване, възстановяване и внедряване
+# Step 12 — Load, recovery and deployment
 
-[Документация](../README.md) · [Стъпка 11](STEP_11.md) · [Как се пускат проверките](../TESTING.md)
+[Project](../../README.md) · [Index](../README.md) · [Previous](STEP_11.md)
 
-## Какво беше проверено през декември 2026 г.
+[Run the checks](../TESTING.md) · [Azure operations](../HOSTING.md) · [Installed version](../HANDOFF.md)
 
-Следващите резултати са от протоколите на първоначалните изпълнения. Натоварването работи с тестов сървър и клиенти на една Azure VM с 2 vCPU, 3,8 GiB памет, Java 21 и PostgreSQL 16, отделна база `pms_chat_test` и loopback TLS. Това измерва конкретна конфигурация. Не определя максимален брой интернет клиенти. Командите за обединения `StressSuite` са в [TESTING.md](../TESTING.md). Числата тук предхождат обединяването.
+## Measurement conditions
 
-| Тест | Резултат |
+The December 2026 measurements used a separate test server and clients on one Azure VM with 2 vCPUs, 3.8 GiB RAM, Java 21, PostgreSQL 16, `pms_chat_test` and TLS over loopback. The production process ran separately. These figures describe the original scenarios before consolidation into [StressSuite](../../chat-tests/src/main/java/labnet/demo/StressSuite.java). They do not establish an internet client limit.
+
+A delivery below means a client event, including the sender's own event. The 95th percentile (p95) measures request-to-reply latency. It does not measure when a human read the message.
+
+## 12.2–12.6 Traffic, data integrity and files
+
+| Run | Accepted publications | Delivery events | Observation |
+|---|---:|---:|---|
+| 12.2 · 20 sessions | 20 | 400 | 0.39 seconds |
+| 12.3 · 20 × 10 | 200 | 4,000 | p95 371.794 ms |
+| 12.3 · 20 × 50 | 1,000 | 20,000 | p95 358.265 ms |
+| 12.3 · 20 × 100 | 2,000 | 40,000 | p95 397.027 ms |
+| 12.3 · paced 32 × 100 | 3,200 | 102,400 | p95 76.541 ms, 50 ms stagger and one second after each reply |
+
+Aggressive 32-client runs, including the 250 ms pause, produced `EXPIRED`. Pacing changed the offered load. Comparing the two p95 values without accounting for the send rate would be misleading.
+
+- **12.4 Database.** PostgreSQL reported 15 migrations, 29 application tables, 65 valid indexes and 10/10 integrity checks.
+- **12.5 Spike.** 32 clients produced 320/320 acceptances before the burst, 1,178/1,600 during it and 320/320 after it. The 422 burst refusals were `EXPIRED`. Accepted sends produced 58,176 events.
+- **12.6 Transfers.** Five 5 MiB files and ten 20 MiB files matched SHA-256 and exact bytes, 15/15. Upload and download together moved 450 MiB. Aggregate rates were 28.522 and 26.720 MiB/s for the first batch and 56.768 and 54.119 MiB/s for the second.
+
+## 12.7 Mixed load and file finalisation
+
+The early mixed test hit `MESSAGE_SEND: EXPIRED` even after slowing the text senders. A client with bounded retries then kept sending text while ten clients that finished transferring files stopped sending frames. The server recorded ten heartbeat timeouts. Periodic `PING` kept all 20 clients connected. The next run exposed a separate failure. `FILE_UPLOAD_FINISH` expired and a fully transferred file was marked `FAILED`.
+
+### What changed in 901403e
+
+[FileService](../../chat-server/src/main/java/labnet/files/FileService.java) verifies the file once. It retries only the database write to `READY` on `BUSY` or `EXPIRED`. The first attempt is immediate. The remaining four attempts wait 250, 500, 1,000 and 2,000 ms respectively. The 3.75 seconds of scheduled delay exclude queue and processing time. A first-attempt success incurs no retry delay.
+
+| Regression | Observed result |
 |---|---|
-| 12.2 — 20 сесии | 20 публикации, 400 доставки за 0,39 s |
-| 12.3 — 20 × 10 | 200 публикации, 4000 доставки, p95 371,794 ms |
-| 12.3 — 20 × 50 | 1000 публикации, 20 000 доставки, p95 358,265 ms |
-| 12.3 — 20 × 100 | 2000 публикации, 40 000 доставки, p95 397,027 ms |
-| 12.3 — 32 × 100 | При агресивно темпо и пауза 250 ms са наблюдавани `EXPIRED`. С разместване на старта през 50 ms и пауза 1 s след отговор са приети 3200 съобщения, 102 400 доставки, p95 76,541 ms. |
-| 12.4 — PostgreSQL | 15 миграции, 29 приложни таблици, 65 валидни индекса, 10/10 проверки на целостта |
-| 12.5 — пик с 32 клиента | Преди пика 320/320. В пика 1178/1600 приети и 422 `EXPIRED`. След него 320/320. Общо 58 176 доставки. |
-| 12.6 — файлове | 5 × 5 MiB и 10 × 20 MiB. SHA-256 и съдържание съвпадат за 15/15. Общо 450 MiB в двете посоки. Скорости на качване/сваляне за втората серия 56,768 / 54,119 MiB/s. |
+| Queue wait expires | Before the fix the attachment became `FAILED`. With the fix it reached `READY`. |
+| Queue is temporarily full | Admission returned `BUSY`. The file became `READY` after capacity returned. |
+| Voice metadata | 2,000 ms PCM, 16 kHz, with duration preserved on repeated FINISH. |
+| Attempts exhausted | A controlled error freed the slot. Rejected cleanup could leave `UPLOADING` until startup marked the abandoned row `FAILED`. |
+| Shutdown during retry | Retries stopped. Startup reconciled the database and deleted the abandoned physical file. |
 
-p95 показва времето до отговор на заявката за 95% от съответните измервания. То не измерва кога получателят е видял текста. Доставките са събития към клиентите, включително подателя.
+`FileTransferDemo` passed 178 assertions. `FileFinishRecoveryDemo` passed 130 assertions across five scenarios. Running the latter in a separate JVM removed the observed lingering scheduler warning.
 
-## 12.7. Смесено натоварване и корекция
+### Recorded mixed run after the fix
 
-При теста с 20 клиента първо се наблюдава `MESSAGE_SEND: EXPIRED`. В по-късен вариант десет клиента остават без heartbeat след края на прехвърлянето. Периодичният `PING` решава този проблем на тестовия клиент. При следващото изпълнение `FILE_UPLOAD_FINISH` получава `EXPIRED` и вече получен файл е отбелязан като `FAILED`.
+Ten senders produced 1,000 text messages, 20,000 delivery events and 1,000 distinct client UUIDs in SQL. Five uploads and five downloads of 20 MiB moved 200 MiB excluding the download fixtures. All 140 heartbeat requests succeeded. Overall text p95 was 28.171 ms. For the 41 requests overlapping transfers it was 811.180 ms. The test client recovered three requests through retry. This automation belongs to the workload driver. The desktop has its own retry workflow.
 
-Промяната в [FileService](../../chat-server/src/main/java/labnet/files/FileService.java) от `901403e` повтаря само записването на `READY` при `BUSY` или `EXPIRED`. Първият опит е незабавен. Следват до четири паузи от 250, 500, 1000 и 2000 ms. Общо 3,75 s планирани паузи плюс времето за обработка и опашката. Файлът се проверява еднократно. Обичайното успешно качване не изчаква тези паузи.
+## Deployment and 12.8 media
 
-| Проверка | Наблюдение |
+On **20 December 2026** the operator installed `901403e` in Azure. The deployment checks covered the JAR digest, unchanged dependencies and configuration, service startup, TLS 1.3 and certificate hostname, PostgreSQL and both application sockets. The controlled restart was followed by zero automatic restarts at the time of inspection.
+
+| Check | Evidence |
 |---|---|
-| Повторение при изтекло чакане | Преди промяната `FAILED`, след промяната `READY` |
-| Пълна опашка | Временно `BUSY`, след освобождаване `READY` |
-| Гласов файл | 2000 ms, PCM 16 kHz, запазена продължителност и при повторен FINISH |
-| Изчерпани опити | Контролирана грешка, освободен слот. Ако и почистването е отказано, записът може да остане `UPLOADING` до следващото стартиране. |
-| Спиране на услугата | Спиране на повторните опити и проверено почистване на записа и файла при рестарт |
+| 12.7.24.7.5 · Production smoke test | Operator reported 8/8 successful checks. |
+| 12.8.3 · PL-01 | Operator reported 8/8 with 5% UDP loss for 60 seconds and 30 seconds of recovery. |
+| Group and cross-network calling | Accepted as separate scenarios. A three-party call behind three distinct NAT devices was not independently measured. |
 
-`FileTransferDemo` преминава 178 проверки. `FileFinishRecoveryDemo` преминава 130 проверки в пет сценария. Отделната JVM за втория тест премахва наблюдаваното предупреждение за останала нишка на планировчика.
+Higher loss rates, other delays and more clients require separate evidence. See [release handoff](../HANDOFF.md) for the exact artifact identity.
 
-Финалното смесено изпълнение след корекцията отчита 1000 текста, 20 000 доставки и 1000 уникални UUID в базата. Пет качвания и пет изтегляния по 20 MiB дават 200 MiB трафик без подготовката. Успешни са 140/140 heartbeat заявки. Общото p95 е 28,171 ms, а за 41 заявки, застъпващи се с трансфери, е 811,180 ms. Тестовият клиент е възстановил три заявки чрез повторение. Автоматичното повторение на текста е поведение на този тестов клиент.
+## Windows build after consolidation
 
-## Внедряване и 12.8. Медия
-
-На 20.12.2026 г. `901403e` е внедрен в Azure. Проверени са SHA-256 на сървърния JAR, непроменени зависимости и настройки, успешно стартиране, TLS 1.3, име на сертификата, PostgreSQL и слушащите портове. След контролирания рестарт са отчетени нула автоматични рестартирания.
-
-- Производствена функционална проверка — 8/8 по потвърждение на оператора.
-- PL-01 — 5% загуба на UDP пакети за 60 s и 30 s възстановяване, 8/8 по потвърждение на оператора.
-- Групов разговор и връзка между различни мрежи са приети като отделни сценарии. Това не представлява самостоятелно измерване на група зад три различни NAT устройства.
-
-Не се приписват резултати на непроведени варианти с по-голяма загуба, други закъснения или допълнителни клиенти. [Текуща експлоатация и обновяване](../HOSTING.md).
+The 20 December Windows build on `docs/leafgram-setup-stress` used Temurin 21.0.13.1 and Maven 3.9.11. All six reactor projects succeeded in 7.146 seconds. The five modules compiled 113 Java source files. The command used both `-DskipTests` and `-Dexec.skip=true`. This confirms compilation only. See [the isolated test procedure](../TESTING.md#4-run-an-optional-workload) for running each consolidated scenario.

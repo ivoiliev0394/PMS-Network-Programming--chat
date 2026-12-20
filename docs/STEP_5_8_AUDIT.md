@@ -1,36 +1,34 @@
-# Архитектурен одит — актуален до Step 8
+# Architecture review through Step 8
 
-> Исторически документ за съответния етап. За работа с текущия код вижте [индекса](README.md), [тестовете](TESTING.md) и [резултатите](steps/STEP_12.md). Старите инструкции за прилагане на пакети и списъците с оставащи задачи се отнасят за тогавашната версия.
+> Historical record. For the current revision see the [documentation index](README.md), [test instructions](TESTING.md) and [release evidence](steps/STEP_12.md).
 
-[Главен README](../README.md) · [Протокол](PROTOCOL.md) · [База](DATABASE.md)
+[Project](../README.md) · [Current architecture](ARCHITECTURE.md) · [Protocol](PROTOCOL.md) · [Database](DATABASE.md)
 
-## Компоненти и отговорности
+## Component responsibilities at this checkpoint
 
-| Компонент | Отговорност |
+| Components | Responsibility |
 |---|---|
-| `Frame`, `ChatConnection`, `DemoKeys` | Рамкиране, request correlation, TLS и локално доверие |
-| `ChatService` | Асинхронна връзка, bounded outbox, futures, JSON операции и callbacks |
-| `ChatApplication`, `MainController`, `ConversationActions`, `UiText` | Стартиране, английски интерфейс, действия и диалози |
-| `AccountManager`, `AccountContext`, `ChatLine` | Независими акаунти, state, локална история/Retry и визуални редове |
-| `ChatServer`, `Room`, `SelectorSession`, `BlockingSession` | Listener, dispatcher, проверка на сесии, мрежови опашки |
-| `Database`, `DbConfig`, `StoreGateway`, `PostgresChatStore` | Пул, миграции, изнесена DB работа и транзакции |
-| `AccountRepository`, `ConversationRepository`, останалите repositories | Password, профили, права, контакти, групи, съобщения, сесии |
-| `chat-tests` | Мрежови, асинхронни, persistence, auth, multi-account и upgrade проверки |
+| `Frame`, `ChatConnection`, `DemoKeys` | Framing, request correlation, TLS and local trust |
+| `ChatService` | Asynchronous network access, bounded outbox, futures, JSON commands and callbacks |
+| `ChatApplication`, `MainController`, `ConversationActions`, `UiText` | Startup, English interface, user actions and dialogs |
+| `AccountManager`, `AccountContext`, `ChatLine` | Independent accounts, local history, retry state and presentation |
+| `ChatServer`, `Room`, `SelectorSession`, `BlockingSession` | Listener, dispatch, session validation and network queues |
+| `Database`, `DbConfig`, `StoreGateway`, `PostgresChatStore` | Pooling, migrations, asynchronous database work and transactions |
+| `AccountRepository`, `ConversationRepository` and peers | Credentials, profile data, permissions, contacts, groups, messages and sessions |
+| `chat-tests` | Networking, async, persistence, authentication, account and upgrade scenarios |
 
-## Инварианти
+## Invariants
 
-- JavaFX UI не изпълнява блокираща DB работа; callback-ите се връщат към FX нишката. Всеки активен акаунт има независима връзка/контекст.
-- Реалният режим изисква TLS + password auth; legacy командите не трябва да заобикалят правата. Паролите са хеширани с PBKDF2-HMAC-SHA256 и случайна сол; не се записват в локалните preferences.
-- StoreGateway writer сериализира операциите; repositories използват параметризирани SQL заявки. Приетото съобщение е резултат от commit, не само от запис в сокета.
-- Достъпът до съобщение се проверява чрез членство и видимост; личното изпращане изисква контакти или разрешена публична комуникация, без блокиране. Само UI скриване не е защита.
-- UUID + SHA-256 fingerprint осигуряват idempotent retry за същия автор и идентична заявка; няма повторно event при дубликат.
+- The FX thread handles callbacks. Blocking storage work runs elsewhere. Each active account owns a separate context and connection.
+- Real accounts require TLS and password authentication. Legacy operations must respect permissions. Passwords use PBKDF2-HMAC-SHA256 with a random salt and stay out of preferences.
+- A serial writer submits transactional changes. Repositories bind SQL parameters. The server accepts a message after commit.
+- Membership and visibility govern message access. The early public-chat policy was subsequently tightened to mutual contacts. A block always takes priority.
+- Sender, UUID and SHA-256 fingerprint identify an identical retry. It recovers the first result without publishing another event.
 
-## Промени след първоначалния пакет
+## Changes and residual risks
 
-Step 7: public profile, офлайн комуникация, profile summary и изчистване на данни, контактни/групови действия, индивидуално изтриване и V5. Step 8: цитати, препращане, mentions, history pagination и детайли на доставка; поправка на FXML надписа за Mention, зелено контекстно меню, стилизирани диалози/балончета. Последната корекция в `AccountContext.java` позволява Retry при FAILED/BUSY/EXPIRED; окончателните server/local откази се премахват от опашката. Временната тестова симулация е премахната преди commit.
+Step 7 added profile summaries and clearing, contact and group actions, offline messages, individual deletion and V5. Step 8 added quotes, forwarding, mentions, history pages, delivery details and styling for menus, dialogs and bubbles. The Mention label avoids FXML resource syntax. `AccountContext` retained FAILED, BUSY and EXPIRED for retry and removed definitive refusals. The temporary simulation was removed before commit.
 
-## Рискове и граници
+At this checkpoint retry was process-local and a stale red error row could remain. Production-wide throttling, public deployment and later load runs were outside the review. JVM heap copies of passwords could not be guaranteed erased. Deleting a message could leave quotes or forwards. Account deletion was unavailable. The verified schema covered V1–V5. Early media tables alone demonstrated no working call flow.
 
-Retry е в рамките на текущия клиентски процес; няма гаранция за запазване на неуспешна заявка след рестарт. Червен стар ред за грешка може да остане след успешно Retry. Няма глобален production rate limiter, публично внедряване или пълна гаранция за изчистване на парола от JVM heap. Изтриване за всички не премахва вече направени цитирани/препратени копия. Няма пълно изтриване на акаунт. Историческите тестове за натоварване са на една машина; финално натоварване с реалните операции и целева Java версия остават. Проверени миграции V1–V5; бъдещите таблици за медия не са доказателство за завършени функции.
-
-[Отчет на проверките](TESTING.md) · [Оставаща работа](HANDOFF.md)
+[Later fixes](STEP_1_8_BACKLOG_FIXES.md) · [Handoff](HANDOFF.md)

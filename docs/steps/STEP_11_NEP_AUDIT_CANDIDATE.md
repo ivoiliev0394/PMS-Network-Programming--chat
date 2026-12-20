@@ -1,50 +1,53 @@
-# NEP audit — обединен кандидат след ReceiptFix
+# NEP audit candidate after ReceiptFix
 
-> Исторически документ за съответния етап. За работа с текущия код вижте [индекса](../README.md), [тестовете](../TESTING.md) и [резултатите](../steps/STEP_12.md). Старите инструкции за прилагане на пакети и списъците с оставащи задачи се отнасят за тогавашната версия.
+> Historical record. For the current revision see the [documentation index](../README.md), [test instructions](../TESTING.md) and [release evidence](../steps/STEP_12.md).
 
-## Scope
+## Scope and provenance
 
-Based on f1645ba plus Step11, MediaFix, FinalFix, ReceiptFix; reconstructed from original archive and verified each changed-file and payload SHA-256. This is a consolidated candidate superseding Candidate 1, not the complete NEP III implementation. See [backlog](../NEP_AUDIT_BACKLOG.md) for all 27 original work positions.
+The consolidated candidate superseded Candidate 1. Its base was `f1645ba` plus Step11, MediaFix, FinalFix and ReceiptFix. Preparation reconstructed the original archive and verified SHA-256 for changed files and payloads. The [27-item audit](../NEP_AUDIT_BACKLOG.md) covers the broader requirements.
 
-- C02: selected chat history search by author/date/content, membership and visibility, cursor; no search-triggered ACK.
-- C13: checkbox multi-target forward. Separate reliable requests, independent acceptance/error/retry; not atomic across chats; capacity preflight (100 pending messages).
-- E01: V10 durable GROUP_CREATE receipt keyed by authenticated user + operation UUID; original result on retry, conflict on changed data. Legacy requests still accepted; new UI generates UUID, retains pending request only for the open Groups view. Do not retry with a new UUID if result is unknown. Explicit forget warns that previous operation may have succeeded. Other mutating operations require further audit.
-- D01/D02: unified protocol updates and binary UDP specification.
-- D03: actual buffer unit checks; bounded inactive endpoint reclamation; reject expired/superseded video frames. No wire format changes.
-- F01: tests for text between WAV upload parts, delivery, idempotency, ACK, downloaded bytes and SHA. Not a measurement of JavaFX rendering or truly parallel request threads; those remain manual/extended tests.
-- F02: read-only local Windows ACL/Git hygiene script; no automatic ACL edits or disk encryption.
-
-## Validation and limitations
-
-Executed using OpenJDK 21: `javac --release 21` on the production live-media classes, ResumeSecret, SecureMediaRelay, LoginLimiter and both media demos, then `java -cp ... labnet.demo.Step11MediaDemo`: 33 new buffer/loss assertions + 57 existing media/security assertions passed. JavaFX and full reactor are not built or run in the preparation environment (Maven and required dependency jars/DB are unavailable). New SQL migration and DB tests are not executed here. The script and manifest need DryRun on the actual Windows working tree. No data migration or Git action happens during patch integration. No public deployment in this package.
-
-## Acceptance order (do not skip)
-
-1. Apply only after SHA-256 DryRun passes; stop if unexpected local modifications exist. Keep script backup. Stop local server/clients before Apply.
-2. Java 21, Maven clean install with skipTests/exec.skip. Run full verify against **pms_chat_test** only, never reset main database. db01 now expects V1–V12/27 tables, second migrate no-op. Check new `PASS media buffering and loss`, `PASS F01`, `PASS C02`, `PASS C13`, and group idempotence E01 assertions inside Step11AcceptanceDemo. All earlier regression groups must still pass.
-3. Backup main PostgreSQL and server attachment directory before starting main server with V10–V12. Verify Flyway history and normal login/reconnect, messages/ACK, file and voice, calls, no errors.
-4. JavaFX C02: open History of a chat; filter by exact username, text with `%`/`_`, UTC date range, combined filters; older/newest retain filters; clear filters returns normal history. Verify a hidden message does not appear and search does not automatically mark read. Invalid date range is refused.
-5. JavaFX C13: select a stored text/file/voice message, Forward, check two allowed chats, confirm; verify separate deliveries, cancel sends none; retry failed destination only, no duplicate; check no unrelated account is affected.
-6. E01: run DB regression across restart with same operation UUID and conflict; UI pending creation in open Groups dialog retries original UUID. If the result is uncertain, refresh group list before discarding pending creation. Test explicit new operation with same title is allowed; do not simulate failure on real user data.
-7. F01: upload voice, send text while transfer active from same/another account, check arrival and GUI responsiveness; F02: run read-only ACL script; review unexpected grants and Git tracked secrets locally. Do not send sensitive file contents. D03: later run cross-network loss/latency test; rejoin with changing endpoints.
-8. Do not publish, commit or push until user accepts regression; finish remaining NEP tasks and Azure deployment separately.
-
-
-## Допълнения на обединения кандидат
-
-V10–V12 са нови миграции, V1–V9 остават неизменени. Очаквани 27 приложни таблици без flyway_schema_history. Сървър и клиенти се надграждат заедно: Extras добавя revision, editedAt, pinned, reactions; media HELLO и AUDIO payload са разширени. Не смесвайте стар и нов клиент/сървър.
-
-| Сценарий | Приемателен критерий |
+| ID | Candidate work |
 |---|---|
-| C01 | Редакция от автор, чужд автор отказан, конфликт на revision, повторение без промяна; история и offline refresh виждат актуалния текст. Проверка на notifications/mentions и snapshot цитати. |
-| C03 | Откачане след първи part, същият акаунт с ключ resume получава bitmap; чужд акаунт е отказан; изпращат се липсващите части, SHA съвпада; expiry/cancel/restart cleanup. Download resume остава отворен. |
-| C04/C05/C11 | 320/640 B аудио, HELLO feedback, RTT, loss, RX/TX; low/high hysteresis, изключване на входящо видео не спира аудио и може да се възстанови; истински устройства и контролирани загуби. |
-| C06 | /admin само на локален non-headless сървър; няма публичен порт; dashboard се затваря чисто. |
-| C08 | Запазване на invitation privacy и отказ на покана/групово добавяне; разрешаване отново; restart persistence. |
-| C12 | Реакция add/remove, повторение без дубликат, pin/unpin, отказ на обикновен член и външен потребител, refresh/restart. |
-| C14 | Приоритет и fairness при активни upload/download и текстов трафик; пълна опашка, timeout, shutdown, reconnect, никакво дублиране или reorder на интерактивни заявки. |
-| C15 | Waveform на активен WAV, пауза/продължаване, прогрес, 0.5x–2x, смяна на файл/акаунт, освобождаване на Clip. |
-| B01 | При откачен получател: контакт/група/настройки/известия, нов текст/глас, редакция/реакция/pin. След автоматично resume проверка на актуално състояние, pending и история без дубликати. Не предполага пълен хронологичен replay. |
-| D04 | 10 състояния, блокирана директна покана, доказателства по NEP 1–8, реална JavaFX responsiveness по време на медии/файлове. |
+| C02 | Search the selected chat by author, date and content, respecting membership, visibility and cursor. Search itself sends no ACK. |
+| C13 | Checkbox forwarding to several destinations with independent acceptance, errors and retries. The UI preflights its 100-item pending capacity. |
+| E01 | V10 GROUP_CREATE receipts use authenticated user and operation UUID. Identical replay returns the original result. Changed data conflicts. Legacy requests still work. |
+| D01–D02 | Combined TCP operation reference and binary UDP specification. |
+| D03 | Jitter and reassembly checks, inactive endpoint reclamation and rejection of expired or superseded video frames. |
+| F01 | Text between WAV parts, delivery, deduplication, ACK, byte and hash verification. Separate UI timing and true parallelism require their own scenarios. |
+| F02 | Read-only Windows ACL and Git hygiene audit. No automatic ACL changes or disk encryption. |
 
-C07, C09, C10 не са разработени в този пакет; C03/C06/C11/E01 остават частични. Не се счита за финален release. Изпълнените нови независими проверки са 33 + 65 + 23 = 121; няма пълна Maven/DB/GUI регресия. Новите C01/C03/C08/C12 и предишните C02/C13/E01/F01 тестове са написани, но не изпълнени. След интеграция в бъдеща приемателна среда първо backup, DryRun, full verify в отделна тестова база; не прилагайте като финална версия, не стартирайте главната база и не deploy-вайте, докато не са завършени оставащите задачи.
+The Groups view kept pending creation while open. Retain the original UUID if the response is uncertain. Refresh groups before explicitly forgetting a request that could already have succeeded. A deliberate new operation may reuse a title under a new ID.
+
+## Evidence at preparation time
+
+OpenJDK 21 compiled selected live-media classes, `ResumeSecret`, `SecureMediaRelay`, `LoginLimiter` and two media demos with `javac --release 21`. The first `Step11MediaDemo` run reported 33 buffer and loss assertions plus 57 existing media/security assertions. Maven dependencies, PostgreSQL and JavaFX execution were unavailable in that preparation environment. The original package required a separate dry run on Windows. It performed no deployment, Git update or production migration.
+
+The expanded candidate added V10–V12 and retained V1–V9, expecting 27 application tables excluding Flyway history. New extras included revision, optional edit timestamp, pinned state and reactions. Media HELLO and AUDIO payloads also changed, requiring compatible peers.
+
+The later independent subset reported **121 assertions** (33 + 65 + 23). C01, C03, C08, C12 and the earlier C02, C13, E01 and F01 integration cases were written but awaited execution there. C07, C09 and C10 were outside that candidate. C03, C06, C11 and E01 remained partial. See the [subsequent V10–V15 plan](STEP_11_NEP_LOCAL_COMPLETION.md).
+
+## Original acceptance sequence
+
+1. Review the manifest and SHA-256 dry run against the intended historical checkout. Preserve backups and stop applications before applying a matching package. A current clone already contains the integrated changes.
+2. With Java 21 run `mvn clean install "-DskipTests" "-Dexec.skip=true"`, then `mvn clean verify` against disposable `pms_chat_test` only. The then-current db01 expected V1–V12, 27 tables and a no-op second migration. Check the buffering, F01, C02, C13 and E01 results and prior regression groups.
+3. Before any application migration back up PostgreSQL and attachment storage. Inspect Flyway history, login, reconnect, messages, ACKs, files, voice and calls.
+4. For C02, filter by exact username, literal percent and underscore, UTC range and combinations. Preserve filters across pages. Clear them to restore history. Check hidden items, reversed dates and absence of search-triggered reads.
+5. For C13, choose stored text, file and voice examples, forward to two allowed chats, cancel a selection and retry one failed target independently. Check duplicates and account isolation.
+6. For E01, replay the same operation across restart and test changed content. Use disposable fixtures. Check manual retry while Groups remains open and deliberate creation with a new UUID.
+7. For F01, send text from the same or another account during voice upload. Observe receipt and responsiveness. For F02, inspect ACLs and tracked secrets locally. For D03, follow with cross-network delay, loss and rejoining from changed endpoints.
+8. Keep package review, source publication and public deployment as distinct decisions.
+
+## Additional acceptance cases
+
+| ID | Expected observation |
+|---|---|
+| C01 | Own edit, refusal for another author, revision conflict, unchanged retry and refreshed offline history. Inspect notifications, mentions and snapshot quotes. |
+| C03 | Disconnect after part one, resume as owner with key and received indexes, refuse foreign access, send missing parts, match SHA and cover expiry, cancellation and restart. Download recovery was pending. |
+| C04, C05, C11 | 320/640-byte audio, HELLO feedback, relay RTT, loss, RX/TX, quality hysteresis and disabling and restoring incoming video while audio continues. |
+| C06 | Local `/admin` on a non-headless server, clean dashboard close and no public management port. |
+| C08 | Save invitation restrictions, deny calls and group additions, allow again and verify persistence after restart. |
+| C12 | Add and remove reactions without duplication. Check pin rights, ordinary group members, outsiders, refresh and restart. |
+| C14 | Maintain interactive ordering and bulk progress under upload, download, saturation, timeout, shutdown and reconnect. |
+| C15 | Active WAV waveform, pause, progress, 0.5×–2× speed, account changes and Clip release. |
+| B01 | Disconnect a recipient while contacts, groups, settings, notifications, text, voice, edits, reactions and pins change. Resume and reconcile pending items and history without duplicate events. |
+| D04 | Demonstrate ten message states, a blocked direct invitation, evidence for NEP 1–8 and JavaFX responsiveness while media and files are active. |

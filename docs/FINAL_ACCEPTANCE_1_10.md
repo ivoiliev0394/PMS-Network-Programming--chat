@@ -1,57 +1,66 @@
-# Финално локално приемане — Steps 1–10
+# Local acceptance report for Steps 1–10
 
-> Исторически документ за съответния етап. За работа с текущия код вижте [индекса](README.md), [тестовете](TESTING.md) и [резултатите](steps/STEP_12.md). Старите инструкции за прилагане на пакети и списъците с оставащи задачи се отнасят за тогавашната версия.
+> Historical record. For the current revision see the [documentation index](README.md), [test instructions](TESTING.md) and [release evidence](steps/STEP_12.md).
 
-Дата: **13.12.2026**, Windows 11 / PowerShell 5.1 / Temurin 21.0.13.1 / Maven 3.9.11 / PostgreSQL 19.0. Основание: предоставените от разработчика локални логове и ръчни потвърждения; не е независимо повторно изпълнение. Последен пакет `PMS_Final_1_10`: 8 REPLACE, 88 guards, DryRun/Apply PASS. Не са добавяни миграции след V8. Предишните commit ID са исторически; новият commit предстои при изготвянето на този отчет.
+**13 December 2026** · Windows 11 · PowerShell 5.1 · Temurin 21.0.13.1 · Maven 3.9.11 · PostgreSQL 19.0
 
-## Автоматична регресия
+This report records developer-supplied logs and manual confirmations. The `PMS_Final_1_10` package had 8 replacements and 88 guards. Both DryRun and Apply passed. The schema ended at V8. The next commit was pending when this report was prepared.
 
-`mvn clean install "-DskipTests" "-Dexec.skip=true"`: 78 Java файла, 6/6 SUCCESS, 3.758 s, 20:51:03 +02:00. `mvn clean verify` на изолирана `pms_chat_test` / `pms_test`: 6/6 SUCCESS, **13/13 PASS**, 47.062 s, 20:52:44 +02:00. Тестовият reset е разрешен само за тестовата база. След изпълнение се изчистват reset флагът и паролата.
+## Automated regression
 
-| Група | Резултат |
+| Command | Environment | Result | Local completion time |
+|---|---|---|---|
+| `mvn clean install "-DskipTests" "-Dexec.skip=true"` | 78 Java files | 6/6 projects built in 3.758 s | 20:51:03 +02:00 |
+| `mvn clean verify` | Isolated `pms_chat_test` owned by `pms_test` | 6/6 projects and 13/13 groups passed in 47.062 s | 20:52:44 +02:00 |
+
+The reset flag applied solely to the disposable test database. Clear that flag and the password after execution.
+
+| Group | Recorded pass |
 |---|---|
-| Backlog | 98 assertions PASS |
-| Password hashing | 7 assertions PASS |
-| Original demos | lab01–07 PASS |
-| Client service | client01–10 PASS |
-| Store pipeline | pipe01–05 PASS |
-| Session lifecycle | fix01–03 PASS |
-| TCP write | 5 сценария PASS (TCP/TLS) |
-| Persistence | db01–10 PASS |
-| Auth TLS/PostgreSQL | PASS |
-| Multi-account | три независими акаунта, PASS |
-| Upgrade | 697 assertions PASS |
-| Files/voice | 137 assertions PASS |
-| Presence/notifications | 237 assertions PASS, p01–18 |
+| Backlog | 98 assertions |
+| Password hashing | 7 assertions |
+| Original demos | lab01–07 |
+| Client service | client01–10 |
+| Store pipeline | pipe01–05 |
+| Session lifecycle | fix01–03 |
+| TCP write | 5 TCP/TLS scenarios |
+| Persistence | db01–10 |
+| Authentication | TLS and PostgreSQL |
+| Multiple accounts | Three independent accounts |
+| Upgrade | 697 assertions |
+| Files and voice | 137 assertions |
+| Presence and notifications | 237 assertions, p01–18 |
 
-Четирите групи Backlog/Upgrade/Files/Presence имат общо 1169 assertions (предходна стабилизация 1050; +119). Това не е общият брой независими тестове на проекта. p18 проверява 105 известия на две страници, ред, дубликати и unread. f12 валидира отхвърляне на повредено временно кеширано копие и проверено повторно изтегляне. Upgrade проверява групови фото събития, членство, права и съхранение. Flyway предупреждава за PostgreSQL 19 спрямо верифициран 18; тестовете с инжектирани SQL откази минават успешно.
+Backlog, Upgrade, Files and Presence totalled 1,169 assertions across those four groups, up 119 from 1,050. An assertion count is distinct from a count of independent tests. Case p18 checked 105 notifications across two pages, order, duplicates and total unread. Case f12 rejected a corrupt temporary cache entry and downloaded a verified replacement. Upgrade checked group photo events, membership, permissions and persistence.
 
-## Локално натоварване
+Flyway warned about PostgreSQL 19 against its verified version 18. The regression, including deliberate SQL failures, passed in the recorded environment.
 
-| Показател | Memory | PostgreSQL |
+## Local load
+
+| Metric | Memory | PostgreSQL |
 |---|---:|---:|
-| Клиенти | 20 | 20 |
-| Публикации | 200 | 200 |
-| Доставки | 4000/4000 | 4000/4000 |
-| Липсващи / дублирани / отхвърлени | 0 / 0 / 0 | 0 / 0 / 0 |
-| Събития/s | 14598.02 | 14348.84 |
-| P95 own, ms | 3.112 | 9.146 |
+| Clients | 20 | 20 |
+| Publications | 200 | 200 |
+| Deliveries | 4,000/4,000 | 4,000/4,000 |
+| Missing / duplicate / rejected | 0 / 0 / 0 | 0 / 0 / 0 |
+| Events per second | 14,598.02 | 14,348.84 |
+| Sender p95 in ms | 3.112 | 9.146 |
 
-Отделен TLS/PostgreSQL сценарий: 20 клиента, 20 съобщения, 400 събития, 0.08 s. Това са локални измервания, не интернет benchmark или гаранция за производителност.
+A separate TLS/PostgreSQL case produced 400 events from 20 clients and 20 messages in 0.08 seconds. These single-machine results describe the original environment.
 
-## Ръчно приемане
+## Manual acceptance
 
-Потвърдено от разработчика (част от резултатите са със снимки, останалите с текстово потвърждение):
+The developer confirmed the following behaviour through screenshots and written observations.
 
-- Контакти, блокиране, чакащи/дублирани покани, права на лични чатове, групови роли, последен Owner, Refresh и потвърждение при прехвърляне.
-- Профилни/групови снимки, видимост, автоматично намаляване на големи изображения, премахване и обновяване на аватар. Финалните UI снимки показват напълно видими Choose PNG/JPEG, Remove photo, Close и групов аватар в Conversations; последващо потвърждение за Close и обновяване без Refresh.
-- Retry при неизвестен резултат и след рестарт, без дубликати; статуси, автор на цитат, дата/час на доставка и прочитане.
-- PDF с идентичен SHA-256, файлови разширения, 20 MiB, отказ над 25 MiB, изображения, гласови записи, standalone WAV Download (F-02), forward/quote и офлайн история.
-- Presence, idle, статус с изтичане, независими настройки, DND/Invisible, mute и Custom Mute (F-06), quiet hours, броячи, tooltip, увеличен шрифт, известия, reconnect без системни редове в чата, запазена история.
-- Повторно отваряне на изображения и глас от кеш; ръчно са проверени 14 известия и правилно неактивна пагинация; >100 е покрито автоматично от p18.
+- **Relationships.** Contacts, blocks, pending and duplicate invitations, private-chat permissions, group roles, last-owner safeguards, refresh and transfer confirmation.
+- **Photos.** Profile and group visibility, automatic resizing, removal and refresh. The final screenshots showed **Choose PNG/JPEG**, **Remove photo**, **Close** and the group avatar under **Conversations**. Follow-up confirmation covered close and refresh without manual reload.
+- **Messages.** Retry after an uncertain result and restart produced one stored message. Checks covered state, quote author and delivery and read timestamps.
+- **Attachments.** A PDF matched the original SHA-256. Checks covered extensions, 20 MiB transfers, rejection above 25 MiB, previews, voice, standalone WAV download (F-02), forwarding, quotes and offline history.
+- **Presence.** Idle detection, expiring status, per-account settings, DND, Invisible, mute, custom duration (F-06), quiet hours, counters, tooltips, larger fonts, notifications and reconnection without extra system chat rows.
+- **Cache and paging.** Images and voice reopened from cache. Fourteen notifications correctly left manual paging inactive. The over-100 case was automated in p18.
 
-Известни граници на доказателствата: ръчен Cancel не е възпроизведен при бърз трансфер (автоматичен PASS); точните автоматични граници на quiet hours и UI с >500 непрочетени не са отделно ръчно проверени; кешовият fault injection е временен файлов сценарий, не симулирана повреда на реалния потребителски кеш. Не твърдим, че всички възможни погранични сценарии са изпитани. Първоначалната номерация UI-01–17 е реконструирана от наличните бележки; приемането се основава на описаните функции.
+## Limits of this record
 
-## Следваща работа
+Manual cancellation was hard to reproduce during a fast transfer. Automated cancellation passed. Exact quiet-hour transitions and a UI with more than 500 unread messages lacked separate manual confirmation. Corruption was simulated with a temporary file. The original UI-01–17 numbering was reconstructed from notes. The observed features are the basis of acceptance.
 
-Steps 1–10 са локално приети по плана. Не означава завършено NEP: Step 11 включва публично TLS внедряване, сигурно възстановяване на сесията/офлайн синхронизация, UDP аудио/видео с автентикация/криптиране, групови разговори с поне 3 участници и тестове през различни мрежи. Step 12 — финални измервания, документация и защита. Не публикувайте DB архиви, пароли, TLS ключове, `.local`, `target` или временни файлове. Пазете основната база; не правете reset/force push.
+Steps 1–10 were accepted locally. [Step 11](steps/STEP_11.md) covers public TLS, session recovery, synchronisation and authenticated group media. [Step 12](steps/STEP_12.md) covers later measurements and deployment. Keep dumps, passwords, private keys, `.local`, `target` and temporary files outside the submission.

@@ -1,18 +1,18 @@
-# Основа 1–4 — реализирана контролна точка
+# Steps 1–4 integration checkpoint
 
-> Исторически документ за съответния етап. За работа с текущия код вижте [индекса](README.md), [тестовете](TESTING.md) и [резултатите](steps/STEP_12.md). Старите инструкции за прилагане на пакети и списъците с оставащи задачи се отнасят за тогавашната версия.
+> Historical record. For the current revision see the [documentation index](README.md), [test instructions](TESTING.md) and [release evidence](steps/STEP_12.md).
 
-[Главен README](../README.md) · [Документация](README.md)
+The original foundation is already part of the repository. This record replaces the initial ZIP integration instructions. Keep later account and conversation changes when working from a new checkout.
 
-Този документ заменя старите инструкции за интегриране на ZIP пакета 1–4. Базовият код вече е част от текущия проект и не трябва да се копира повторно върху стъпки 5–8.
-
-| Етап | Реализация |
+| Stage | Implementation |
 |---|---|
-| [Step 1](steps/STEP_01.md) | Maven, TCP, NIO, TLS, UDP, демонстрации |
-| [Step 2](steps/STEP_02.md) | JavaFX, FXML/CSS, зелена тема |
-| [Step 3](steps/STEP_03.md) | Асинхронен ChatService, изолирани сесии и lifecycle |
-| [Step 4](steps/STEP_04.md) | PostgreSQL, HikariCP/Flyway, транзакции, история |
+| [Step 1](steps/STEP_01.md) | Maven, TCP, NIO, TLS, UDP and teaching demos |
+| [Step 2](steps/STEP_02.md) | JavaFX, FXML, CSS and the green theme |
+| [Step 3](steps/STEP_03.md) | Asynchronous ChatService, session isolation and lifecycle |
+| [Step 4](steps/STEP_04.md) | PostgreSQL, HikariCP, Flyway, transactions and history |
 
-Контролна точка `1c95227`, резервен tag `backup-steps-1-4` (докладвани в историята на проекта). Запазени са поправките за AUTH след запис, session cleanup и неизвестен резултат при TCP write error. 36 базови сценария са докладвани като успешни: 7 network + 10 async + 5 store + 4 regression + 10 PostgreSQL. Исторически локални измервания до 32 клиента са в [benchmark](archive/BENCHMARK_STEP_04.md). Не са нови измервания на Step 8.
+The project history reported checkpoint `1c95227` and tag `backup-steps-1-4`. The checkpoint preserved fixes for authentication after persistence, session cleanup and uncertain TCP writes.
 
-За текущото стартиране използвайте [главния README](../README.md), за текущата схема — [DATABASE.md](DATABASE.md), за проверки — [TESTING.md](TESTING.md). Няма необходимост от сливане на стар пакет, смяна на JDK или възстановяване на стара база.
+The 36 reported successful scenarios comprised seven network, ten asynchronous, five storage, four regression and ten PostgreSQL cases. The [Step 4 benchmark](archive/BENCHMARK_STEP_04.md) measured up to 32 local clients on that earlier version.
+
+For a new checkout, use the [project setup](../README.md) and [current schema](DATABASE.md). There is no separate archive to merge or old database to restore.

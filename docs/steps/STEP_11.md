@@ -1,29 +1,29 @@
-# Стъпка 11 — интернет, възстановяване на сесии и жива медия
+# Step 11 — Internet access, recovery and live media
 
-[Стъпка 10](STEP_10.md) · [Документация](../README.md) · [Стъпка 12](STEP_12.md)
+[Project](../../README.md) · [Index](../README.md) · [Previous](STEP_10.md) · [Next](STEP_12.md)
 
-## Стартиране
+## Set up the clients
 
-За локална демонстрация с реални акаунти стартирайте PostgreSQL, сървъра и JavaFX от [README](../../README.md). За връзка между компютри използвайте [хоствания режим](../HOSTING.md). `--public true` изисква външен PKCS12 и база. `--bind 0.0.0.0` избира IPv4 интерфейсите. Учебният брояч на UDP 9001 е изключен в този режим.
+For one machine, use [PostgreSQL and JavaFX](../../README.md#4-run-locally-with-postgresql). For different computers, follow the [hosting guide](../HOSTING.md). `--public true` requires PostgreSQL and an external PKCS12 keystore. `--bind 0.0.0.0` selects IPv4 interfaces. The UDP 9001 teaching counter is disabled in this mode.
 
-## Как работи разговорът
+## Place a call
 
-1. Изберете личен или групов чат. Използвайте **Audio call** или **Video call**. Командите за покана, присъединяване и напускане минават по TCP/TLS 9000.
-2. След приемане клиентът получава през TLS параметри за конкретната сесия и се свързва с `SecureMediaRelay` през UDP 9002. Клиентите работят през сървъра и не се нуждаят от директна връзка помежду си.
-3. Изберете изход, микрофон и камера в прозореца на разговора. Изпращането от устройствата изисква включване. За видео от камерата трябва да е наличен FFmpeg. При смяна на устройство предишният ресурс се освобождава.
-4. Проверете входящите участници, звука, картината и статистиката. При слаб канал намалете качеството. При запис е необходимо изрично съгласие на всички включени участници. Пазете записите като лични данни.
-5. Напуснете и проверете освобождаването на камерата и микрофона. Гласовият запис в текстовия чат е различен от аудиоразговор и от запис на разговор.
+1. Choose a private or group chat. Select **Audio call** or **Video call**. Invitations, join and leave operations use TCP 9000 over TLS.
+2. On acceptance the client receives endpoint-specific credentials through TLS. Each client contacts `SecureMediaRelay` over UDP 9002. The participants do not need a direct path to each other.
+3. Select output, microphone and camera. Enable the desired inputs. For webcam video, make FFmpeg available to the client. Check that switching devices releases the previous device.
+4. Inspect the participant list, two-way audio, picture and statistics. Try reduced quality on a constrained connection. Recording requires explicit consent from every joined participant. Keep the resulting files private.
+5. Leave and verify device release. A voice note is a file in chat. A live call uses UDP. A consented recording is a server-side archive.
 
-В UDP v2 пакетите се удостоверяват и криптират поотделно за връзката между клиента и relay. Има проверки за повторени пакети, фрагментиране на видео и ротация на ключовете. Сървърът обработва съдържанието. Няма гаранция за криптиране от край до край между участниците. [Формат на пакетите](../UDP_MEDIA_PROTOCOL.md).
+[UDP v2](../UDP_MEDIA_PROTOCOL.md) authenticates and encrypts each client-to-relay leg independently. It includes replay checks, video fragment handling and key rotation. The relay can process the contents. Use compatible server and client versions.
 
-## Сесии и надеждност
+## Session recovery
 
-След удостоверяване клиентът може да получи временен токен за възстановяване по TLS. При прекъсване се правят ограничени опити за свързване. При изтекъл или отнет токен е нужен нов вход. `PENDING_HISTORY` допълва липсващи събития на страници. Съобщения с неясен резултат запазват идентификатора си при повторение.
+After authentication, a client can request a temporary resume token over TLS. A short outage triggers bounded reconnect attempts with backoff. An expired or revoked token requires another login. `PENDING_HISTORY` pages missing messages. A send with an unknown outcome keeps its ID on retry. Account synchronisation refreshes authorised state while transient activity indicators expire.
 
-За един и същ акаунт на няколко устройства се използва `PMS_MULTI_DEVICE=true` на сървъра. Независимите акаунти в едно приложение работят и без тази настройка. Клиентът и сървърът трябва да поддържат еднаква версия на медийния протокол.
+`PMS_MULTI_DEVICE=true` enables additional devices for the same username. Multiple different accounts in one window work independently of this flag.
 
-## Проверки и история
+## Evidence and limits
 
-`Step11MediaDemo` проверява медийния протокол и жизнения цикъл на устройствата. `Step11AcceptanceDemo` използва тестова база за сесии, ограничения и история. `RecordingAndRotationDemo` и `VoiceAndMetricsDemo` проверяват записи, ротация и метрики. За реалните устройства и маршрута между мрежи вижте [приемателните сценарии](../TESTING.md).
+`Step11MediaDemo` exercises the media protocol and device lifecycle. `Step11AcceptanceDemo` uses disposable storage for sessions, limits and history. `RecordingAndRotationDemo` and `VoiceAndMetricsDemo` cover recordings, rotation and statistics. The [manual checks](../TESTING.md#5-check-the-user-experience) cover real devices and network paths. See [Step 12](STEP_12.md) for what was observed on Azure.
 
-[Първоначален технически план](../archive/STEP_11_INITIAL.md) · [Исторически одит](STEP_11_NEP_AUDIT_CANDIDATE.md) · [Проверки на разширенията](STEP_11_NEP_LOCAL_COMPLETION.md)
+[Initial design](../archive/STEP_11_INITIAL.md) · [Audit candidate](STEP_11_NEP_AUDIT_CANDIDATE.md) · [V10–V15 checks](STEP_11_NEP_LOCAL_COMPLETION.md)
