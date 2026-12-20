@@ -57,6 +57,8 @@ public final class FileService implements AutoCloseable {
     /** A finished upload that was not sent in a message within this time is deleted. */
     public static final int UNSENT_MINUTES = 60;
     private static final int IO_THREADS = 2, IO_QUEUE = 64;
+    private static final int FINISH_MAX_ATTEMPTS = 5;
+    private static final long FINISH_RETRY_BASE_MS = 250;
     private static final Set<String> START_FIELDS = Set.of("type", "fileName", "contentType", "size", "sha256", "voice", "resumable", "operationId"),
             UPLOAD_FIELDS = Set.of("type", "uploadId"), OPEN_FIELDS = Set.of("type", "attachmentId");
 
@@ -132,6 +134,7 @@ public final class FileService implements AutoCloseable {
     private int slotsTotal;                                           // guarded by this
     private final Map<Room.Peer, LinkedHashMap<Long, Grant>> grants = new HashMap<>();   // guarded by itself
     private int sweeps;
+    private volatile boolean closing;
 
     /** {@code PMS_FILES_DIR}, or {@code .local/files} under the working directory (ignored by Git). */
     public static Path defaultDirectory() {
@@ -271,7 +274,7 @@ public final class FileService implements AutoCloseable {
             upload.state = State.FINISHING;
         }
         var work = onDisk(upload::verify)
-                .thenCompose(voice -> store.write(s -> db.uploadReady(upload.id, voice)).thenApply(ignored -> Optional.ofNullable(voice)))
+                .thenCompose(voice -> persistReady(upload, voice, 1))
                 .handle((voice, failure) -> {
                     synchronized (upload) { upload.state = State.CLOSED; }
                     uploads.remove(upload.id);
@@ -284,6 +287,45 @@ public final class FileService implements AutoCloseable {
                     return reply(id, done(upload.id, upload.fileName, upload.size, upload.sha256, duration));
                 });
         return answer(peer, id, work);
+    }
+
+    /**
+     * Retry only database admission failures after disk verification.
+     * BUSY and EXPIRED allow a bounded retry without uploading or
+     * verifying the file again. Other failures retain normal cleanup.
+     */
+    private CompletableFuture<Optional<Wav.Info>> persistReady(
+            Upload upload, Wav.Info voice, int attempt) {
+
+        if (closing) {
+            return CompletableFuture.failedFuture(refuse("FAILED"));
+        }
+
+        return store.write(s -> db.uploadReady(upload.id, voice))
+                .<CompletableFuture<Optional<Wav.Info>>>handle(
+                        (ignored, failure) -> {
+                    if (failure == null) {
+                        return CompletableFuture.completedFuture(
+                                Optional.ofNullable(voice));
+                    }
+
+                    String code = codeOf(failure);
+
+                    if (closing || attempt >= FINISH_MAX_ATTEMPTS
+                            || (!"BUSY".equals(code)
+                            && !"EXPIRED".equals(code))) {
+                        return CompletableFuture.failedFuture(failure);
+                    }
+
+                    long delay = FINISH_RETRY_BASE_MS << (attempt - 1);
+
+                    return CompletableFuture.runAsync(
+                            () -> {},
+                            CompletableFuture.delayedExecutor(
+                                    delay, TimeUnit.MILLISECONDS))
+                            .thenCompose(unused ->
+                                    persistReady(upload, voice, attempt + 1));
+                }).thenCompose(Function.identity());
     }
 
     private static ObjectNode done(long attachmentId, String fileName, long size, String sha256, Integer durationMs) {
@@ -418,6 +460,7 @@ public final class FileService implements AutoCloseable {
 
     @Override
     public void close() {
+        closing = true;
         sweeper.shutdownNow();
         io.shutdown();
         try { io.awaitTermination(3, TimeUnit.SECONDS); }

@@ -103,6 +103,21 @@
             <configuration><mainClass>labnet.demo.FileTransferDemo</mainClass></configuration>
           </execution>
           <execution>
+            <id>file-finish-recovery-checks</id>
+            <phase>test</phase>
+            <goals><goal>exec</goal></goals>
+            <configuration>
+              <executable>${java.home}/bin/java</executable>
+              <classpathScope>runtime</classpathScope>
+              <arguments>
+                <argument>-Dfile.encoding=UTF-8</argument>
+                <argument>-classpath</argument>
+                <classpath/>
+                <argument>labnet.demo.FileFinishRecoveryDemo</argument>
+              </arguments>
+            </configuration>
+          </execution>
+          <execution>
             <id>presence-notification-checks</id><phase>test</phase><goals><goal>java</goal></goals>
             <configuration><mainClass>labnet.demo.PresenceDemo</mainClass></configuration>
           </execution>
