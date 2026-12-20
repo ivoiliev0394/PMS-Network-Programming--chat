@@ -27,10 +27,18 @@ public final class SecureMediaRelay implements AutoCloseable {
     private final Map<UUID,Endpoint> endpoints=new ConcurrentHashMap<>();
     private final Map<UUID,CallRecording> recordings=new ConcurrentHashMap<>();
     private final Set<CallRecording> finishing=ConcurrentHashMap.newKeySet();
+    /** PMS_RECORDINGS_DIR, or .local/recordings under the working directory. */
+    private static java.nio.file.Path recordingsDirectory() {
+        String configured = System.getenv("PMS_RECORDINGS_DIR");
+        return configured == null || configured.isBlank()
+                ? java.nio.file.Path.of(".local", "recordings")
+                : java.nio.file.Path.of(configured);
+    }
+
     public synchronized CallRecording startRecording(UUID call,UUID id,Map<UUID,String> roster){
         if(recordings.size()+finishing.size()>=4||recordings.containsKey(call))throw new IllegalStateException("RECORDING_BUSY");
         for(UUID endpoint:roster.keySet()){Endpoint e=endpoints.get(endpoint);if(e==null||e.revoked||!e.call.equals(call))throw new IllegalStateException("RECORDING_ROSTER_CHANGED");}
-        var capture=new CallRecording(java.nio.file.Path.of(".local","recordings"),id,roster);recordings.put(call,capture);return capture;
+        var capture=new CallRecording(recordingsDirectory(),id,roster);recordings.put(call,capture);return capture;
     }
     public void stopRecording(UUID call,String reason){CallRecording capture=recordings.remove(call);if(capture!=null){finishing.add(capture);capture.stop(reason);capture.completed().whenComplete((p,e)->finishing.remove(capture));}}
     public synchronized Credentials credentials(UUID id){Endpoint e=endpoints.get(id);if(e==null||e.revoked)throw new IllegalStateException("Endpoint ended");return new Credentials(e.id,e.up.clone(),e.down.clone());}

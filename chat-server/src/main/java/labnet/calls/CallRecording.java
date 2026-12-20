@@ -88,7 +88,15 @@ public final class CallRecording implements AutoCloseable {
                 add(zip,"participants.txt",manifest.toString().getBytes(StandardCharsets.UTF_8));add(zip,"video-index.tsv",index.toString().getBytes(StandardCharsets.UTF_8));
             }
             Path result=root.resolve(id+".zip");Files.move(archive,result);PrivateFiles.file(result);completed.complete(result);
-        }catch(Exception failure){stop("RECORDING_FAILED");completed.completeExceptionally(failure);}
+        }catch(Exception failure){
+            stop("RECORDING_FAILED");
+            System.getLogger(CallRecording.class.getName()).log(
+                    System.Logger.Level.ERROR,
+                    "Recording failed: " + id,
+                    failure
+            );
+            completed.completeExceptionally(failure);
+        }
         finally{for(Audio track:audio.values())try{track.close();}catch(IOException ignored){}if(temp!=null)try(var files=Files.walk(temp)){for(Path p:files.sorted(Comparator.reverseOrder()).toList())Files.deleteIfExists(p);}catch(IOException ignored){}if(reservation)release();queue.clear();}
     }
 }

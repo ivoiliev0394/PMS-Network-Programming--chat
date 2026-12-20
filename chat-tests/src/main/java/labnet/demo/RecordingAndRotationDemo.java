@@ -57,6 +57,48 @@ public final class RecordingAndRotationDemo {
                 check(new String(zip.getInputStream(zip.getEntry("participants.txt")).readAllBytes(),java.nio.charset.StandardCharsets.UTF_8).contains("CONSENT_REVOKED"),"consent stop reason stored");
             }
         }finally{try(var files=Files.walk(dir)){for(Path p:files.sorted(Comparator.reverseOrder()).toList())Files.deleteIfExists(p);}}
+        String configured = System.getenv("PMS_RECORDINGS_DIR");
+        Path expectedRoot = (configured == null || configured.isBlank()
+                ? Path.of(".local", "recordings")
+                : Path.of(configured)).toAbsolutePath().normalize();
+
+        UUID testCall = UUID.randomUUID();
+        UUID recordingId = UUID.randomUUID();
+        Path expectedArchive = expectedRoot.resolve(recordingId + ".zip");
+
+        try (var relay = new SecureMediaRelay(InetAddress.getLoopbackAddress(), 0)) {
+            var participant = relay.add(testCall);
+            var secondParticipant = relay.add(testCall);
+            var capture = relay.startRecording(
+                    testCall,
+                    recordingId,
+                    Map.of(participant.endpoint(), "alice", secondParticipant.endpoint(), "bob")
+            );
+
+            check(capture.offer(packet(testCall, participant.endpoint(),
+                    1, MediaPacket.AUDIO, 1, pcm)), "relay recording accepts audio");
+
+            relay.stopRecording(testCall, "TEST_COMPLETE");
+
+            Path result = capture.completed().get(15, TimeUnit.SECONDS);
+
+            check(result.toAbsolutePath().normalize().equals(expectedArchive),
+                    "recording uses configured storage path");
+
+            check(Files.isRegularFile(result), "relay recording archive exists");
+
+            try (var zip = new ZipFile(result.toFile())) {
+                check(zip.getEntry("participants.txt") != null,
+                        "relay recording manifest exists");
+                check(zip.getEntry("audio/" + participant.endpoint() + ".wav") != null,
+                        "relay recording audio exists");
+            }
+
+            System.out.println("PASS recording storage path: " + expectedRoot);
+        } finally {
+            Files.deleteIfExists(expectedArchive);
+        }
+
         System.out.println("PASS rotation, consent, recording archive, adaptive forwarding and privacy: "+checks+" assertions");
     }
 }
